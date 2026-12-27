@@ -7,6 +7,8 @@
 IDR_DEFAULT_SETTINGS RCDATA "settings.default.ini"
 
 IDI_APP ICON "NeonTools.ico"
+IDI_APP_TRAY_DARK ICON "NeonTools-tray-dark.ico"
+IDI_APP_TRAY_LIGHT ICON "NeonTools-tray-light.ico"
 
 #define NEONSNIP_FILE_DESC "NeonTools"   // Task Manager name; NeonStart, captures and the Hub run as its children and are grouped under it
 #define NEONSNIP_ORIG_NAME "NeonTools.exe"

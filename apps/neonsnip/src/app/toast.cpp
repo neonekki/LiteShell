@@ -1,7 +1,9 @@
 #include "app/toast.h"
+#include "app/theme.h"
 #include <dwmapi.h>
 #include <shlobj.h>
 #include "common/log.h"
+#include "tools/canvas.h"
 
 static const wchar_t kClass[] = L"NeonSnipToast";
 static const UINT WM_TOAST_CLOSE = WM_APP + 1;   // sent by a new capture: hide now
@@ -16,6 +18,7 @@ struct Toast {
     wchar_t name[MAX_PATH];
     wchar_t path[MAX_PATH];
     UINT dpi;
+    NeonPalette pal;
     int alphaStep;       // fade position 0..kFadeSteps
     bool fadingOut;
     bool hover;
@@ -66,43 +69,78 @@ static HBITMAP MakeThumb(const Image* img, int maxW, int maxH, int* outW, int* o
 
 static HFONT Font(const Toast* t, int px, int weight)
 {
-    return CreateFontW(-Sc(t, px), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    return NeonUiFont(t->dpi, px, weight);
+}
+
+static void SetBorderColor(Toast* t, bool hover)
+{
+    // DWMWA_BORDER_COLOR (34): subtle hairline normally, NeonStart accent on hover.
+    COLORREF border = hover ? RgbToColorref(t->pal.accent)
+                            : RgbToColorref(t->pal.dark ? 0x36363A : 0xD2D2D8);
+    DwmSetWindowAttribute(t->hwnd, 34 /* DWMWA_BORDER_COLOR */, &border, sizeof(border));
 }
 
 static void Paint(Toast* t, HDC dc)
 {
     RECT rc;
     GetClientRect(t->hwnd, &rc);
-    HBRUSH back = CreateSolidBrush(RGB(0, 0, 0));
+    const NeonPalette& p = t->pal;
+
+    HBRUSH back = CreateSolidBrush(RgbToColorref(p.pop));
     FillRect(dc, &rc, back);
     DeleteObject(back);
-    HBRUSH edge = CreateSolidBrush(t->hover ? RGB(0x5A, 0x5A, 0x60) : RGB(0x3A, 0x3A, 0x3E));
+
+    // Subtle top accent sheen strip along the top edge.
+    RECT sheen = { 0, 0, rc.right, Sc(t, 1) };
+    HBRUSH sb = CreateSolidBrush(RgbToColorref(p.dark ? 0x2F2F34 : 0xFFFFFF));
+    FillRect(dc, &sheen, sb);
+    DeleteObject(sb);
+
+    // Thin outer fallback border for Windows 10 (where DWMWA_BORDER_COLOR is ignored).
+    HBRUSH edge = CreateSolidBrush(RgbToColorref(t->hover ? p.accent : (p.dark ? 0x36363A : 0xD2D2D8)));
     FrameRect(dc, &rc, edge);
     DeleteObject(edge);
+
     int pad = Sc(t, 12), x = pad;
     if (t->thumb) {
+        int ty = (rc.bottom - t->thumbH) / 2;
+        RECT tb = { x - 1, ty - 1, x + t->thumbW + 1, ty + t->thumbH + 1 };
+        HBRUSH trb = CreateSolidBrush(RgbToColorref(p.dark ? 0x38383E : 0xD4D4DA));
+        FrameRect(dc, &tb, trb);
+        DeleteObject(trb);
+
         HDC mem = CreateCompatibleDC(dc);
         HGDIOBJ old = SelectObject(mem, t->thumb);
-        int y = (rc.bottom - t->thumbH) / 2;
-        BitBlt(dc, x, y, t->thumbW, t->thumbH, mem, 0, 0, SRCCOPY);
+        BitBlt(dc, x, ty, t->thumbW, t->thumbH, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
         DeleteDC(mem);
-        x += t->thumbW + pad;
+        x += t->thumbW + Sc(t, 14);
     }
-    SetBkMode(dc, TRANSPARENT);
-    HFONT title = Font(t, 14, FW_SEMIBOLD), detail = Font(t, 12, FW_NORMAL);
-    HGDIOBJ oldFont = SelectObject(dc, title);
-    SetTextColor(dc, RGB(0xF2, 0xF2, 0xF2));
-    bool two = t->name[0] != 0;
+
+    // Small NeonStart accent status dot next to title.
+    int dotD = Sc(t, 6);
     int mid = rc.bottom / 2;
-    RECT tr = { x, two ? mid - Sc(t, 20) : 0, rc.right - pad, two ? mid : rc.bottom };
+    bool two = t->name[0] != 0;
+    int dotY = two ? (mid - Sc(t, 12)) : (mid - dotD / 2);
+    HBRUSH db = CreateSolidBrush(RgbToColorref(p.confirm));
+    HGDIOBJ od = SelectObject(dc, db), op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, x, dotY, x + dotD + 1, dotY + dotD + 1);
+    SelectObject(dc, op);
+    SelectObject(dc, od);
+    DeleteObject(db);
+
+    SetBkMode(dc, TRANSPARENT);
+    HFONT title = Font(t, 13, FW_SEMIBOLD), detail = Font(t, 11, FW_NORMAL);
+    HGDIOBJ oldFont = SelectObject(dc, title);
+    SetTextColor(dc, RgbToColorref(p.text));
+    int tx = x + dotD + Sc(t, 8);
+    RECT tr = { tx, two ? mid - Sc(t, 20) : 0, rc.right - pad, two ? mid : rc.bottom };
     DrawTextW(dc, t->title, -1, &tr, DT_SINGLELINE | DT_BOTTOM | DT_END_ELLIPSIS | DT_NOPREFIX |
                                          (two ? 0 : DT_VCENTER));
     if (two) {
         SelectObject(dc, detail);
-        SetTextColor(dc, RGB(0xA8, 0xA8, 0xAE));
-        RECT nr = { x, mid + Sc(t, 2), rc.right - pad, mid + Sc(t, 22) };
+        SetTextColor(dc, RgbToColorref(p.sub));
+        RECT nr = { x, mid + Sc(t, 3), rc.right - pad, mid + Sc(t, 23) };
         DrawTextW(dc, t->name, -1, &nr, DT_SINGLELINE | DT_TOP | DT_PATH_ELLIPSIS | DT_NOPREFIX);
     }
     SelectObject(dc, oldFont);
@@ -154,6 +192,7 @@ static LRESULT CALLBACK ToastProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (t && !t->hover) {
             t->hover = true;   // stay while the pointer is on the toast
             KillTimer(hwnd, kTimerLife);
+            SetBorderColor(t, true);
             TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
             TrackMouseEvent(&tme);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -162,6 +201,7 @@ static LRESULT CALLBACK ToastProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSELEAVE:
         if (t) {
             t->hover = false;
+            SetBorderColor(t, false);
             if (!t->fadingOut) SetTimer(hwnd, kTimerLife, 1000, nullptr);
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -220,12 +260,14 @@ static bool Register()
     return done;
 }
 
-void ToastShow(const wchar_t* title, const wchar_t* path, const Image* img, RECT monitor, UINT dpi, int durationMs)
+void ToastShow(const wchar_t* title, const wchar_t* path, const Image* img, RECT monitor, UINT dpi, int durationMs,
+               int theme)
 {
     if (!Register()) return;
     Toast* t = (Toast*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Toast));
     if (!t) return;
     t->dpi = dpi ? dpi : 96;
+    NeonThemeLoad(theme, &t->pal);
     lstrcpynW(t->title, title, ARRAYSIZE(t->title));
     if (path && path[0]) {
         lstrcpynW(t->path, path, MAX_PATH);
@@ -255,6 +297,9 @@ void ToastShow(const wchar_t* title, const wchar_t* path, const Image* img, RECT
     g_open++;
     DWORD round = 2;   // DWMWCP_ROUND on Windows 11; ignored on Windows 10
     DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &round, sizeof(round));
+    DWORD darkMode = t->pal.dark ? 1 : 0;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkMode, sizeof(darkMode));
+    SetBorderColor(t, false);
     SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     SetTimer(hwnd, kTimerFade, kFadeMs, nullptr);

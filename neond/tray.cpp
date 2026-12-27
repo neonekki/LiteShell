@@ -8,14 +8,28 @@ static bool g_added;
 static TrayState g_state = TRAY_OK;
 static wchar_t g_tip[128] = L"NeonTools";
 
-// The app icon, or the system warning icon while something needs the user's attention.
+// Windows taskbar theme: SystemUsesLightTheme 0 means dark taskbar (use white icon). Missing means dark on Win11.
+static bool TaskbarUsesDark()
+{
+    DWORD v = 0, size = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &size) != ERROR_SUCCESS)
+        return true;
+    return v == 0;
+}
+
+// The app icon (adaptive for dark/light taskbar), or the system warning icon while something needs attention.
 // LR_SHARED icons are owned by the system and never destroyed here.
 static HICON IconFor(TrayState state)
 {
     int cx = GetSystemMetrics(SM_CXSMICON), cy = GetSystemMetrics(SM_CYSMICON);
     if (state != TRAY_WARNING) {
-        HICON icon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, cx, cy,
+        int resId = TaskbarUsesDark() ? IDI_APP_TRAY_DARK : IDI_APP_TRAY_LIGHT;
+        HICON icon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(resId), IMAGE_ICON, cx, cy,
                                        LR_SHARED);
+        if (!icon)
+            icon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, cx, cy,
+                                     LR_SHARED);
         if (icon) return icon;
     }
     LPCWSTR id = state == TRAY_WARNING ? IDI_WARNING : IDI_APPLICATION;
@@ -61,6 +75,16 @@ void TraySetState(HWND hwnd, TrayState state, const wchar_t* tooltip)
     nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     nid.hIcon = IconFor(state);
     lstrcpynW(nid.szTip, g_tip, ARRAYSIZE(nid.szTip));
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void TrayRefreshTheme(HWND hwnd)
+{
+    if (!g_added || g_state == TRAY_WARNING) return;
+    NOTIFYICONDATAW nid;
+    Fill(&nid, hwnd);
+    nid.uFlags = NIF_ICON;
+    nid.hIcon = IconFor(g_state);
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 

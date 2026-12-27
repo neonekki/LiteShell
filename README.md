@@ -1,4 +1,9 @@
-<p align="center"><img src="docs/images/neontools.png" alt="NeonTools logo" width="140"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/neontools-dark.png">
+    <img src="docs/images/neontools.png" alt="NeonTools logo" width="112">
+  </picture>
+</p>
 
 <h1 align="center">NeonTools</h1>
 

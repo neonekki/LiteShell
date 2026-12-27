@@ -16,6 +16,7 @@ enum TrayCommand {
 void TrayAdd(HWND hwnd);      // also called after Explorer restarts (TaskbarCreated)
 void TrayRemove(HWND hwnd);
 void TraySetState(HWND hwnd, TrayState state, const wchar_t* tooltip);
+void TrayRefreshTheme(HWND hwnd);   // updates the adaptive tray icon after a Windows theme change
 
 // Windows shows it as a toast. flags: NIIF_INFO, NIIF_WARNING or NIIF_ERROR.
 void TrayBalloon(HWND hwnd, DWORD flags, const wchar_t* title, const wchar_t* text);

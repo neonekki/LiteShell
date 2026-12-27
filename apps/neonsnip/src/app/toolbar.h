@@ -8,6 +8,7 @@
 // Layout and hit testing are in virtual-screen pixels; drawing goes through a Canvas.
 #pragma once
 #include <windows.h>
+#include "app/theme.h"
 #include "common/settings.h"
 #include "core/capture.h"
 #include "tools/canvas.h"
@@ -58,6 +59,7 @@ struct Toolbar {
     RECT tip;                // tooltip box of the hovered item, empty if none
     wchar_t tipText[48];
     TbColors colors;
+    NeonPalette pal;
     const Settings* s;
     bool popBelow;           // popovers open below the toolbar (it sits below the selection)
     int pop;                 // POP_*
@@ -95,6 +97,11 @@ void TbDraw(const Toolbar* tb, Canvas* c, const TbState* st);
 // True when drawn or when box is outside the clip (nothing to draw). False when there is
 // no source or no memory; the caller then draws a solid panel.
 bool DrawFrost(Canvas* c, RECT box, float r, int blurPx, DWORD tint, int tintAlpha, DWORD edge);
+// Shared NeonStart-style floating panel (drop shadow + optional frost blur + tint + top sheen + hairline rim).
+// Returns true when drawn (or outside clip); false falls back to solid.
+void DrawGlassPanel(Canvas* c, RECT box, float r, bool frost, const NeonPalette& p, UINT dpi);
+// Shared frosted mini-pill tooltip matching NeonStart's elevated popups.
+void DrawGlassTooltip(Canvas* c, RECT tip, const wchar_t* text, HFONT font, const NeonPalette& p, UINT dpi);
 // The tint alpha for a theme: dark panels keep more of the screen than light ones.
 int FrostAlpha(bool dark);
 

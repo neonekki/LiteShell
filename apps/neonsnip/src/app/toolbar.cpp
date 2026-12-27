@@ -4,9 +4,6 @@
 #include "tools/effect.h"
 #include "tools/tool.h"
 
-static const DWORD kConfirm = 0x2EA043;   // green, so it differs from the selected-tool blue
-static const DWORD kTipBack = 0x000000;
-
 // ---- the font family list: the fonts installed on this PC, read once per capture process ----
 
 struct FontName {
@@ -109,9 +106,9 @@ void TbInit(Toolbar* tb, const Settings* s)
     tb->monitor = -1;
     tb->hover = TB_NONE;
     tb->frost = s->barStyle == BAR_BLUR;
-    tb->dark = ThemeIsDark(s->theme);
-    if (tb->dark) tb->colors = { 0x000000, 0x3A3A3E, 0xF2F2F2, 0x2A2A2E, 0x2F6FEB, 0xFFFFFF };
-    else tb->colors = { 0xF7F7F8, 0xC9C9CE, 0x1E1E22, 0xE3E3E8, 0x2F6FEB, 0xFFFFFF };
+    NeonThemeLoad(s->theme, &tb->pal);
+    tb->dark = tb->pal.dark;
+    tb->colors = { tb->pal.solidBack, tb->pal.stroke, tb->pal.text, tb->pal.hover, tb->pal.accent, tb->pal.onAccent };
 }
 
 static HFONT g_styleFonts[3];   // the B, I and U labels
@@ -152,23 +149,108 @@ bool DrawFrost(Canvas* c, RECT box, float r, int blurPx, DWORD tint, int tintAlp
     const DWORD* img = EffectGet(c->source, src, POINT{ src.left, src.top }, BLUR_GAUSSIAN, blurPx);
     if (!img) return false;
     CanvasRoundRect(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r);
-    CanvasFill(c, edge);
-    CanvasRoundRect(c, box.left + 1.0f, box.top + 1.0f, box.right - 1.0f, box.bottom - 1.0f, r - 1.0f);
     CanvasFillImage(c, img, src);
-    CanvasRoundRect(c, box.left + 1.0f, box.top + 1.0f, box.right - 1.0f, box.bottom - 1.0f, r - 1.0f);
+    CanvasRoundRect(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r);
     CanvasFill(c, tint, tintAlpha);
+    CanvasRoundRectStroke(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r, 1.0f);
+    CanvasFill(c, edge, 90);
     return true;
 }
 
-// Toolbar and popover background: frosted, or solid when bar_style=solid or frost fails.
+void DrawGlassPanel(Canvas* c, RECT box, float r, bool frost, const NeonPalette& p, UINT dpi)
+{
+    float sc = (float)(dpi ? dpi : 96) / 96.0f;
+    float spread = 12.0f * sc, offY = 3.0f * sc;
+    RECT test, shadowBounds = box;
+    InflateRect(&shadowBounds, (int)spread + 2, (int)spread + (int)offY + 2);
+    if (!IntersectRect(&test, &shadowBounds, &c->clip)) return;
+
+    // 1. Soft ambient drop shadow strictly outside the panel.
+    CanvasDropShadow(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r, spread, offY);
+    CanvasFill(c, 0x000000, p.shadowAlpha);
+
+    if (!IntersectRect(&test, &box, &c->clip)) return;
+
+    // 2. Frosted blur backdrop or solid fallback matching NeonStart.
+    bool didFrost = false;
+    if (frost && c->source) {
+        int blurPx = MulDiv(44, (int)(dpi ? dpi : 96), 96);
+        RECT src = box;
+        InflateRect(&src, blurPx, blurPx);
+        const DWORD* img = EffectGet(c->source, src, POINT{ src.left, src.top }, BLUR_GAUSSIAN, blurPx);
+        if (img) {
+            CanvasRoundRect(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r);
+            CanvasFillImage(c, img, src);
+            CanvasRoundRect(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r);
+            CanvasFill(c, p.surface, p.frostAlpha);
+            didFrost = true;
+        }
+    }
+    if (!didFrost) {
+        CanvasRoundRect(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r);
+        CanvasFill(c, p.solidBack, 245);
+    }
+
+    // 3. Subtle inner top-edge glass sheen (gives Windows 11 acrylic elevation).
+    float pad = r > 4.0f ? r * 0.72f : 4.0f;
+    if (box.right - box.left > 2.0f * pad) {
+        CanvasSegment(c, box.left + pad, box.top + 1.5f, box.right - pad, box.top + 1.5f, 0.5f);
+        CanvasFill(c, p.sheen, p.sheenAlpha);
+    }
+
+    // 4. Crisp anti-aliased translucent hairline rim (matches NeonStart's Outline()).
+    CanvasRoundRectStroke(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r, 1.0f);
+    CanvasFill(c, p.stroke, p.strokeAlpha);
+}
+
+void DrawGlassTooltip(Canvas* c, RECT tip, const wchar_t* text, HFONT font, const NeonPalette& p, UINT dpi)
+{
+    if (IsRectEmpty(&tip) || !text || !text[0]) return;
+    float sc = (float)(dpi ? dpi : 96) / 96.0f;
+    float r = 7.0f * sc, spread = 8.0f * sc, offY = 2.0f * sc;
+    RECT test, bounds = tip;
+    InflateRect(&bounds, (int)spread + 2, (int)spread + (int)offY + 2);
+    if (!IntersectRect(&test, &bounds, &c->clip)) return;
+
+    CanvasDropShadow(c, (float)tip.left, (float)tip.top, (float)tip.right, (float)tip.bottom, r, spread, offY);
+    CanvasFill(c, 0x000000, p.shadowAlpha * 4 / 5);
+    if (!IntersectRect(&test, &tip, &c->clip)) return;
+
+    bool didFrost = false;
+    if (c->source) {
+        int blurPx = MulDiv(24, (int)(dpi ? dpi : 96), 96);
+        RECT src = tip;
+        InflateRect(&src, blurPx, blurPx);
+        const DWORD* img = EffectGet(c->source, src, POINT{ src.left, src.top }, BLUR_GAUSSIAN, blurPx);
+        if (img) {
+            CanvasRoundRect(c, (float)tip.left, (float)tip.top, (float)tip.right, (float)tip.bottom, r);
+            CanvasFillImage(c, img, src);
+            didFrost = true;
+        }
+    }
+    CanvasRoundRect(c, (float)tip.left, (float)tip.top, (float)tip.right, (float)tip.bottom, r);
+    CanvasFill(c, p.tipBack, didFrost ? (p.dark ? 195 : 225) : p.tipAlpha);
+    CanvasRoundRectStroke(c, (float)tip.left, (float)tip.top, (float)tip.right, (float)tip.bottom, r, 1.0f);
+    CanvasFill(c, p.stroke, p.strokeAlpha);
+
+    if (c->dc && font) {
+        GdiFlush();
+        int saved = SaveDC(c->dc);
+        IntersectClipRect(c->dc, c->clip.left, c->clip.top, c->clip.right, c->clip.bottom);
+        SelectObject(c->dc, font);
+        SetBkMode(c->dc, TRANSPARENT);
+        SetTextColor(c->dc, RgbToColorref(p.text));
+        RECT tr = tip;
+        DrawTextW(c->dc, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        RestoreDC(c->dc, saved);
+        GdiFlush();
+    }
+}
+
+// Toolbar and popover background: NeonStart frosted glass panel (or solid fallback).
 static void Panel(const Toolbar* tb, Canvas* c, const RECT& b, float r)
 {
-    const TbColors& k = tb->colors;
-    if (tb->frost && DrawFrost(c, b, r, MulDiv(40, (int)tb->dpi, 96), k.back, FrostAlpha(tb->dark), k.edge)) return;
-    CanvasRoundRect(c, (float)b.left, (float)b.top, (float)b.right, (float)b.bottom, r);
-    CanvasFill(c, k.edge);
-    CanvasRoundRect(c, b.left + 1.0f, b.top + 1.0f, b.right - 1.0f, b.bottom - 1.0f, r - 1.0f);
-    CanvasFill(c, k.back);
+    DrawGlassPanel(c, b, r, tb->frost, tb->pal, tb->dpi);
 }
 
 static void EnsureFont(Toolbar* tb)
@@ -176,16 +258,15 @@ static void EnsureFont(Toolbar* tb)
     if (tb->tipFont && tb->tipDpi == tb->dpi) return;
     if (tb->tipFont) DeleteObject(tb->tipFont);
     tb->tipDpi = tb->dpi;
-    tb->tipFont = CreateFontW(-S(tb, 12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    tb->tipFont = NeonUiFont(tb->dpi, 12, FW_NORMAL);
     for (HFONT& f : g_styleFonts) {
         if (f) DeleteObject(f);
         f = nullptr;
     }
     for (int i = 0; i < 3; i++)
-        g_styleFonts[i] = CreateFontW(-S(tb, 16), 0, 0, 0, i == 0 ? FW_BOLD : FW_NORMAL, i == 1, i == 2, FALSE,
+        g_styleFonts[i] = CreateFontW(-S(tb, 15), 0, 0, 0, i == 0 ? FW_BOLD : FW_NORMAL, i == 1, i == 2, FALSE,
                                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                      DEFAULT_PITCH, i == 1 ? L"Georgia" : L"Segoe UI");
+                                      DEFAULT_PITCH, i == 1 ? L"Georgia" : NeonUiFontName());
 }
 
 // The frame holding p, else the nearest one.
@@ -412,6 +493,10 @@ RECT TbExtent(const Toolbar* tb)
     UnionRect(&r, &tb->box, &tb->tip);
     UnionRect(&r, &r, &tb->fbox);
     UnionRect(&r, &r, &tb->popBox);
+    if (!IsRectEmpty(&r)) {
+        int pad = MulDiv(16, (int)(tb->dpi ? tb->dpi : 96), 96);
+        InflateRect(&r, pad, pad);
+    }
     return r;
 }
 
@@ -481,13 +566,13 @@ static void DrawItemIcon(const Toolbar* tb, Canvas* c, int id, const RECT& it, D
         int i = id - TB_COLOR;
         float cx = (it.left + it.right) * 0.5f, cy = (it.top + it.bottom) * 0.5f;
         if (i == st->colorIndex) {
-            CanvasDisc(c, cx, cy, sz * 0.40f);
-            CanvasFill(c, tb->colors.icon);
+            CanvasDisc(c, cx, cy, sz * 0.41f);
+            CanvasFill(c, tb->pal.accent);
             CanvasDisc(c, cx, cy, sz * 0.33f);
-            CanvasFill(c, tb->colors.back);
+            CanvasFill(c, tb->pal.solidBack);
         }
         CanvasDisc(c, cx, cy, sz * 0.26f);
-        CanvasFill(c, tb->colors.edge);
+        CanvasFill(c, tb->pal.stroke, tb->pal.strokeAlpha * 2);
         CanvasDisc(c, cx, cy, sz * 0.26f - 1.0f);
         CanvasFill(c, tb->s->palette[i]);
     } else if (id == TB_WIDTH) {
@@ -814,7 +899,7 @@ static void DrawList(const Toolbar* tb, Canvas* c)
             ink = k.accentIcon;
         } else if (row == tb->listHover) {
             CanvasRoundRect(c, (float)r.left, (float)r.top, (float)r.right, (float)r.bottom, ir);
-            CanvasFill(c, k.hover);
+            CanvasFill(c, tb->pal.hover, tb->pal.hoverAlpha);
         }
         RECT tr = { r.left + S(tb, 8), r.top, r.right - S(tb, 6), r.bottom };
         if (tb->pop == POP_FONT) {
@@ -830,11 +915,11 @@ static void DrawList(const Toolbar* tb, Canvas* c)
         const RECT& b = tb->popBar;
         float r = (b.right - b.left) * 0.5f;
         CanvasRoundRect(c, (float)b.left, (float)b.top, (float)b.right, (float)b.bottom, r);
-        CanvasFill(c, k.edge, 120);
+        CanvasFill(c, tb->pal.divider, tb->pal.dividerAlpha);
         int top, th;
         Thumb(tb, &top, &th);
         CanvasRoundRect(c, (float)b.left, (float)top, (float)b.right, (float)(top + th), r);
-        CanvasFill(c, k.icon, 150);
+        CanvasFill(c, tb->pal.sub, 165);
     }
 }
 
@@ -853,7 +938,8 @@ static void DrawPop(const Toolbar* tb, Canvas* c, const TbState* st)
     RECT test;
     if (tb->pop == POP_NONE || !IntersectRect(&test, &b, &c->clip)) return;
     const TbColors& k = tb->colors;
-    float r = (float)S(tb, 10);
+    const NeonPalette& p = tb->pal;
+    float r = (float)S(tb, 12);
     Panel(tb, c, b, r);
     wchar_t text[16];
     if (tb->pop == POP_FONT || tb->pop == POP_SIZE) {
@@ -882,9 +968,9 @@ static void DrawPop(const Toolbar* tb, Canvas* c, const TbState* st)
         const RECT& sw = tb->popSwatch;
         float sr = (float)S(tb, 5);
         CanvasRoundRect(c, (float)sw.left, (float)sw.top, (float)sw.right, (float)sw.bottom, sr);
-        CanvasFill(c, k.edge);
-        CanvasRoundRect(c, sw.left + 1.0f, sw.top + 1.0f, sw.right - 1.0f, sw.bottom - 1.0f, sr - 1.0f);
         CanvasFill(c, st->custom);
+        CanvasRoundRectStroke(c, (float)sw.left, (float)sw.top, (float)sw.right, (float)sw.bottom, sr, 1.0f);
+        CanvasFill(c, p.stroke, p.strokeAlpha * 2);
         wsprintfW(text, L"#%06X", st->custom & 0xFFFFFF);
         RECT tr = { sw.right + S(tb, 10), sw.top, tb->popHue.right, sw.bottom };
         DrawText1(tb, c, text, tr, k.icon, DT_LEFT);
@@ -893,16 +979,18 @@ static void DrawPop(const Toolbar* tb, Canvas* c, const TbState* st)
         float y = (float)tr.top + 0.5f, x0 = (float)tr.left, x1 = (float)tr.right;
         float kx = x0 + SliderPos(st->widthPx) * (x1 - x0), hw = (float)S(tb, 2);
         CanvasSegment(c, x0, y, x1, y, hw);
-        CanvasFill(c, k.edge);
+        CanvasFill(c, p.divider, p.dividerAlpha * 2);
         CanvasSegment(c, x0, y, kx, y, hw);
         CanvasFill(c, k.accent);
+        CanvasDisc(c, kx, y, (float)S(tb, 9));
+        CanvasFill(c, 0x000000, 70);
         CanvasDisc(c, kx, y, (float)S(tb, 8));
-        CanvasFill(c, k.accentIcon);
-        CanvasDisc(c, kx, y, (float)S(tb, 6));
+        CanvasFill(c, 0xFFFFFF);
+        CanvasDisc(c, kx, y, (float)S(tb, 5));
         CanvasFill(c, k.accent);
         wsprintfW(text, L"%d px", st->widthPx);
         RECT lr = { tr.right + S(tb, 14), b.top, b.right - S(tb, 10), b.bottom };
-        DrawText1(tb, c, text, lr, k.icon, DT_RIGHT);
+        DrawText1(tb, c, text, lr, p.sub, DT_RIGHT);
     }
 }
 
@@ -910,48 +998,72 @@ void TbDraw(const Toolbar* tb, Canvas* c, const TbState* st)
 {
     if (!tb->visible) return;
     const TbColors& k = tb->colors;
-    float r = (float)S(tb, 10);
+    const NeonPalette& p = tb->pal;
+    float r = (float)S(tb, 14);
+    float ir = (float)S(tb, 9);
     const RECT& b = tb->box;
-    RECT test;
-    if (IntersectRect(&test, &b, &c->clip)) {
+    RECT test, barClip = b;
+    int shPad = S(tb, 16);
+    InflateRect(&barClip, shPad, shPad);
+    if (IntersectRect(&test, &barClip, &c->clip)) {
         Panel(tb, c, b, r);
-        float ir = (float)S(tb, 6);
-        for (int i = 0; i < tb->count; i++) {
+        for (int i = 0; i < tb->mainCount; i++) {
             const RECT& it = tb->items[i];
-            if (!IntersectRect(&test, &it, &c->clip)) continue;
             int id = tb->ids[i];
+            if (i > 0 && IsGroupStart(id)) {
+                float dx = (float)it.left - S(tb, 6);
+                float cy = (b.top + b.bottom) * 0.5f, hh = (float)S(tb, 10);
+                CanvasSegment(c, dx, cy - hh, dx, cy + hh, 0.5f);
+                CanvasFill(c, p.divider, p.dividerAlpha);
+            }
+            if (!IntersectRect(&test, &it, &c->clip)) continue;
             bool selected = id == TB_TOOL + st->tool;
             DWORD ink = k.icon;
-            if (id == TB_CONFIRM || selected) {
+            if (id == TB_CONFIRM) {
                 CanvasRoundRect(c, (float)it.left, (float)it.top, (float)it.right, (float)it.bottom, ir);
-                CanvasFill(c, id == TB_CONFIRM ? kConfirm : k.accent, id == tb->hover ? 220 : 255);
+                CanvasFill(c, p.confirm, id == tb->hover ? 225 : 255);
+                ink = p.onConfirm;
+            } else if (selected) {
+                CanvasRoundRect(c, (float)it.left, (float)it.top, (float)it.right, (float)it.bottom, ir);
+                CanvasFill(c, k.accent, id == tb->hover ? 225 : 255);
                 ink = k.accentIcon;
+            } else if (id == TB_CANCEL && id == tb->hover) {
+                CanvasRoundRect(c, (float)it.left, (float)it.top, (float)it.right, (float)it.bottom, ir);
+                CanvasFill(c, p.danger, p.dark ? 165 : 205);
+                ink = 0xFFFFFF;
             } else if (id == tb->hover) {
                 CanvasRoundRect(c, (float)it.left, (float)it.top, (float)it.right, (float)it.bottom, ir);
-                CanvasFill(c, k.hover);
+                CanvasFill(c, p.hover, p.hoverAlpha);
             }
             DrawItemIcon(tb, c, id, it, ink, st);
         }
     }
     const RECT& f = tb->fbox;
-    if (tb->textBar && st->text && IntersectRect(&test, &f, &c->clip)) {
+    RECT fClip = f;
+    InflateRect(&fClip, shPad, shPad);
+    if (tb->textBar && st->text && IntersectRect(&test, &fClip, &c->clip)) {
         Panel(tb, c, f, r);
-        float ir = (float)S(tb, 6);
         const TextStyle& ts = *st->text;
         for (int i = tb->mainCount; i < tb->count; i++) {
             const RECT& it = tb->items[i];
-            if (!IntersectRect(&test, &it, &c->clip)) continue;
             int id = tb->ids[i];
+            if (i > tb->mainCount && IsGroupStart(id)) {
+                float dx = (float)it.left - S(tb, 6);
+                float cy = (f.top + f.bottom) * 0.5f, hh = (float)S(tb, 10);
+                CanvasSegment(c, dx, cy - hh, dx, cy + hh, 0.5f);
+                CanvasFill(c, p.divider, p.dividerAlpha);
+            }
+            if (!IntersectRect(&test, &it, &c->clip)) continue;
             bool on = (id == TB_BOLD && ts.bold) || (id == TB_ITALIC && ts.italic) || (id == TB_UNDERLINE && ts.underline);
             bool open = (id == TB_FONT && tb->pop == POP_FONT) || (id == TB_FONT_SIZE && tb->pop == POP_SIZE);
             DWORD ink = k.icon;
             if (on) {
                 CanvasRoundRect(c, (float)it.left, (float)it.top, (float)it.right, (float)it.bottom, ir);
-                CanvasFill(c, k.accent, id == tb->hover ? 220 : 255);
+                CanvasFill(c, k.accent, id == tb->hover ? 225 : 255);
                 ink = k.accentIcon;
             } else if (id == tb->hover || open) {
                 CanvasRoundRect(c, (float)it.left, (float)it.top, (float)it.right, (float)it.bottom, ir);
-                CanvasFill(c, k.hover);
+                CanvasFill(c, p.hover, p.hoverAlpha);
             }
             if (id == TB_FONT || id == TB_FONT_SIZE) {
                 wchar_t text[LF_FACESIZE];
@@ -966,21 +1078,6 @@ void TbDraw(const Toolbar* tb, Canvas* c, const TbState* st)
             }
         }
     }
-    const RECT& t = tb->tip;
-    if (!IsRectEmpty(&t) && IntersectRect(&test, &t, &c->clip)) {
-        CanvasRoundRect(c, (float)t.left, (float)t.top, (float)t.right, (float)t.bottom, (float)S(tb, 5));
-        CanvasFill(c, kTipBack, 235);
-        if (c->dc && tb->tipFont) {
-            int saved = SaveDC(c->dc);
-            IntersectClipRect(c->dc, c->clip.left, c->clip.top, c->clip.right, c->clip.bottom);
-            SelectObject(c->dc, tb->tipFont);
-            SetBkMode(c->dc, TRANSPARENT);
-            SetTextColor(c->dc, RGB(0xF2, 0xF2, 0xF2));
-            RECT tr = t;
-            DrawTextW(c->dc, tb->tipText, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            RestoreDC(c->dc, saved);
-            GdiFlush();
-        }
-    }
+    DrawGlassTooltip(c, tb->tip, tb->tipText, tb->tipFont, p, tb->dpi);
     DrawPop(tb, c, st);
 }

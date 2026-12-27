@@ -560,6 +560,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (cd->dwData == NEONSNIP_CMD_INTERNAL_NOTIFY) return OnNotify(cd);
         return HandleCommand((WPARAM)cd->dwData);
     }
+    case WM_SETTINGCHANGE:
+        if (!lp || lstrcmpiW((LPCWSTR)lp, L"ImmersiveColorSet") == 0) TrayRefreshTheme(hwnd);
+        return 0;
     case WM_CLOSE:
         DestroyWindow(hwnd);
         return 0;

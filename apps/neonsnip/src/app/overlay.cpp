@@ -105,8 +105,6 @@ static OverlayState g;
 static const wchar_t kClass[] = L"NeonSnipOverlay";
 static const int kDragThreshold = 3;   // pixels of movement before a press becomes a drag
 static const int kBand = 128;          // rows per compose band
-static const COLORREF kPill = RGB(0x00, 0x00, 0x00);
-static const DWORD kAccent = 0x2F6FEB;
 enum { CH_BAR = 1, CH_TB = 2 };   // Change flags: the mode bar or the toolbar must be repainted
 
 // The frozen screen for the blur tool: the frames, limited to the selection.
@@ -281,10 +279,13 @@ static POINT HandlePoint(const RECT& r, int i)
 
 static void DrawHandle(Canvas* c, POINT p, int half, DWORD fill)
 {
-    float l = p.x - half + 0.0f, t = p.y - half + 0.0f, r = p.x + half + 1.0f, b = p.y + half + 1.0f;
-    CanvasRoundRect(c, l, t, r, b, 1.5f);
-    CanvasFill(c, 0x202020);
-    CanvasRoundRect(c, l + 1, t + 1, r - 1, b - 1, 1.0f);
+    float cx = p.x + 0.5f, cy = p.y + 0.5f;
+    float r = (float)half + 0.8f;
+    CanvasDisc(c, cx, cy + 1.0f, r + 1.4f);
+    CanvasFill(c, 0x000000, 75);
+    CanvasDisc(c, cx, cy, r + 0.4f);
+    CanvasFill(c, g.bar.pal.accent);
+    CanvasDisc(c, cx, cy, r - 1.3f);
     CanvasFill(c, fill);
 }
 
@@ -314,8 +315,8 @@ static void DrawAnnotations(Canvas* band, const RECT& hl)
         const Shape* sh = &g.doc.shapes[g.picked];
         const ITool* tool = ToolById(sh->tool);
         RECT b = sh->bounds;
-        CanvasRectStroke(band, b.left + 0.5f, b.top + 0.5f, b.right - 0.5f, b.bottom - 0.5f, 0.5f);
-        CanvasFill(band, kAccent);
+        CanvasRectStroke(band, b.left + 0.5f, b.top + 0.5f, b.right - 0.5f, b.bottom - 0.5f, 0.75f);
+        CanvasFill(band, g.bar.pal.accent);
         POINT hp[kMaxHandles];
         int n = tool ? tool->Handles(sh, hp) : 0;
         for (int i = 0; i < n; i++) DrawHandle(band, hp[i], HandleHalfAt(hp[i]), 0xFFFFFF);
@@ -359,8 +360,6 @@ static void ComposeRect(OverlayWindow* w, int index, HDC dc, RECT c)
         if (!inside) GdiAlphaBlend(g.bandDC, 0, 0, cw, bh, g.blackDC, 0, 0, 1, 1, dim);
         SetViewportOrgEx(g.bandDC, -b.left, -b.top, nullptr);
         if (sel && !inside && IntersectRect(&part, &outer, &b)) {
-            FrameRect(g.bandDC, &outer, g.darkBrush);
-            FrameRect(g.bandDC, &inner, g.lightBrush);
             if (IntersectRect(&part, &selLocal, &b))
                 BitBlt(g.bandDC, part.left, part.top, part.right - part.left, part.bottom - part.top, w->frameDC,
                        part.left, part.top, SRCCOPY);
@@ -373,6 +372,16 @@ static void ComposeRect(OverlayWindow* w, int index, HDC dc, RECT c)
         Canvas cv;
         bool canvas = CanvasInit(&cv, g.bandBits, g.bandW, vb.left, vb.top, vb, g.bandDC, g.mask, g.maskCap);
         cv.source = &g_source;
+        if (canvas && sel && !inside && IntersectRect(&part, &outer, &b)) {
+            // Crisp NeonStart accent frame outside the selection with subtle dark contrast edge.
+            CanvasRectStroke(&cv, hl.left - 1.5f, hl.top - 1.5f, hl.right + 1.5f, hl.bottom + 1.5f, 1.0f);
+            CanvasFill(&cv, 0x000000, 95);
+            CanvasRectStroke(&cv, hl.left - 1.0f, hl.top - 1.0f, hl.right + 1.0f, hl.bottom + 1.0f, 0.85f);
+            CanvasFill(&cv, g.bar.pal.accent);
+        } else if (sel && !inside && IntersectRect(&part, &outer, &b)) {
+            FrameRect(g.bandDC, &outer, g.darkBrush);
+            FrameRect(g.bandDC, &inner, g.lightBrush);
+        }
         if (canvas && sel) {
             DrawAnnotations(&cv, hl);
             if (handles)
@@ -381,34 +390,45 @@ static void ComposeRect(OverlayWindow* w, int index, HDC dc, RECT c)
                     DrawHandle(&cv, hp, HandleHalfAt(hp), 0xFFFFFF);
                 }
         }
-        SetViewportOrgEx(g.bandDC, -b.left, -b.top, nullptr);
-        if (sel && !IsRectEmpty(&pill) && IntersectRect(&part, &pill, &b)) {
-            int radius = Scale(w, 8);
-            HGDIOBJ ob = SelectObject(g.bandDC, g.pillBrush);
-            HGDIOBJ op = SelectObject(g.bandDC, GetStockObject(NULL_PEN));
-            RoundRect(g.bandDC, pill.left, pill.top, pill.right + 1, pill.bottom + 1, radius, radius);
-            SelectObject(g.bandDC, op);
-            SelectObject(g.bandDC, ob);
-            HGDIOBJ of = SelectObject(g.bandDC, w->font);
-            SetBkMode(g.bandDC, TRANSPARENT);
-            SetTextColor(g.bandDC, RGB(255, 255, 255));
-            int pad = Scale(w, 6);
-            TextOutW(g.bandDC, pill.left + pad, pill.top + pad, text, textLen);
-            SelectObject(g.bandDC, of);
+        RECT pillVirt = g.readout;
+        RECT pillPad = pillVirt;
+        int shPad = Scale(w, 14);
+        if (!IsRectEmpty(&pillPad)) InflateRect(&pillPad, shPad, shPad);
+        if (sel && !IsRectEmpty(&pillVirt) && IntersectRect(&part, &pillPad, &vb)) {
+            if (canvas) {
+                float pr = (float)Scale(w, 9);
+                DrawGlassPanel(&cv, pillVirt, pr, g.s->barStyle == BAR_BLUR, g.bar.pal, w->frame->dpi);
+            }
+            SetViewportOrgEx(g.bandDC, -b.left, -b.top, nullptr);
+            if (!canvas) {
+                int radius = Scale(w, 9);
+                HGDIOBJ ob = SelectObject(g.bandDC, g.pillBrush);
+                HGDIOBJ op = SelectObject(g.bandDC, GetStockObject(NULL_PEN));
+                RoundRect(g.bandDC, pill.left, pill.top, pill.right + 1, pill.bottom + 1, radius, radius);
+                SelectObject(g.bandDC, op);
+                SelectObject(g.bandDC, ob);
+            }
+            if (IntersectRect(&part, &pill, &b)) {
+                GdiFlush();
+                HGDIOBJ of = SelectObject(g.bandDC, w->font);
+                SetBkMode(g.bandDC, TRANSPARENT);
+                SetTextColor(g.bandDC, RgbToColorref(g.bar.pal.text));
+                RECT tr = pill;
+                DrawTextW(g.bandDC, text, textLen, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(g.bandDC, of);
+            }
         }
         if (barHere && IntersectRect(&part, &barLocal, &b)) {
-            // bar_style=blur: frosted backgrounds first, on the canvas, then the bar's
-            // contents with GDI. The bar draws in virtual-screen pixels.
+            // NeonStart floating glass panel (with drop shadow, frosted blur or solid fallback, top sheen, hairline rim).
             bool frosted = false;
-            if (canvas && g.s->barStyle == BAR_BLUR) {
+            if (canvas) {
+                SetViewportOrgEx(g.bandDC, -vb.left, -vb.top, nullptr);
                 GdiFlush();
-                bool dark = ThemeIsDark(g.s->theme);
-                int blurPx = MulDiv(40, (int)g.bar.dpi, 96);
-                float r = (float)MulDiv(10, (int)g.bar.dpi, 96);
-                DWORD tint = dark ? 0x000000 : 0xF7F7F8, edge = dark ? 0x3A3A3E : 0xC9C9CE;
-                frosted = DrawFrost(&cv, g.bar.box, r, blurPx, tint, FrostAlpha(dark), edge);
-                if (frosted && g.bar.menuOpen)
-                    frosted = DrawFrost(&cv, g.bar.menu, r, blurPx, tint, FrostAlpha(dark), edge);
+                bool wantFrost = g.s->barStyle == BAR_BLUR;
+                DrawGlassPanel(&cv, g.bar.box, (float)MulDiv(14, (int)g.bar.dpi, 96), wantFrost, g.bar.pal, g.bar.dpi);
+                if (g.bar.menuOpen)
+                    DrawGlassPanel(&cv, g.bar.menu, (float)MulDiv(12, (int)g.bar.dpi, 96), wantFrost, g.bar.pal, g.bar.dpi);
+                frosted = true;
             }
             SetViewportOrgEx(g.bandDC, -b.left - m.left, -b.top - m.top, nullptr);
             BarDraw(&g.bar, g.bandDC, g.mode, frosted, canvas ? &cv : nullptr);
@@ -472,10 +492,11 @@ static Snapshot Take()
     s.shown = Highlight(&s.hl);
     if (!s.shown) SetRectEmpty(&s.hl);
     s.readout = g.readout;
+    if (!IsRectEmpty(&s.readout)) InflateRect(&s.readout, 20, 20);
     s.bar = BarExtent(&g.bar);
     s.tb = TbExtent(&g.tb);
     s.barMonitor = g.bar.monitor;
-    s.ring = Finished() ? g.handleHalf + 3 : 2;
+    s.ring = Finished() ? g.handleHalf + 6 : 4;
     return s;
 }
 
@@ -1655,8 +1676,7 @@ static int TakeForeground(HWND hwnd)
 
 static HFONT ReadoutFont(UINT dpi)
 {
-    return CreateFontW(-MulDiv(13, (int)dpi, 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    return NeonUiFont(dpi, 12, FW_SEMIBOLD);
 }
 
 OverlayAction OverlayRun(const OverlayInput* in, OverlayResult* out)
@@ -1707,7 +1727,7 @@ OverlayAction OverlayRun(const OverlayInput* in, OverlayResult* out)
         return OVERLAY_FAILED;
     }
     g.blackOld = SelectObject(g.blackDC, g.black);
-    g.pillBrush = CreateSolidBrush(kPill);
+    g.pillBrush = CreateSolidBrush(RgbToColorref(g.bar.pal.solidBack));
     g.lightBrush = CreateSolidBrush(RGB(255, 255, 255));
     g.darkBrush = CreateSolidBrush(RGB(0x20, 0x20, 0x20));
 

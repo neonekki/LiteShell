@@ -12,7 +12,9 @@
 
 // Shows a toast. img (may be null) is copied into a thumbnail at once. monitor is the
 // monitor rectangle in virtual-screen pixels, dpi its DPI. path may be null or empty.
-void ToastShow(const wchar_t* title, const wchar_t* path, const Image* img, RECT monitor, UINT dpi, int durationMs);
+// theme: THEME_SYSTEM, THEME_DARK or THEME_LIGHT (defaults to THEME_SYSTEM).
+void ToastShow(const wchar_t* title, const wchar_t* path, const Image* img, RECT monitor, UINT dpi, int durationMs,
+               int theme = 0);
 
 // Opens Explorer on the folder of path with the file selected (open_folder_after_save, toast click).
 void ShowInFolder(const wchar_t* path);

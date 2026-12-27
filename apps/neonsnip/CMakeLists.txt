@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(NeonSnip VERSION 0.10.2 LANGUAGES CXX RC)
+project(NeonSnip VERSION 0.10.3 LANGUAGES CXX RC)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "NeonSnip builds for x64 only.")
@@ -64,7 +64,7 @@ target_include_directories(Neond PRIVATE res ${NEOND_DIR})
 # The resource compiler's dependency scan misses ICON and RCDATA files: list them so a
 # changed icon or default settings file rebuilds the exe.
 set_source_files_properties(${NEOND_DIR}/neond.rc PROPERTIES OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/res/NeonTools.ico;${CMAKE_CURRENT_SOURCE_DIR}/res/settings.default.ini")
+    "${CMAKE_CURRENT_SOURCE_DIR}/res/NeonTools.ico;${CMAKE_CURRENT_SOURCE_DIR}/res/NeonTools-tray-dark.ico;${CMAKE_CURRENT_SOURCE_DIR}/res/NeonTools-tray-light.ico;${CMAKE_CURRENT_SOURCE_DIR}/res/settings.default.ini")
 target_link_libraries(Neond PRIVATE neonsnip_common user32)
 
 # Capture core: grab, crop, encode, clipboard, file names. No UI, so other tools can reuse it.
@@ -100,6 +100,7 @@ set_source_files_properties(src/core/capture.cpp src/core/export.cpp src/tools/c
 # capture is encoded.
 add_executable(NeonSnip WIN32
     src/app/main.cpp
+    src/app/theme.cpp
     src/app/overlay.cpp
     src/app/modebar.cpp
     src/app/toolbar.cpp

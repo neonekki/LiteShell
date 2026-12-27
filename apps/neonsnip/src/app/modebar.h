@@ -4,6 +4,7 @@
 // that virtual-screen pixels can be used directly.
 #pragma once
 #include <windows.h>
+#include "app/theme.h"
 #include "tools/canvas.h"
 #include "core/capture.h"
 
@@ -30,6 +31,7 @@ struct ModeBar {
     int hover;                   // hit id under the cursor, BAR_NONE if none
     int tipW[4];                 // width of each segment's hover label
     BarColors colors;
+    NeonPalette pal;
 };
 
 // theme: THEME_SYSTEM, THEME_DARK or THEME_LIGHT from settings.h. THEME_SYSTEM reads the

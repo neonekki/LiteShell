@@ -141,6 +141,63 @@ void CanvasRoundRect(Canvas* c, float l, float t, float r, float b, float radius
     }
 }
 
+// Anti-aliased rounded border drawn strictly inside (l,t,r,b), matching NeonStart's Outline().
+void CanvasRoundRectStroke(Canvas* c, float l, float t, float r, float b, float radius, float width)
+{
+    if (r <= l || b <= t || width <= 0.0f) return;
+    float hw = width * 0.5f;
+    float il = l + hw, it = t + hw, ir = r - hw, ib = b - hw;
+    if (ir <= il || ib <= it) {
+        CanvasRoundRect(c, l, t, r, b, radius);
+        return;
+    }
+    RECT rr;
+    if (!Range(c, l - 1.0f, t - 1.0f, r + 1.0f, b + 1.0f, &rr)) return;
+    float cx = (il + ir) * 0.5f, cy = (it + ib) * 0.5f, hx = (ir - il) * 0.5f, hy = (ib - it) * 0.5f;
+    float rad = Maxf(0.0f, Minf(radius - hw, Minf(hx, hy)));
+    for (int y = rr.top; y < rr.bottom; y++) {
+        float qy = fabsf(y + 0.5f - cy) - (hy - rad);
+        for (int x = rr.left; x < rr.right; x++) {
+            float qx = fabsf(x + 0.5f - cx) - (hx - rad);
+            float ox = Maxf(qx, 0.0f), oy = Maxf(qy, 0.0f);
+            float sd = sqrtf(ox * ox + oy * oy) + Minf(Maxf(qx, qy), 0.0f) - rad;
+            float cov = hw + 0.5f - fabsf(sd);
+            if (cov > 0.0f) Put(c, x, y, cov > 1.0f ? 1.0f : cov);
+        }
+    }
+}
+
+// Soft ambient drop shadow strictly outside the panel (leaves the translucent interior clean).
+void CanvasDropShadow(Canvas* c, float l, float t, float r, float b, float radius, float spread, float offsetY)
+{
+    if (r <= l || b <= t || spread <= 0.5f) return;
+    RECT rr;
+    if (!Range(c, l - spread, t + offsetY - spread, r + spread, b + offsetY + spread, &rr)) return;
+    float cx = (l + r) * 0.5f, cy = (t + b) * 0.5f, hx = (r - l) * 0.5f, hy = (b - t) * 0.5f;
+    float rad = Minf(radius, Minf(hx, hy));
+    float scy = cy + offsetY;
+    float invSpread = 1.0f / spread;
+    for (int y = rr.top; y < rr.bottom; y++) {
+        float py = y + 0.5f;
+        float qy = fabsf(py - cy) - (hy - rad);
+        float sqy = fabsf(py - scy) - (hy - rad);
+        for (int x = rr.left; x < rr.right; x++) {
+            float px = x + 0.5f;
+            float qx = fabsf(px - cx) - (hx - rad);
+            float ox = Maxf(qx, 0.0f), oy = Maxf(qy, 0.0f);
+            float panelSd = sqrtf(ox * ox + oy * oy) + Minf(Maxf(qx, qy), 0.0f) - rad;
+            if (panelSd < -0.5f) continue;   // strictly inside the panel
+            float outerFade = Clamp01(panelSd + 0.5f);
+            float soy = Maxf(sqy, 0.0f);
+            float sd = sqrtf(ox * ox + soy * soy) + Minf(Maxf(qx, sqy), 0.0f) - rad;
+            if (sd >= spread) continue;
+            float u = sd <= 0.0f ? 1.0f : (1.0f - sd * invSpread);
+            float cov = u * u * u * outerFade;   // smooth cubic ambient falloff
+            if (cov > 0.004f) Put(c, x, y, cov);
+        }
+    }
+}
+
 // Exact area of the pixel at x..x+1 inside lo..hi.
 static inline float Span(int x, float lo, float hi)
 {

@@ -239,7 +239,7 @@ static void Feedback(const Settings& s, const ExportOutcome& o, const Image* img
     if (soundNow && s.playSound) PlayDoneSound(false);
     if (s.showToast) {
         const wchar_t* title = o.copied && o.saved ? L"Copied and saved" : o.copied ? L"Copied to clipboard" : L"Saved";
-        ToastShow(title, o.saved ? o.path : nullptr, img, monitor, dpi, s.toastDurationMs);
+        ToastShow(title, o.saved ? o.path : nullptr, img, monitor, dpi, s.toastDurationMs, s.theme);
     }
 }
 

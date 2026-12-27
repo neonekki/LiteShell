@@ -45,6 +45,8 @@ void CanvasSegment(Canvas* c, float x0, float y0, float x1, float y1, float half
 void CanvasDisc(Canvas* c, float cx, float cy, float r);
 void CanvasPolygon(Canvas* c, const float* xy, int n);                                     // convex, any winding
 void CanvasRoundRect(Canvas* c, float l, float t, float r, float b, float radius);         // filled
+void CanvasRoundRectStroke(Canvas* c, float l, float t, float r, float b, float radius, float width); // inside edges
+void CanvasDropShadow(Canvas* c, float l, float t, float r, float b, float radius, float spread, float offsetY); // outside only
 void CanvasRectStroke(Canvas* c, float l, float t, float r, float b, float halfWidth);     // square corners,
                                                                                            // centered on the edges
 // Blends the built coverage in color (0xRRGGBB) at alpha 0..255, then clears the mask.
