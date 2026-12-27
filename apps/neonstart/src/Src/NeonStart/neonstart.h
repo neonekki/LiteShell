@@ -33,19 +33,22 @@ wuc::SpriteVisual Paint(float w, float h, float scale, Draw const& draw);  // ne
 void Repaint(wuc::SpriteVisual const& sprite, float scale, Draw const& draw);
 void GfxTrim();  // frees what the drawing devices keep for the next paint
 D2D1_COLOR_F Rgb(uint32_t rgb, float alpha = 1);
-enum class Font { Text, Semibold, Icon };
+enum class Font { Text, Semibold, Icon, Mono };
 void Fill(DC* dc, D2D1_RECT_F r, float radius, D2D1_COLOR_F color);
 void Outline(DC* dc, D2D1_RECT_F r, float radius, D2D1_COLOR_F color, float width);  // rounded border inside r
 void Text(DC* dc, std::wstring_view s, float size, Font font, D2D1_RECT_F r, D2D1_COLOR_F color,
           DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING);
+void TextWrap(DC* dc, std::wstring_view s, float size, Font font, D2D1_RECT_F r, D2D1_COLOR_F color);
 float TextWidth(std::wstring_view s, float size, Font font);
 size_t TextCharAt(std::wstring_view s, float size, Font font, float x);  // nearest character boundary to x
 // Text with characters [hit, hit + hitLen) in semibold and hitColor, for search matches.
 void TextHit(DC* dc, std::wstring_view s, float size, D2D1_RECT_F r, D2D1_COLOR_F color, size_t hit, size_t hitLen, D2D1_COLOR_F hitColor);
 void Image(DC* dc, IWICBitmapSource* bmp, D2D1_RECT_F r);
+void ImageContain(DC* dc, IWICBitmapSource* bmp, D2D1_RECT_F r);
 void CircleImage(DC* dc, IWICBitmapSource* bmp, D2D1_RECT_F r);
 Bitmap IconOf(IWICImagingFactory* wic, IShellItem* item, int px);
 Bitmap LoadImageFile(std::wstring const& path);
+Bitmap LoadImageThumb(std::wstring const& path, int maxPx);
 uint32_t Dominant(uint32_t const* px, size_t n);  // the most vivid hue among premultiplied BGRA pixels; 0 when they are all gray
 uint32_t IconColor(IWICBitmapSource* bmp);         // the same for an icon
 
@@ -86,8 +89,8 @@ bool CanHibernate();     // hibernation turned on (powercfg /hibernate on)
 std::wstring UserName();
 Bitmap UserPicture();
 
-// search.cpp: the 6 search sources, command prefixes, and their ranking.
-enum class Kind { Calc, Run, App, Setting, File, Web, Power, Prefix };  // Power: target is the Power value; Prefix: Bar quick-command starter
+// search.cpp: the 6 search sources, command prefixes, enhanced math calculator, and their ranking.
+enum class Kind { Calc, Run, App, Setting, File, Web, Power, Prefix, Command, Quicklink, Script, Process, Section };
 enum class Prefix { None, Run, Calc, Web, Files, Settings };
 struct ParsedQuery {
   Prefix prefix = Prefix::None;
@@ -99,6 +102,11 @@ struct Result {
   std::wstring name, sub, target;
   Bitmap icon;
   size_t hit = 0, hitLen = 0;  // matched characters in name
+  std::wstring id;             // stable id for Bar Favorites & Aliases
+  std::wstring arg;            // inline argument (e.g. "gh query" -> arg = "query")
+  std::wstring argPlaceholder; // non-empty when the item accepts an inline argument
+  std::wstring badge;          // optional right-aligned label override (e.g. RAM usage or alias)
+  wchar_t const* glyph = nullptr;
 };
 enum Chip { ChipAll, ChipApps, ChipFiles, ChipSettings };
 // Calculator or path row, then matches by score, then files, then web. `files` come from FileSearch.
@@ -106,15 +114,70 @@ std::vector<Result> Search(std::wstring_view query, Chip chip, std::vector<Entry
                            std::vector<std::pair<std::wstring, uint64_t>> const& used = {},
                            bool withSettings = true, std::vector<Entry> const& tasks = {});
 bool NameMatches(std::wstring_view name, std::wstring_view query);  // a word of name starts with query
+int MatchQuery(std::wstring_view name, std::wstring_view query, size_t* at = nullptr);  // 0 start, 1 later word, 2 initials, -1 none
+bool TypoQuery(std::wstring_view name, std::wstring_view query);
+std::wstring UrlEncodeText(std::wstring_view s);
+std::wstring FileTypeOf(std::wstring const& path);
 // Every Control Panel task ("Adjust the appearance and performance of Windows"), from the shell's All Tasks folder: no
 // Windows Search needed. target: the task's parsing name, which Run looks up again, as task items do not parse back.
 std::vector<Entry> LoadTasks();
 // Queries the Windows Search index on a worker thread. Posts msg with wParam = gen, lParam = new std::vector<Result>.
-void FileSearch(HWND hwnd, UINT msg, std::wstring query, unsigned gen, int iconPx);
+void FileSearch(HWND hwnd, UINT msg, std::wstring query, unsigned gen, int iconPx, size_t maxResults = 6);
 void Run(Result const& r);
 void CopyClipboardText(std::wstring const& text);
 void LoadCommands();  // any thread: lists the programs on PATH for the run row
 int SelfCheck();  // failed checks; `NeonStart.exe -selftest` returns it
+
+// raycast.cpp: Bar's bloatless Raycast features (Quicklinks, Script Commands, System Commands, Process Manager, File Preview).
+struct Quicklink {
+  std::wstring id, name, link, alias;
+};
+enum class ScriptMode { Terminal, Silent, Compact, FullOutput };
+struct ScriptCmd {
+  std::wstring id, title, desc, path, alias, argPlaceholder;
+  ScriptMode mode = ScriptMode::Terminal;
+};
+struct SysCmd {
+  std::wstring id, name, desc, keywords;
+  wchar_t const* glyph;
+  bool opensView = false;
+};
+struct ProcInfo {
+  DWORD pid = 0;
+  std::wstring name, path;
+  uint64_t memBytes = 0;
+  bool hasWindow = false;
+  Bitmap icon;
+};
+struct FilePreview {
+  std::wstring path, name, folder, type, sizeText, modifiedText;
+  bool isDir = false, isImage = false, isText = false;
+  Bitmap thumb, icon;
+  std::wstring textSnippet;
+};
+struct ScriptRunResult {
+  bool ok = false;
+  DWORD exitCode = 0;
+  std::wstring title, output, compactLine;
+};
+std::vector<SysCmd> const& SystemCommands();
+std::wstring RunSystemCommand(std::wstring const& id, bool* ok = nullptr);  // returns toast text
+std::vector<Quicklink> LoadQuicklinks();
+void SaveQuicklinks(std::vector<Quicklink> const& links);
+std::wstring QuicklinksFilePath();
+std::wstring ExpandQuicklink(std::wstring const& link, std::wstring_view arg);
+bool QuicklinkHasQuery(std::wstring_view link);
+std::wstring ScriptsFolderPath(std::wstring const& customDir);
+void EnsureScriptsFolder(std::wstring const& customDir);
+std::vector<ScriptCmd> LoadScripts(std::wstring const& customDir);
+void RunScriptAsync(ScriptCmd cmd, std::wstring arg, HWND hwnd, UINT doneMsg);  // posts lParam = new ScriptRunResult
+std::vector<ProcInfo> LoadProcesses(int iconPx);
+bool KillProcessByPid(DWORD pid, std::wstring* err = nullptr);
+void RequestFilePreview(HWND hwnd, UINT msg, std::wstring path, unsigned gen, int iconPx);  // posts wParam = gen, lParam = new FilePreview
+bool MoveToRecycleBin(std::wstring const& path);
+void OpenInTerminal(std::wstring const& path);
+std::wstring FormatSize(uint64_t bytes);
+int RaycastSelfCheck();
 
 // prefs.cpp: %APPDATA%\NeonStart\settings.ini (schema version 1) and state.json (pins, most used).
 struct Pin {
@@ -138,13 +201,15 @@ struct Settings {
   bool recent = true, top = true, files = true, settings = true;
   bool folders = true, commands = true, actions = true;  // Search: folders among the files, run rows, power and lock rows
   int web = 0;                                           // Search: 0 the default browser's engine, then kWebEngines in search.cpp
-  std::wstring hide, locations;                          // Search: ';' separated name patterns to leave out (*.log), folders to search
+  std::wstring hide, locations, scriptsDir;              // Search: ';' separated name patterns, folders to search, custom Bar scripts folder
   bool mostUsed = false;   // Classic: most used apps lead the first page, above the folders
   // Footer power buttons; with none on (the default, in both layouts), one button opens the power menu.
   bool pLock = false, pSignOut = false, pSleep = false, pHibernate = false, pRestart = false, pShutDown = false;
   bool enabled = false;  // NeonStart replaces the Windows Start menu; off until the user turns it on from the tray
   bool hasPins = false;  // false until the user's pins are saved once
   std::vector<Pin> pins;
+  std::vector<std::wstring> favorites;  // Bar: ordered stable IDs pinned to Favorites
+  std::vector<std::pair<std::wstring, std::wstring>> aliases;  // Bar: {id, alias}
   uint64_t since = 0;      // FILETIME of the last Ranking reset: search ignores Windows' run counts of apps not started after it
   std::vector<std::pair<std::wstring, uint64_t>> used;  // apps opened from NeonStart, newest first: target, FILETIME
 };

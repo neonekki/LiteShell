@@ -34,7 +34,8 @@
 using namespace std::chrono_literals;
 using ms = std::chrono::milliseconds;
 
-constexpr UINT WM_APP_LOADED = WM_APP + 1, WM_APP_REBUILD = WM_APP + 2, WM_APP_FILES = WM_APP + 3, WM_APP_TRAY = WM_APP + 4, WM_APP_APPS = WM_APP + 5;
+constexpr UINT WM_APP_LOADED = WM_APP + 1, WM_APP_REBUILD = WM_APP + 2, WM_APP_FILES = WM_APP + 3, WM_APP_TRAY = WM_APP + 4, WM_APP_APPS = WM_APP + 5,
+               WM_APP_PREVIEW = WM_APP + 6, WM_APP_SCRIPT = WM_APP + 7, WM_APP_PROCS = WM_APP + 8;
 // Sizes in DIPs: panel, padding, corner radius, content area beside the search bar (and above the footer in Modern).
 // SetLayout() fills them for the Modern or Classic layout and the Compact view at each Build().
 static float W, H, PAD, R, CW, CH, LIST_Y, LIST_H, TILE_W, RES_H;
@@ -113,6 +114,13 @@ struct PopItem {
   std::wstring label;
   std::function<void()> act, menu;
 };
+enum class BarView { Root, FileSearch, KillProcess, Quicklinks, QuicklinkForm, AliasForm, ScriptOutput };
+struct ActionItem {
+  wchar_t const* glyph;
+  std::wstring label, shortcut;
+  bool destructive = false;
+  std::function<void()> act;
+};
 
 static struct {
   HWND hwnd{};
@@ -169,13 +177,41 @@ static struct {
   float edgePx = 1;
   int fitGen = 0;  // the latest resize animation; only it narrows the window region when done
   wuc::ContainerVisual content{nullptr}, resClip{nullptr};
-  wuc::SpriteVisual divider{nullptr}, barFoot{nullptr}, barAction{nullptr}, resThumb{nullptr};  // Bar: hairline, bottom action bar, clear/quick icon; search scrollbar
+  wuc::SpriteVisual divider{nullptr}, barFoot{nullptr}, barAction{nullptr}, resThumb{nullptr};  // Bar: hairline, bottom action bar, scrollbar
   bool barQuick = false, barFootOn = false;
-  D2D1_RECT_F footChips[4]{}, footPrimary{}, footActions{};  // Bar bottom action bar hit targets (panel DIPs relative to barFoot)
+  D2D1_RECT_F footChips[4]{}, footPrimary{}, footActions{}, barBackRect{}, barScopeRect{};  // Bar hit targets
   std::vector<wuc::SpriteVisual> resRows;  // one surface per result row, reused between searches; resLive shows it
-  std::vector<float> resRowH;              // height each resRows[i] surface was created at (for Hero calc card transitions)
+  std::vector<float> resRowH, resRowY;     // height & Y offset of each result row (sections, calc hero, normal rows)
   std::vector<std::wstring> resSig;        // what each of those surfaces shows, so an unchanged row is not painted again
-  float pillH = 0;                         // current height of g.pill surface
+  float pillH = 0, resListW = 0;           // current height of g.pill and width of result rows (full vs split pane)
+  // Bar Raycast state: navigation stack, Quicklinks, Scripts, Processes, File Preview, Inline Arguments, Forms, Action Panel, Toast
+  BarView barView = BarView::Root;
+  std::vector<Quicklink> quicklinks;
+  std::vector<ScriptCmd> scripts;
+  std::vector<ProcInfo> procs;
+  bool procsLoading = false;
+  bool argMode = false;
+  Result argItem{};
+  wuc::SpriteVisual previewPane{nullptr}, formPane{nullptr}, scriptPane{nullptr}, actionPanel{nullptr};
+  std::unique_ptr<FilePreview> preview;
+  unsigned previewGen = 0;
+  std::wstring previewPath;
+  std::vector<Result> fileRecent;
+  int formField = 0;  // QuicklinkForm: 0 Name, 1 Link, 2 Alias
+  std::wstring formVals[3], formEditId, aliasTargetId, aliasTargetName;
+  ScriptRunResult scriptOut{};
+  ScriptCmd lastScript{};
+  std::wstring lastScriptArg;
+  float scriptScroll = 0;
+  std::wstring toastText;
+  int toastKind = 0;  // 0 none, 1 ok, 2 working/info, 3 error
+  bool actionOpen = false;
+  std::vector<ActionItem> actions;
+  std::vector<size_t> actionFiltered;
+  std::wstring actionQuery;
+  int actionSel = 0;
+  D2D1_RECT_F actionRect{};
+  std::vector<D2D1_RECT_F> actionRowRects;
   std::vector<Live> resLive;
   std::vector<Live> prefLive;                      // settings rows
   std::vector<std::pair<Node*, Live>> treeLive;    // Classic's folder tree rows, top to bottom
@@ -246,37 +282,77 @@ static void PaintLens(DC* dc);
 static void PaintBarFoot(DC* dc);
 static void PaintBarAction(DC* dc);
 static void UpdateBarFoot();
+static void ShowToast(std::wstring text, int kind = 1);
+static void UpdateFilePreview();
+static void CloseActionPanel();
+static void OpenBarActions();
+static void PaintActionPanel(DC* dc);
+static void PaintScriptPane(DC* dc);
+static void RunSelectedAction();
+static void PushBarView(BarView v);
+static void PopBarView();
+static void RunBarResult(size_t i, bool admin = false);
+static bool HandleBarFormClick(float x, float y);
+static void RefreshBarData();
 static int AppIndex(std::wstring const& target);
 static std::vector<Entry> RecentItems();
 static bool Classic() { return g.set.layout == 1; }
 static bool Bar() { return g.set.layout == 2; }
-static Page Visible() { return (!g.query.empty() || (Bar() && g.barQuick && g.page == Home)) ? Find : g.page; }
+static Page Visible() { return Bar() ? (g.page == Prefs ? Prefs : Find) : (!g.query.empty() ? Find : g.page); }
 static bool Top() { return Bar() || (g.set.top && !Classic()); }  // Classic keeps Windows 7's search box at the bottom
+static bool BarSplit() { return Bar() && g.page != Prefs && g.barView == BarView::FileSearch; }
+static bool BarFormOrOutput() { return Bar() && g.page != Prefs && (g.barView == BarView::QuicklinkForm || g.barView == BarView::ScriptOutput); }
+static bool BarHasBack() { return Bar() && (g.page == Prefs || g.barView != BarView::Root); }
+static float SearchX() { return Bar() ? 0.f : PAD; }
+static float BarRowR() { return Bar() ? 8.f : INNER; }
 static float QS() { return Bar() ? (g.set.compact ? 15.f : 16.f) : 14.f; }  // search text size
-static float QX() { return Bar() ? 58.f : 45.f; }  // search text left: aligned with the result names
-static float ChipsH() { return Bar() ? 0.f : 38.f; }  // Bar puts filter pills in its bottom command bar
-static bool BarHero() { return Bar() && Visible() == Find && !g.results.empty() && g.results[0].kind == Kind::Calc; }
-static float HeroH() { return g.set.compact ? 76.f : 88.f; }
-static float RowH(size_t i) { return (i == 0 && BarHero()) ? HeroH() : RROW; }
-static float RowY(size_t i) { return i == 0 ? 0.f : RowH(0) + 2.f + float(i - 1) * (RROW + 2.f); }
-static float TotalResH() { return g.results.empty() ? RROW : RowY(g.results.size() - 1) + RowH(g.results.size() - 1); }
-static float BarFootH() { return Bar() && Visible() == Find ? (g.set.compact ? 32.f : 36.f) : 0.f; }
-// Bar's content height: none on compact Home, dynamic rows (including Hero calc card) on Find/Quick Access, or Settings.
-static float BarCH() {
-  if (Visible() == Home) return 0;
-  if (Visible() != Find) return 480;
+static std::wstring BarArgChipText() {
+  if (!Bar()) return {};
+  if (g.barView == BarView::AliasForm) return L"Alias: " + g.aliasTargetName;
+  if (g.argMode) return g.argItem.name;
+  return {};
+}
+static float BarArgChipW() {
+  const auto t = BarArgChipText();
+  return t.empty() ? 0.f : std::min(220.f, TextWidth(t, 12.f, Font::Semibold) + 24.f) + 10.f;
+}
+static float QX() { return Bar() ? (BarHasBack() ? 52.f : 48.f) + BarArgChipW() : 45.f; }
+static float ChipsH() { return Bar() ? 0.f : 38.f; }
+static float RowW() { return BarSplit() ? std::floor(CW * .45f) : CW; }
+static constexpr float SECH = 26.f;
+static bool IsSelectable(size_t i) { return i < g.results.size() && g.results[i].kind != Kind::Section; }
+static bool IsHeroRow(size_t i) {
+  return Bar() && g.barView == BarView::Root && i < g.results.size() && g.results[i].kind == Kind::Calc &&
+         (i == 0 || (i == 1 && g.results[0].kind == Kind::Section));
+}
+static float HeroH() { return g.set.compact ? 78.f : 88.f; }
+static float RowH(size_t i) {
+  if (i < g.results.size() && g.results[i].kind == Kind::Section) return SECH;
+  return IsHeroRow(i) ? HeroH() : RROW;
+}
+static void ComputeRowLayout() {
+  g.resRowY.resize(g.results.size());
+  float y = 0.f;
+  for (size_t i = 0; i < g.results.size(); ++i) {
+    if (i > 0 && g.results[i].kind == Kind::Section) y += 6.f;
+    g.resRowY[i] = y;
+    y += RowH(i) + (g.results[i].kind == Kind::Section ? 2.f : 2.f);
+  }
+}
+static float RowY(size_t i) { return i < g.resRowY.size() ? g.resRowY[i] : float(i) * (RROW + 2.f); }
+static float TotalResH() {
   if (g.results.empty()) return RROW;
-  const size_t show = std::min<size_t>(g.results.size(), g.set.rows);
-  if (BarHero()) return HeroH() + (show > 1 ? float(show - 1) * (RROW + 2.f) : 0.f);
-  return float(show) * (RROW + 2.f) - 2.f;
+  const size_t last = g.results.size() - 1;
+  return RowY(last) + RowH(last);
 }
-static float BarH() {
-  if (CH <= 0) return 2 * PAD + BAR;
-  return PAD + BAR + GAP + CH + PAD + BarFootH();
+static float BarFootH() { return Bar() ? (g.set.compact ? 34.f : 38.f) : 0.f; }
+// Bar's fixed Raycast-proportioned height: consistent across Root, File Search, Kill Process, Quicklinks, and Settings.
+static float BarCH() {
+  const int rows = std::clamp(g.set.rows, 6, 12);
+  return float(rows) * (RROW + 2.f) + 22.f;
 }
-static float BarMaxH() {
-  return PAD + BAR + GAP + std::max(480.f, HeroH() + 11 * (RROW + 2.f) + 36.f) + PAD;
-}
+static float BarH() { return BAR + 1.f + PAD + CH + PAD + BarFootH(); }
+static float BarMaxH() { return BarH(); }
 static void SetLayout() {  // Classic keeps Modern's padding, radii, footer and headers; it is narrower and taller, in two columns
   const bool c = Classic(), k = g.set.compact, lp = g.set.lessPadding;
   PAD = lp ? (k ? 8.f : 10.f) : (k ? 12.f : 18.f);
@@ -295,13 +371,15 @@ static void SetLayout() {  // Classic keeps Modern's padding, radii, footer and 
     H = PAD + BAR + GAP + CH + GAP + FOOT + 16;
   }
   RROW = CARD;
-  if (Bar()) {  // Uniform nested corners (R = PAD + INNER) and symmetric padding (GAP = 2 * PAD)
-    W = k ? 620.f : 680.f, RROW = k ? 40.f : 46.f;
-    PAD = lp ? (k ? 6.f : 8.f) : (k ? 10.f : 12.f);
-    BAR = k ? 44.f : 52.f;
-    R = PAD + INNER;
-    GAP = 2 * PAD;  // hairline sits dead-center with equal PAD above row 0 and below the last row
-    CW = SBW = LW = W - 2 * PAD;
+  if (Bar()) {  // True Raycast proportions: ~750x485, crisp 12px outer corners, edge-to-edge search bar & footer
+    W = k ? 680.f : 750.f;
+    RROW = k ? 38.f : 42.f;
+    PAD = lp ? 6.f : 8.f;
+    BAR = k ? 48.f : 56.f;
+    R = k ? 10.f : 12.f;
+    GAP = 0.f;
+    CW = LW = W - 2 * PAD;
+    SBW = W;
     CH = BarCH();
     H = BarH();
   }
@@ -309,9 +387,9 @@ static void SetLayout() {  // Classic keeps Modern's padding, radii, footer and 
   if (!Bar()) RES_H = std::floor((RES_H + 2) / (RROW + 2)) * (RROW + 2) - 2;  // whole rows
 }
 
-static float ContentY() { return Top() ? PAD + BAR + GAP : PAD; }  // content top
+static float ContentY() { return Bar() ? BAR + 1.f + PAD : Top() ? PAD + BAR + GAP : PAD; }  // content top
 static float FooterY() { return Classic() ? H - PAD - FOOT : H - 8 - FOOT; }  // Modern: in the middle of its strip
-static float SearchY() { return Top() ? PAD : Classic() ? FooterY() + (FOOT - BAR) / 2 : PAD + CH + GAP; }  // search bar top
+static float SearchY() { return Bar() ? 0.f : Top() ? PAD : Classic() ? FooterY() + (FOOT - BAR) / 2 : PAD + CH + GAP; }  // search bar top
 static float PrefTop() { return ContentY() + 38; }                   // settings list top
 static float HomeViewH() { return CH - LROW - 10; }                 // Classic's program list, above the All apps row
 
@@ -660,50 +738,18 @@ static void Land(Live const& l, int nth, ms after = 0ms) {
   if (from < 1) Go(v, L"Scale", float3{from, from, 1}, float3{1, 1, 1}, s.item, at);
   Animate(v, L"Opacity", 0.f, 1.f, 80ms, Ease(0, 0, .2f, 1), at);
 }
-// Bar: fits the panel to its content: compact command bar, results + bottom action bar, or settings.
+// Bar uses a consistent Raycast window frame (~750x485); Refit keeps divider/footer visibility in sync.
 static void Refit() {
   if (!Bar() || !g.panel) return;
-  const float oldH = H, newCH = BarCH();
-  const bool footOn = Visible() == Find;
-  const float newH = newCH > 0 ? PAD + BAR + GAP + newCH + PAD + (footOn ? BarFootH() : 0.f) : 2 * PAD + BAR;
-  if (CH == newCH && H == newH && g.barFootOn == footOn) return;
-  CH = newCH, H = newH, RES_H = CH, LIST_H = CH - 38;
+  const bool footOn = g.page != Prefs;
   g.barFootOn = footOn;
-  for (auto& p : g.pages) p.Size({CW, CH});
-  g.panelPx.cy = std::lround(H * g.scale);
-  const float2 size{W, H}, edge{W - g.edgePx, H - g.edgePx};
-  const float line = CH > 0 ? 1.f : 0.f, footH = g.set.compact ? 32.f : 36.f;
-  const float3 footAt = Snap(0, footOn ? H - footH : H);
-  if (!g.motion || !g.shown || g.closing) {
-    for (auto& v : g.frame) v.Size(size), SetNow(v, L"Size", size);
-    g.outline.Size(size), SetNow(g.outline, L"Size", size);
-    g.edge.Size(edge), SetNow(g.edge, L"Size", edge);
-    g.divider.StopAnimation(L"Opacity"), g.divider.Opacity(line);
-    g.content.Size({CW, CH}), SetNow(g.content, L"Size", float2{CW, CH});
-    if (g.resClip) g.resClip.Size({CW, RES_H}), SetNow(g.resClip, L"Size", float2{CW, RES_H});
-    if (g.barFoot) g.barFoot.Offset(footAt), SetNow(g.barFoot, L"Offset", footAt), g.barFoot.StopAnimation(L"Opacity"), g.barFoot.Opacity(footOn ? 1.f : 0.f);
-    if (g.shown && !g.closing && !g.popup) SetRegion(false);
-    return;
-  }
-  // Elastic Vain Start spring when expanding; critically-damped silk when collapsing so Size never dips negative.
-  SetRegion(true);
-  const bool growing = H > oldH;
-  const Spring fit = growing ? Look().fit : Spring{.96f, std::max(95, Look().fit.period - 25)};
-  auto batch = g.comp.CreateScopedBatch(wuc::CompositionBatchTypes::Animation);
-  for (auto& v : g.frame) Go(v, L"Size", std::nullopt, size, fit);
-  Go(g.outline, L"Size", std::nullopt, size, fit);
-  Go(g.edge, L"Size", std::nullopt, edge, fit);
-  Go(g.content, L"Size", std::nullopt, float2{CW, CH}, fit);
-  if (g.resClip) Go(g.resClip, L"Size", std::nullopt, float2{CW, RES_H}, fit);
-  Animate(g.divider, L"Opacity", std::nullopt, line, 95ms, Ease(0, 0, .2f, 1));
+  if (g.divider) g.divider.StopAnimation(L"Opacity"), g.divider.Opacity(1.f);
   if (g.barFoot) {
-    Go(g.barFoot, L"Offset", std::nullopt, footAt, fit);
-    Animate(g.barFoot, L"Opacity", std::nullopt, footOn ? 1.f : 0.f, footOn ? 110ms : 70ms, Ease(0, 0, .2f, 1));
+    const float fh = BarFootH();
+    const float3 footAt = Snap(0, H - fh);
+    g.barFoot.Offset(footAt), SetNow(g.barFoot, L"Offset", footAt);
+    g.barFoot.StopAnimation(L"Opacity"), g.barFoot.Opacity(footOn ? 1.f : 0.f);
   }
-  batch.End();
-  batch.Completed([gen = ++g.fitGen](auto&&, auto&&) {
-    if (gen == g.fitGen && g.shown && !g.closing && !g.popup) SetRegion(false);
-  });
 }
 
 // ---- hover and input
@@ -781,8 +827,9 @@ static void LayerHover(bool low) {
 static void ShowHover(D2D1_RECT_F r, float radius) {
   const float2 at{r.left, r.top}, size{r.right - r.left, r.bottom - r.top};
   g.hoverShape.CornerRadius({radius, radius});
-  LayerHover(g.excited.art && g.glass);
-  const auto color = WinColor(Lit(g.excited.art, HoverColor()));
+  const bool colorGlow = !Bar() && g.excited.art && g.glass;
+  LayerHover(colorGlow);
+  const auto color = WinColor(Bar() ? HoverColor() : Lit(g.excited.art, HoverColor()));
   if (g.motion && g.hoverOn) {  // melts from one app's color to the next as it slides
     auto a = g.comp.CreateColorKeyFrameAnimation();
     a.InsertKeyFrame(1, color, Ease(0, 0, .2f, 1));
@@ -852,12 +899,13 @@ static void Squeeze(bool on) {
 }
 
 static int ResultAt(float x, float y) {  // search row under a panel point, or -1
+  if (g.popup || g.actionOpen || Visible() != Find || BarFormOrOutput()) return -1;
   const float top = y - ContentY() - ChipsH();
-  if (g.popup || Visible() != Find || x < PAD || x >= PAD + CW || top < 0 || top >= RES_H) return -1;
+  if (x < PAD || x >= PAD + RowW() || top < 0 || top >= RES_H) return -1;
   const float t = top + g.resScroll;
   for (size_t i = 0; i < g.results.size(); ++i) {
     const float ry = RowY(i), rh = RowH(i);
-    if (t >= ry && t < ry + rh) return int(i);
+    if (t >= ry && t < ry + rh) return IsSelectable(i) ? int(i) : -1;
     if (ry > t) break;
   }
   return -1;
@@ -865,7 +913,7 @@ static int ResultAt(float x, float y) {  // search row under a panel point, or -
 
 static void PaintResRow(size_t i);
 static void Select(int i) {  // moves the selection pill to search row i
-  if (i == g.sel || i < 0 || i >= int(g.results.size())) return;
+  if (i == g.sel || i < 0 || i >= int(g.results.size()) || !IsSelectable(size_t(i))) return;
   const int old = g.sel;
   g.sel = i;
   for (int k : {old, i})
@@ -879,9 +927,23 @@ static void Select(int i) {  // moves the selection pill to search row i
     Go(g.pill, L"Offset", std::nullopt, to, Look().move);
   else
     g.pill.Offset(to), SetNow(g.pill, L"Offset", to);
+  if (BarSplit()) UpdateFilePreview();
 }
 
 static void OnMouse(float x, float y) {  // panel DIPs
+  if (g.actionOpen) {
+    HideHover();
+    for (size_t i = 0; i < g.actionRowRects.size(); ++i) {
+      if (In(g.actionRowRects[i], x, y)) {
+        if (g.actionSel != int(i)) {
+          g.actionSel = int(i);
+          if (g.actionPanel) Repaint(g.actionPanel, g.scale, PaintActionPanel);
+        }
+        return;
+      }
+    }
+    return;
+  }
   const Page page = Visible();
   for (size_t i = g.hots.size(); i-- > 0;) {  // last added is on top: popup items first
     if (!HotLive(i) || !In(HotRect(i), x, y)) continue;
@@ -892,14 +954,15 @@ static void OnMouse(float x, float y) {  // panel DIPs
     for (size_t i = 0; i < g.rows.size(); ++i)
       if (In(g.rows[i].r, x - PAD, y - ContentY() - LIST_Y + g.scroll)) return SetHover(-1, int(i));
   SetHover(-1, -1);
-  if (!g.popup && Bar() && g.barFootOn && y >= H - BarFootH() && y <= H) {
-    const float top = H - BarFootH(), fy = y - top;
-    if (!g.query.empty() && ParsePrefix(g.query).prefix == Prefix::None)
-      for (int c = 0; c < 4; ++c)
-        if (In(g.footChips[c], x, fy)) return ShowHover(Move(g.footChips[c], 0, top), 6.f);
-    if (!g.results.empty() && In(g.footPrimary, x, fy)) return ShowHover(Move(g.footPrimary, 0, top), 6.f);
-    if (!g.results.empty() && In(g.footActions, x, fy)) return ShowHover(Move(g.footActions, 0, top), 6.f);
-    return HideHover();
+  if (!g.popup && Bar()) {
+    if (BarHasBack() && In(g.barBackRect, x, y)) return ShowHover(g.barBackRect, 6.f);
+    if (g.barScopeRect.right > g.barScopeRect.left && In(g.barScopeRect, x, y)) return ShowHover(g.barScopeRect, 6.f);
+    if (g.barFootOn && y >= H - BarFootH() && y <= H) {
+      const float top = H - BarFootH(), fy = y - top;
+      if (g.footPrimary.right > g.footPrimary.left && In(g.footPrimary, x, fy)) return ShowHover(Move(g.footPrimary, 0, top), 6.f);
+      if (g.footActions.right > g.footActions.left && In(g.footActions, x, fy)) return ShowHover(Move(g.footActions, 0, top), 6.f);
+      return HideHover();
+    }
   }
   HideHover();
   Select(ResultAt(x, y));
@@ -1141,8 +1204,9 @@ static void FolderMenu(size_t pin, bool keyboard) {
 // ---- actions
 
 static void RunResult(size_t i, bool admin = false) {
+  if (Bar()) return RunBarResult(i, admin);
   const Result r = g.results[i];  // Hide() clears the query and the results
-  if (r.kind == Kind::Prefix) {  // Bar quick-command starter: fills the prefix and keeps the bar ready to type
+  if (r.kind == Kind::Prefix) {
     g.barQuick = false;
     SetWindowTextW(g.edit, r.target.c_str());
     SendMessageW(g.edit, EM_SETSEL, r.target.size(), r.target.size());
@@ -1155,6 +1219,7 @@ static void RunResult(size_t i, bool admin = false) {
 }
 
 static void ResultMenu(size_t i, bool keyboard) {
+  if (Bar()) return OpenBarActions();
   Result const& r = g.results[i];
   if (r.kind == Kind::App) AppMenu(r.target, keyboard);
   else if (r.kind == Kind::File) FileMenu(r.target, keyboard);
@@ -1173,12 +1238,16 @@ static void Activate() {
 }
 
 static void Context(bool keyboard) {  // right-click, Ctrl+K, the Menu key or Shift+F10
+  if (Bar() && g.page != Prefs) {
+    if (g.actionOpen) CloseActionPanel();
+    else OpenBarActions();
+    return;
+  }
   D2D1_RECT_F r;
   float radius;
   if (keyboard) {
     if (Visible() == Find && !g.results.empty() && g.hot < 0) {
-      if (Bar()) g.anchor = {W - 14, H - BarFootH() - 4};
-      else g.anchor = {PAD + 58, ContentY() + ChipsH() + RowY(size_t(g.sel)) + RowH(size_t(g.sel)) - g.resScroll - 4};
+      g.anchor = {PAD + 58, ContentY() + ChipsH() + RowY(size_t(g.sel)) + RowH(size_t(g.sel)) - g.resScroll - 4};
       return ResultMenu(g.sel, true);
     }
     if (!FocusRect(r, radius)) return;
@@ -1193,47 +1262,60 @@ static void Context(bool keyboard) {  // right-click, Ctrl+K, the Menu key or Sh
 }
 
 static void Click(float x, float y) {
+  if (g.actionOpen) {
+    for (size_t i = 0; i < g.actionRowRects.size(); ++i) {
+      if (In(g.actionRowRects[i], x, y)) {
+        g.actionSel = int(i);
+        return RunSelectedAction();
+      }
+    }
+    if (!In(g.actionRect, x, y)) CloseActionPanel();
+    return;
+  }
   OnMouse(x, y);
   if (g.hot >= 0 || g.row >= 0) return Activate();
   if (g.popup) return ClosePopup();  // click outside the popup closes it
-  // Bar bottom action footer: mini scope filter pills, Primary Action, and Actions (Ctrl+K)
-  if (Bar() && g.barFootOn && y >= H - BarFootH() && y <= H) {
-    const float fy = y - (H - BarFootH());
-    if (!g.query.empty() && ParsePrefix(g.query).prefix == Prefix::None) {
-      for (int c = 0; c < 4; ++c) {
-        if (In(g.footChips[c], x, fy)) {
-          g.slide = c < g.chip ? -24.f : 24.f;
-          g.chip = Chip(c);
-          g.sel = 0, g.resScroll = 0;
-          UpdateResults();
-          UpdateSearchBar();
-          return;
-        }
+  if (Bar()) {
+    if (BarHasBack() && In(g.barBackRect, x, y)) return PopBarView();
+    if (g.barScopeRect.right > g.barScopeRect.left && In(g.barScopeRect, x, y)) {
+      if (g.barView == BarView::Root && !g.argMode && ParsePrefix(g.query).prefix == Prefix::None) {
+        g.chip = Chip((g.chip + 1) % 4);
+        g.sel = 0, g.resScroll = 0;
+        UpdateResults();
+        UpdateSearchBar();
       }
+      return;
     }
-    if (!g.results.empty() && In(g.footPrimary, x, fy)) return RunResult(g.sel);
-    if (!g.results.empty() && In(g.footActions, x, fy)) {
-      g.anchor = {g.footActions.right, H - BarFootH() - 4};
-      return ResultMenu(g.sel, false);
+    if (g.barFootOn && y >= H - BarFootH() && y <= H) {
+      const float fy = y - (H - BarFootH());
+      if (g.footPrimary.right > g.footPrimary.left && In(g.footPrimary, x, fy)) {
+        if (BarFormOrOutput()) return HandleBarFormClick(-1, -1), void();
+        if (IsSelectable(size_t(g.sel))) return RunResult(size_t(g.sel));
+      }
+      if (g.footActions.right > g.footActions.left && In(g.footActions, x, fy)) return OpenBarActions();
+      return;
     }
-    return;
+    if (BarFormOrOutput() && HandleBarFormClick(x, y)) return;
   }
   if (int i = ResultAt(x, y); i >= 0) {
     g.anchor = {x, y};
-    const Kind kind = g.results[i].kind;  // only apps and files have inline "More"
+    const Kind kind = g.results[i].kind;  // only apps and files have inline "More" in Modern/Classic
     if (!Bar() && (kind == Kind::App || kind == Kind::File) && x >= PAD + CW - 84 && x < PAD + CW - 50) return ResultMenu(i, false);
-    if (Bar() && (kind == Kind::App || kind == Kind::File) && x >= PAD + CW - 40 && x < PAD + CW - 8) return ResultMenu(i, false);
-    RunResult(i);
+    RunResult(size_t(i));
   }
 }
 
 static void RightClick(float x, float y) {
+  if (g.actionOpen) return CloseActionPanel();
   OnMouse(x, y);
   g.anchor = {x, y};
   if (g.hot >= 0 && g.hots[g.hot].page == POP && !g.hots[g.hot].menu) return;
   if (g.hot < 0 && g.row < 0) {
     if (g.popup) return ClosePopup();
-    if (int i = ResultAt(x, y); i >= 0) ResultMenu(i, false);
+    if (int i = ResultAt(x, y); i >= 0) {
+      Select(i);
+      ResultMenu(size_t(i), false);
+    }
     return;
   }
   Context(false);
@@ -1298,7 +1380,7 @@ static void UpdateResThumb(bool show) {
   const float th = std::max(24.f, RES_H * RES_H / total);
   const float y = g.resScroll / (total - RES_H) * (RES_H - th);
   g.resThumb.Size({3.f, th});
-  Glide(g.resThumb, Snap(CW - 4, y), show);
+  Glide(g.resThumb, Snap(RowW() - 4, y), show);
   if (show && g.shown) {
     if (g.motion) Animate(g.resThumb, L"Opacity", std::nullopt, .65f, 80ms, Ease(0, 0, .2f, 1));
     else g.resThumb.Opacity(.65f);
@@ -1321,7 +1403,12 @@ static void ResIntoView(int i) {
 }
 
 static void Scroll(float dy) {
-  if (g.popup) return;
+  if (g.popup || g.actionOpen) return;
+  if (Bar() && g.page != Prefs && g.barView == BarView::ScriptOutput) {
+    g.scriptScroll = std::max(0.f, g.scriptScroll + dy);
+    if (g.scriptPane) Repaint(g.scriptPane, g.scale, PaintScriptPane);
+    return;
+  }
   const Page page = Visible();
   auto at = [&] { return page == All ? g.scroll : page == Find ? g.resScroll : page == Home ? g.homeScroll : g.prefScroll; };
   const float before = at();
@@ -1377,9 +1464,672 @@ static void Navigate(float dx, float dy) {
   SetRing(true);
 }
 
-// ---- search box and results
+// ---- search box, Raycast Bar engine, and results
 
-static std::wstring const& Field() { return g.renaming >= 0 ? g.rename : g.query; }  // text shown in the search box
+static void PaintScriptPane(DC* dc);
+static void PaintFormPane(DC* dc);
+static void PaintPreviewPane(DC* dc);
+
+static std::wstring const& Field() {
+  if (g.renaming >= 0) return g.rename;
+  if (Bar() && g.barView == BarView::QuicklinkForm) return g.formVals[g.formField];
+  return g.query;
+}
+
+static void ShowToast(std::wstring text, int kind) {
+  g.toastText = std::move(text);
+  g.toastKind = kind;
+  if (g.hwnd) SetTimer(g.hwnd, 16, 2600, nullptr);
+  UpdateBarFoot();
+}
+
+static bool IsFavorite(std::wstring const& id) {
+  return !id.empty() && std::ranges::find(g.set.favorites, id) != g.set.favorites.end();
+}
+
+static void ToggleFavorite(std::wstring const& id) {
+  if (id.empty()) return;
+  auto it = std::ranges::find(g.set.favorites, id);
+  const bool added = it == g.set.favorites.end();
+  if (added) g.set.favorites.insert(g.set.favorites.begin(), id);
+  else g.set.favorites.erase(it);
+  SaveState(g.set);
+  ShowToast(added ? L"Added to Favorites" : L"Removed from Favorites", 1);
+  UpdateResults();
+}
+
+static std::wstring AliasOf(std::wstring const& id, std::wstring const& fallback = {}) {
+  for (auto const& [k, v] : g.set.aliases)
+    if (k == id && !v.empty()) return v;
+  return fallback;
+}
+
+static void SetItemAlias(std::wstring const& id, std::wstring alias) {
+  const size_t a = alias.find_first_not_of(L' '), b = alias.find_last_not_of(L' ');
+  alias = a == alias.npos ? L"" : alias.substr(a, b - a + 1);
+  std::erase_if(g.set.aliases, [&](auto const& p) { return p.first == id; });
+  if (!alias.empty()) g.set.aliases.push_back({id, alias});
+  SaveState(g.set);
+  ShowToast(alias.empty() ? L"Alias cleared" : L"Alias set to \"" + alias + L"\"", 1);
+}
+
+static int FirstSelectable() {
+  for (size_t i = 0; i < g.results.size(); ++i)
+    if (IsSelectable(i)) return int(i);
+  return 0;
+}
+
+static int NextSelectable(int from, int dir) {
+  if (g.results.empty()) return 0;
+  int i = from + dir;
+  while (i >= 0 && i < int(g.results.size())) {
+    if (IsSelectable(size_t(i))) return i;
+    i += dir;
+  }
+  return from;
+}
+
+static void RefreshBarData() {
+  g.quicklinks = LoadQuicklinks();
+  g.scripts = LoadScripts(g.set.scriptsDir);
+}
+
+static void SyncBarSubPanes() {
+  if (!Bar()) return;
+  if (g.resClip) g.resClip.IsVisible(!BarFormOrOutput());
+  if (g.previewPane) {
+    const bool on = BarSplit();
+    g.previewPane.IsVisible(on);
+    if (on) Repaint(g.previewPane, g.scale, PaintPreviewPane);
+  }
+  if (g.formPane) {
+    const bool on = g.page != Prefs && g.barView == BarView::QuicklinkForm;
+    g.formPane.IsVisible(on);
+    if (on) Repaint(g.formPane, g.scale, PaintFormPane);
+  }
+  if (g.scriptPane) {
+    const bool on = g.page != Prefs && g.barView == BarView::ScriptOutput;
+    g.scriptPane.IsVisible(on);
+    if (on) Repaint(g.scriptPane, g.scale, PaintScriptPane);
+  }
+}
+
+static void UpdateFilePreview() {
+  if (!BarSplit()) return;
+  if (g.results.empty() || !IsSelectable(size_t(g.sel)) || g.results[g.sel].kind != Kind::File) {
+    g.preview.reset();
+    g.previewPath.clear();
+    if (g.previewPane) Repaint(g.previewPane, g.scale, PaintPreviewPane);
+    return;
+  }
+  const std::wstring& path = g.results[g.sel].target;
+  if (path == g.previewPath) return;
+  g.previewPath = path;
+  RequestFilePreview(g.hwnd, WM_APP_PREVIEW, path, ++g.previewGen, g.iconPx);
+  if (g.previewPane) Repaint(g.previewPane, g.scale, PaintPreviewPane);
+}
+
+static void PaintPreviewPane(DC* dc) {
+  const float pw = CW - RowW() - 12.f, ph = RES_H;
+  if (pw <= 40.f) return;
+  Fill(dc, {0, 4, 1, ph - 4}, 0, Stroke());
+  const float x0 = 14.f, w = pw - 20.f;
+  if (!g.preview) {
+    if (g.previewPath.empty())
+      Text(dc, L"Select a file to preview", 13, Font::Text, {x0, 0, x0 + w, ph}, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    else
+      Text(dc, L"Loading preview...", 13, Font::Text, {x0, 0, x0 + w, ph}, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    return;
+  }
+  FilePreview const& p = *g.preview;
+  const float topH = std::floor(ph * .48f);
+  const D2D1_RECT_F box{x0, 4.f, x0 + w, topH};
+  Fill(dc, box, 8.f, Layer());
+  Outline(dc, box, 8.f, Stroke(), 1.f);
+  if (p.isImage && p.thumb) {
+    ImageContain(dc, p.thumb.get(), {box.left + 8, box.top + 8, box.right - 8, box.bottom - 8});
+  } else if (p.isText && !p.textSnippet.empty()) {
+    TextWrap(dc, p.textSnippet, 11.f, Font::Mono, {box.left + 10, box.top + 8, box.right - 10, box.bottom - 8}, Ink());
+  } else if (p.icon) {
+    const float cx = (box.left + box.right) / 2.f, cy = (box.top + box.bottom) / 2.f;
+    Image(dc, p.icon.get(), {cx - 32.f, cy - 32.f, cx + 32.f, cy + 32.f});
+  } else {
+    Text(dc, p.isDir ? L"\xE8B7" : L"\xE8A5", 42, Font::Icon, box, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+  }
+  // Metadata table (Raycast Information section)
+  float y = topH + 14.f;
+  Text(dc, L"Information", 11.5f, Font::Semibold, {x0, y, x0 + w, y + 18.f}, Sub());
+  y += 22.f;
+  const std::pair<wchar_t const*, std::wstring_view> meta[] = {
+      {L"Name", p.name},
+      {L"Type", p.type},
+      {L"Size", p.sizeText},
+      {L"Modified", p.modifiedText},
+      {L"Where", p.folder},
+  };
+  for (size_t i = 0; i < std::size(meta); ++i) {
+    if (y + 24.f > ph) break;
+    if (i > 0) Fill(dc, {x0, y, x0 + w, y + 1.f}, 0, Stroke());
+    const float ry = y + 2.f;
+    Text(dc, meta[i].first, 12.f, Font::Text, {x0, ry, x0 + 78.f, ry + 24.f}, Sub());
+    Text(dc, meta[i].second, 12.f, Font::Text, {x0 + 82.f, ry, x0 + w, ry + 24.f}, Ink(), DWRITE_TEXT_ALIGNMENT_TRAILING);
+    y += 26.f;
+  }
+}
+
+static D2D1_RECT_F FormFieldRect(int idx) {
+  const float x0 = 16.f, w = CW - 32.f, y0 = 36.f;
+  return {x0, y0 + float(idx) * 78.f + 22.f, x0 + w, y0 + float(idx) * 78.f + 58.f};
+}
+
+static void PaintFormPane(DC* dc) {
+  const std::wstring title = g.formEditId.empty() ? L"Create Quicklink" : L"Edit Quicklink";
+  Text(dc, title, 15.f, Font::Semibold, {16.f, 4.f, CW - 16.f, 28.f}, Ink());
+  static constexpr wchar_t const* kLabels[3] = {L"Name", L"Link (URL or local path — use {query} for dynamic input)", L"Alias (optional, e.g. gh)"};
+  static constexpr wchar_t const* kHints[3] = {L"e.g. Search Docs", L"e.g. https://github.com/search?q={query}", L"e.g. docs"};
+  for (int i = 0; i < 3; ++i) {
+    const D2D1_RECT_F r = FormFieldRect(i);
+    Text(dc, kLabels[i], 12.f, Font::Semibold, {r.left, r.top - 22.f, r.right, r.top - 2.f}, Sub());
+    Fill(dc, r, 8.f, Layer());
+    Outline(dc, r, 8.f, i == g.formField ? Accent() : Stroke(), i == g.formField ? 1.5f : 1.f);
+    if (g.formVals[i].empty()) {
+      auto h = Sub();
+      h.a = .6f;
+      Text(dc, kHints[i], 13.5f, Font::Text, {r.left + 12.f, r.top, r.right - 12.f, r.bottom}, h);
+    } else {
+      Text(dc, g.formVals[i], 13.5f, Font::Text, {r.left + 12.f, r.top, r.right - 12.f, r.bottom}, Ink());
+    }
+    if (i == g.formField) {
+      DWORD a = 0, b = 0;
+      SendMessageW(g.edit, EM_GETSEL, WPARAM(&a), LPARAM(&b));
+      const size_t pos = std::min<size_t>(b, g.formVals[i].size());
+      const float cx = r.left + 12.f + TextWidth(std::wstring_view(g.formVals[i]).substr(0, pos), 13.5f, Font::Text);
+      Fill(dc, {std::min(cx, r.right - 10.f), r.top + 8.f, std::min(cx, r.right - 10.f) + 1.5f, r.bottom - 8.f}, 0, Accent());
+    }
+  }
+  Text(dc, L"Tab / Arrows to switch fields  \x2022  Ctrl+Enter to save  \x2022  Esc to cancel", 12.f, Font::Text,
+       {16.f, RES_H - 36.f, CW - 16.f, RES_H - 8.f}, Sub());
+}
+
+static void PaintScriptPane(DC* dc) {
+  const std::wstring header = g.scriptOut.title + (g.scriptOut.ok ? L"  \x2022  Exit 0" : std::format(L"  \x2022  Exit {}", g.scriptOut.exitCode));
+  Text(dc, header, 13.5f, Font::Semibold, {12.f, 2.f, CW - 12.f, 26.f}, g.scriptOut.ok ? Ink() : Rgb(0xff6b6b));
+  const D2D1_RECT_F box{8.f, 32.f, CW - 8.f, RES_H - 4.f};
+  Fill(dc, box, 8.f, Layer());
+  Outline(dc, box, 8.f, Stroke(), 1.f);
+  dc->PushAxisAlignedClip({box.left + 10.f, box.top + 8.f, box.right - 10.f, box.bottom - 8.f}, D2D1_ANTIALIAS_MODE_ALIASED);
+  const std::wstring& body = g.scriptOut.output.empty() ? std::wstring(L"(No output)") : g.scriptOut.output;
+  TextWrap(dc, body, 12.f, Font::Mono, {box.left + 12.f, box.top + 10.f - g.scriptScroll, box.right - 12.f, box.bottom + 8000.f}, Ink());
+  dc->PopAxisAlignedClip();
+}
+
+static void SetFormField(int idx) {
+  g.formField = std::clamp(idx, 0, 2);
+  SetWindowTextW(g.edit, g.formVals[g.formField].c_str());
+  const size_t n = g.formVals[g.formField].size();
+  SendMessageW(g.edit, EM_SETSEL, n, n);
+  SetFocus(g.edit);
+  if (g.formPane) Repaint(g.formPane, g.scale, PaintFormPane);
+  UpdateSearchBar();
+}
+
+static void StartQuicklinkForm(Quicklink const* existing = nullptr) {
+  CloseActionPanel();
+  g.argMode = false;
+  g.barView = BarView::QuicklinkForm;
+  g.formEditId = existing ? existing->id : L"";
+  g.formVals[0] = existing ? existing->name : L"";
+  g.formVals[1] = existing ? existing->link : L"";
+  g.formVals[2] = existing ? existing->alias : L"";
+  g.formField = 0;
+  SetFormField(0);
+  SyncBarSubPanes();
+  UpdateBarFoot();
+}
+
+static void SaveQuicklinkForm() {
+  auto trim = [](std::wstring const& s) {
+    const size_t a = s.find_first_not_of(L' '), b = s.find_last_not_of(L' ');
+    return a == s.npos ? L"" : s.substr(a, b - a + 1);
+  };
+  const std::wstring name = trim(g.formVals[0]), link = trim(g.formVals[1]), alias = trim(g.formVals[2]);
+  if (name.empty() || link.empty()) return ShowToast(L"Name and Link are required", 3);
+  if (g.formEditId.empty()) {
+    const std::wstring id = L"ql_" + std::to_wstring(GetTickCount64());
+    g.quicklinks.push_back({id, name, link, alias});
+  } else {
+    for (auto& q : g.quicklinks)
+      if (q.id == g.formEditId) q.name = name, q.link = link, q.alias = alias;
+  }
+  SaveQuicklinks(g.quicklinks);
+  ShowToast(g.formEditId.empty() ? L"Quicklink created" : L"Quicklink updated", 1);
+  g.barView = g.formEditId.empty() ? BarView::Root : BarView::Quicklinks;
+  g.formEditId.clear();
+  SetWindowTextW(g.edit, L"");
+  SyncBarSubPanes();
+  UpdateResults();
+  UpdateSearchBar();
+}
+
+static void StartAliasForm(std::wstring const& id, std::wstring const& name, std::wstring const& currentAlias) {
+  CloseActionPanel();
+  g.argMode = false;
+  g.barView = BarView::AliasForm;
+  g.aliasTargetId = id;
+  g.aliasTargetName = name;
+  SetWindowTextW(g.edit, currentAlias.c_str());
+  SendMessageW(g.edit, EM_SETSEL, 0, -1);
+  SetFocus(g.edit);
+  UpdateSearchBar();
+  UpdateBarFoot();
+}
+
+static void SaveAliasForm() {
+  SetItemAlias(g.aliasTargetId, g.query);
+  g.barView = BarView::Root;
+  g.aliasTargetId.clear(), g.aliasTargetName.clear();
+  SetWindowTextW(g.edit, L"");
+  UpdateResults();
+  UpdateSearchBar();
+}
+
+static bool HandleBarFormClick(float x, float y) {
+  if (g.barView == BarView::QuicklinkForm) {
+    if (x < 0 && y < 0) return SaveQuicklinkForm(), true;  // footer Primary Action click
+    const float lx = x - PAD, ly = y - ContentY();
+    for (int i = 0; i < 3; ++i)
+      if (In(FormFieldRect(i), lx, ly)) return SetFormField(i), true;
+    return true;
+  }
+  if (g.barView == BarView::ScriptOutput) {
+    if (x < 0 && y < 0) {  // footer Primary Action click: Copy Output
+      CopyClipboardText(g.scriptOut.output);
+      ShowToast(L"Copied output to clipboard", 1);
+      return true;
+    }
+    return true;
+  }
+  return false;
+}
+
+static void PushBarView(BarView v) {
+  CloseActionPanel();
+  g.argMode = false;
+  g.barView = v;
+  g.sel = 0, g.resScroll = 0;
+  g.preview.reset(), g.previewPath.clear();
+  if (v == BarView::Quicklinks) g.quicklinks = LoadQuicklinks();
+  if (v == BarView::KillProcess) {
+    g.procs.clear();
+    g.procsLoading = true;
+    std::thread([hwnd = g.hwnd, px = g.iconPx] {
+      winrt::init_apartment(winrt::apartment_type::single_threaded);
+      auto list = std::make_unique<std::vector<ProcInfo>>(LoadProcesses(px));
+      if (PostMessageW(hwnd, WM_APP_PROCS, 0, LPARAM(list.get()))) list.release();
+      winrt::uninit_apartment();
+    }).detach();
+  }
+  if (v == BarView::FileSearch) {
+    g.files.clear();
+    g.fileRecent.clear();
+    for (auto const& e : LoadRecent(20, g.iconPx))
+      g.fileRecent.push_back({Kind::File, e.name, FileTypeOf(e.target), e.target, e.icon, 0, 0, L"file:" + e.target});
+  }
+  SetWindowTextW(g.edit, L"");
+  SetFocus(g.edit);
+  SyncBarSubPanes();
+  UpdateResults();
+  UpdateSearchBar();
+  UpdateBarFoot();
+  if (v == BarView::FileSearch) UpdateFilePreview();
+}
+
+static void PopBarView() {
+  CloseActionPanel();
+  if (g.page == Prefs) return ShowPage(Home);
+  if (g.argMode) {
+    g.argMode = false;
+    g.argItem = {};
+    SetWindowTextW(g.edit, L"");
+    UpdateResults();
+    UpdateSearchBar();
+    UpdateBarFoot();
+    return;
+  }
+  if (g.barView == BarView::QuicklinkForm && !g.formEditId.empty()) {
+    g.barView = BarView::Quicklinks;
+    g.formEditId.clear();
+  } else {
+    g.barView = BarView::Root;
+  }
+  g.preview.reset(), g.previewPath.clear();
+  g.procs.clear(), g.procsLoading = false;
+  g.files.clear();
+  g.sel = 0, g.resScroll = 0;
+  SetWindowTextW(g.edit, L"");
+  SetFocus(g.edit);
+  SyncBarSubPanes();
+  UpdateResults();
+  UpdateSearchBar();
+  UpdateBarFoot();
+}
+
+// ---- Searchable Raycast Action Panel (Ctrl+K)
+
+static void FilterActions() {
+  g.actionFiltered.clear();
+  for (size_t i = 0; i < g.actions.size(); ++i)
+    if (g.actionQuery.empty() || MatchQuery(g.actions[i].label, g.actionQuery) >= 0) g.actionFiltered.push_back(i);
+  g.actionSel = std::clamp(g.actionSel, 0, std::max(0, int(g.actionFiltered.size()) - 1));
+}
+
+static void CloseActionPanel() {
+  if (!g.actionOpen) return;
+  g.actionOpen = false;
+  g.actions.clear(), g.actionFiltered.clear(), g.actionRowRects.clear(), g.actionQuery.clear();
+  if (g.actionPanel) {
+    auto p = g.actionPanel;
+    g.actionPanel = nullptr;
+    if (auto parent = p.Parent()) parent.Children().Remove(p);
+  }
+  UpdateBarFoot();
+}
+
+static void PaintActionPanel(DC* dc) {
+  const float pw = g.actionRect.right - g.actionRect.left, ph = g.actionRect.bottom - g.actionRect.top;
+  Fill(dc, {0, 0, pw, ph}, 10.f, Rgb(T().pop));
+  Outline(dc, {0, 0, pw, ph}, 10.f, Stroke(), 1.f);
+  g.actionRowRects.clear();
+  const float rowH = 32.f, filterH = 34.f;
+  const float listH = ph - filterH - 1.f;
+  if (g.actionFiltered.empty()) {
+    Text(dc, L"No matching actions", 12.f, Font::Text, {12.f, 6.f, pw - 12.f, listH}, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+  } else {
+    float y = 6.f;
+    for (size_t k = 0; k < g.actionFiltered.size() && y + rowH <= listH; ++k) {
+      ActionItem const& it = g.actions[g.actionFiltered[k]];
+      const D2D1_RECT_F r{6.f, y, pw - 6.f, y + rowH};
+      g.actionRowRects.push_back(Move(r, g.actionRect.left, g.actionRect.top));
+      if (int(k) == g.actionSel) Fill(dc, r, 7.f, Raised());
+      const auto col = it.destructive ? Rgb(0xff6b6b) : Ink();
+      Text(dc, it.glyph, 13.f, Font::Icon, {r.left + 8.f, r.top, r.left + 26.f, r.bottom}, col, DWRITE_TEXT_ALIGNMENT_CENTER);
+      float right = r.right - 8.f;
+      if (!it.shortcut.empty()) {
+        const float sw = TextWidth(it.shortcut, 10.5f, Font::Text) + 12.f;
+        const D2D1_RECT_F cap{right - sw, r.top + 7.f, right, r.bottom - 7.f};
+        Fill(dc, cap, 5.f, T().light ? Rgb(0, .05f) : Rgb(0xffffff, .07f));
+        Text(dc, it.shortcut, 10.5f, Font::Text, cap, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+        right = cap.left - 8.f;
+      }
+      Text(dc, it.label, 12.5f, Font::Text, {r.left + 32.f, r.top, right, r.bottom}, col);
+      y += rowH + 2.f;
+    }
+  }
+  // Bottom filter input inside Action Panel (authentic Raycast UX)
+  Fill(dc, {0, listH, pw, listH + 1.f}, 0, Stroke());
+  const D2D1_RECT_F fRect{12.f, listH + 1.f, pw - 12.f, ph};
+  if (g.actionQuery.empty()) {
+    auto h = Sub();
+    h.a = .65f;
+    Text(dc, L"Search for actions...", 12.f, Font::Text, fRect, h);
+  } else {
+    Text(dc, g.actionQuery, 12.f, Font::Text, fRect, Ink());
+  }
+}
+
+static void RunSelectedAction() {
+  if (!g.actionOpen || g.actionFiltered.empty()) return;
+  auto act = g.actions[g.actionFiltered[std::clamp(g.actionSel, 0, int(g.actionFiltered.size()) - 1)]].act;
+  CloseActionPanel();
+  if (act) act();
+}
+
+static void ShowActionPanel(std::vector<ActionItem> items) {
+  CloseActionPanel();
+  if (items.empty() || !g.panel) return;
+  g.actions = std::move(items);
+  g.actionQuery.clear();
+  g.actionSel = 0;
+  FilterActions();
+  const float pw = 290.f;
+  const float ph = std::min(300.f, 12.f + float(std::max<size_t>(1, g.actions.size())) * 34.f + 35.f);
+  const float px = W - PAD - pw - 2.f, py = H - BarFootH() - ph - 6.f;
+  g.actionRect = {px, py, px + pw, py + ph};
+  g.actionOpen = true;
+  g.actionPanel = Paint(pw, ph, g.scale, PaintActionPanel);
+  auto shadow = g.comp.CreateDropShadow();
+  shadow.Mask(g.actionPanel.Brush());
+  shadow.BlurRadius(24);
+  shadow.Offset({0, 8, 0});
+  shadow.Color(WinColor(Rgb(0, .48f)));
+  g.actionPanel.Shadow(shadow);
+  g.actionPanel.Offset(Snap(px, py));
+  g.panel.Children().InsertAtTop(g.actionPanel);
+  if (g.motion) {
+    g.actionPanel.CenterPoint({pw, ph, 0});
+    Animate(g.actionPanel, L"Opacity", 0.f, 1.f, 80ms, Ease(0, 0, .2f, 1));
+    Go(g.actionPanel, L"Scale", float3{.95f, .95f, 1}, float3{1, 1, 1}, Look().page);
+  }
+  UpdateBarFoot();
+}
+
+static void ExecuteScript(ScriptCmd const& sc, std::wstring const& arg) {
+  g.lastScript = sc;
+  g.lastScriptArg = arg;
+  if (sc.mode == ScriptMode::Terminal) {
+    RunScriptAsync(sc, arg, g.hwnd, WM_APP_SCRIPT);
+    Hide();
+    return;
+  }
+  ShowToast(L"Running " + sc.title + L"...", 2);
+  RunScriptAsync(sc, arg, g.hwnd, WM_APP_SCRIPT);
+}
+
+static void OpenBarActions() {
+  if (g.barView == BarView::QuicklinkForm) {
+    return ShowActionPanel({
+        {L"\xE73E", L"Save Quicklink", L"Ctrl+Enter", false, [] { SaveQuicklinkForm(); }},
+        {L"\xE711", L"Cancel", L"Esc", false, [] { PopBarView(); }},
+    });
+  }
+  if (g.barView == BarView::ScriptOutput) {
+    return ShowActionPanel({
+        {L"\xE8C8", L"Copy Output", L"Ctrl+C", false, [] { CopyClipboardText(g.scriptOut.output); ShowToast(L"Copied output", 1); }},
+        {L"\xE72C", L"Re-run Script", L"Ctrl+R", false, [] { ExecuteScript(g.lastScript, g.lastScriptArg); }},
+        {L"\xE72B", L"Back to Root", L"Esc", false, [] { PopBarView(); }},
+    });
+  }
+  if (g.results.empty() || !IsSelectable(size_t(g.sel))) return;
+  const Result r = g.results[g.sel];
+  std::vector<ActionItem> list;
+  auto addFavAndAlias = [&](std::wstring const& fallbackAlias = {}) {
+    if (r.id.empty()) return;
+    const bool fav = IsFavorite(r.id);
+    list.push_back({fav ? L"\xE735" : L"\xE734", fav ? L"Remove from Favorites" : L"Add to Favorites", L"Ctrl+P", false,
+                    [id = r.id] { ToggleFavorite(id); }});
+    list.push_back({L"\xE8AC", L"Set Alias...", L"", false,
+                    [id = r.id, name = r.name, al = AliasOf(r.id, fallbackAlias)] { StartAliasForm(id, name, al); }});
+  };
+  if (r.kind == Kind::App) {
+    list.push_back({L"\xE768", L"Open Application", L"Enter", false, [t = r.target] { Launch(t); Hide(); }});
+    if (!IsPackaged(r.target))
+      list.push_back({L"\xE7EF", L"Run as Administrator", L"Ctrl+Shift+Enter", false, [t = r.target] { Launch(t, true); Hide(); }});
+    list.push_back({L"\xE838", L"Show in Explorer", L"Ctrl+E", false, [t = r.target] { OpenLocation(t); Hide(); }});
+    list.push_back({L"\xE8C8", L"Copy App ID", L"Ctrl+Shift+C", false, [t = r.target] { CopyClipboardText(t); ShowToast(L"Copied App ID", 1); }});
+    addFavAndAlias();
+  } else if (r.kind == Kind::File) {
+    list.push_back({L"\xE768", L"Open File", L"Enter", false, [t = r.target] { Launch(t); Hide(); }});
+    list.push_back({L"\xE838", L"Show in Explorer", L"Ctrl+E", false, [t = r.target] { OpenLocation(t); Hide(); }});
+    list.push_back({L"\xE756", L"Open in Terminal", L"", false, [t = r.target] { OpenInTerminal(t); Hide(); }});
+    list.push_back({L"\xE8C8", L"Copy Path", L"Ctrl+Shift+C", false, [t = r.target] { CopyClipboardText(t); ShowToast(L"Copied path", 1); }});
+    list.push_back({L"\xE8C8", L"Copy Name", L"Ctrl+C", false, [n = r.name] { CopyClipboardText(n); ShowToast(L"Copied file name", 1); }});
+    list.push_back({L"\xE74D", L"Move to Recycle Bin", L"Ctrl+Del", true, [t = r.target, n = r.name] {
+                      if (MoveToRecycleBin(t)) {
+                        ShowToast(L"Moved " + n + L" to Recycle Bin", 1);
+                        std::erase_if(g.files, [&](Result const& f) { return f.target == t; });
+                        std::erase_if(g.fileRecent, [&](Result const& f) { return f.target == t; });
+                        UpdateResults();
+                      } else {
+                        ShowToast(L"Could not delete file", 3);
+                      }
+                    }});
+  } else if (r.kind == Kind::Quicklink) {
+    Quicklink found{};
+    for (auto const& q : g.quicklinks)
+      if (L"ql:" + q.id == r.id) found = q;
+    list.push_back({L"\xE768", L"Open Quicklink", L"Enter", false, [i = size_t(g.sel)] { RunBarResult(i); }});
+    if (!found.id.empty()) {
+      list.push_back({L"\xE70F", L"Edit Quicklink", L"", false, [found] { StartQuicklinkForm(&found); }});
+      list.push_back({L"\xE8C8", L"Copy Link", L"Ctrl+Shift+C", false, [l = found.link] { CopyClipboardText(l); ShowToast(L"Copied link", 1); }});
+      addFavAndAlias(found.alias);
+      list.push_back({L"\xE74D", L"Delete Quicklink", L"Ctrl+Del", true, [id = found.id, n = found.name] {
+                        std::erase_if(g.quicklinks, [&](Quicklink const& q) { return q.id == id; });
+                        SaveQuicklinks(g.quicklinks);
+                        ShowToast(L"Deleted " + n, 1);
+                        UpdateResults();
+                      }});
+    }
+    list.push_back({L"\xE8A5", L"Open quicklinks.json", L"", false, [] { Launch(QuicklinksFilePath()); Hide(); }});
+  } else if (r.kind == Kind::Script) {
+    ScriptCmd sc{};
+    for (auto const& s : g.scripts)
+      if (s.id == r.id) sc = s;
+    list.push_back({L"\xE768", L"Run Script", L"Enter", false, [i = size_t(g.sel)] { RunBarResult(i); }});
+    if (!sc.path.empty()) {
+      list.push_back({L"\xE838", L"Show in Explorer", L"Ctrl+E", false, [p = sc.path] { OpenLocation(p); Hide(); }});
+      list.push_back({L"\xE8C8", L"Copy Script Path", L"Ctrl+Shift+C", false, [p = sc.path] { CopyClipboardText(p); ShowToast(L"Copied script path", 1); }});
+      addFavAndAlias(sc.alias);
+    }
+    list.push_back({L"\xE838", L"Open Scripts Folder", L"", false, [] {
+                      EnsureScriptsFolder(g.set.scriptsDir);
+                      Launch(ScriptsFolderPath(g.set.scriptsDir));
+                      Hide();
+                    }});
+  } else if (r.kind == Kind::Process) {
+    const DWORD pid = DWORD(std::stoul(r.target));
+    std::wstring path;
+    for (auto const& p : g.procs)
+      if (p.pid == pid) path = p.path;
+    list.push_back({L"\xE711", L"Terminate Process", L"Enter", true, [pid, n = r.name] {
+                      std::wstring err;
+                      if (KillProcessByPid(pid, &err)) {
+                        std::erase_if(g.procs, [&](ProcInfo const& p) { return p.pid == pid; });
+                        ShowToast(L"Terminated " + n, 1);
+                        UpdateResults();
+                      } else {
+                        ShowToast(err, 3);
+                      }
+                    }});
+    if (!path.empty())
+      list.push_back({L"\xE838", L"Show in Explorer", L"Ctrl+E", false, [path] { OpenLocation(path); Hide(); }});
+    list.push_back({L"\xE8C8", L"Copy Process Name", L"Ctrl+C", false, [n = r.name] { CopyClipboardText(n); ShowToast(L"Copied process name", 1); }});
+    list.push_back({L"\xE8C8", L"Copy PID", L"Ctrl+Shift+C", false, [t = r.target] { CopyClipboardText(t); ShowToast(L"Copied PID " + t, 1); }});
+    list.push_back({L"\xE72C", L"Refresh Processes", L"Ctrl+R", false, [] { PushBarView(BarView::KillProcess); }});
+  } else if (r.kind == Kind::Command) {
+    list.push_back({L"\xE768", L"Run Command", L"Enter", false, [i = size_t(g.sel)] { RunBarResult(i); }});
+    addFavAndAlias();
+  } else if (r.kind == Kind::Calc) {
+    list.push_back({L"\xE8C8", L"Copy Answer", L"Enter", false, [t = r.target] { CopyClipboardText(t); ShowToast(L"Copied " + t, 1); }});
+    list.push_back({L"\xE8C8", L"Copy Expression", L"Ctrl+Shift+C", false, [q = std::wstring(ParsePrefix(g.query).body)] { CopyClipboardText(q); ShowToast(L"Copied expression", 1); }});
+  } else if (r.kind == Kind::Run) {
+    list.push_back({L"\xE768", L"Run Command", L"Enter", false, [r] { Run(r); Hide(); }});
+    list.push_back({L"\xE8C8", L"Copy Command", L"Ctrl+Shift+C", false, [t = r.target] { CopyClipboardText(t); ShowToast(L"Copied command", 1); }});
+  } else if (r.kind == Kind::Setting || r.kind == Kind::Power || r.kind == Kind::Web) {
+    list.push_back({L"\xE768", r.kind == Kind::Web ? L"Search Web" : L"Open", L"Enter", false, [r] { Run(r); Hide(); }});
+    addFavAndAlias();
+  }
+  ShowActionPanel(std::move(list));
+}
+
+static void RunBarResult(size_t i, bool admin) {
+  if (i >= g.results.size() || !IsSelectable(i)) return;
+  const Result r = g.results[i];
+  if (r.kind == Kind::Prefix) {
+    SetWindowTextW(g.edit, r.target.c_str());
+    SendMessageW(g.edit, EM_SETSEL, r.target.size(), r.target.size());
+    SetFocus(g.edit);
+    return;
+  }
+  if (r.kind == Kind::Calc) {
+    CopyClipboardText(r.target);
+    ShowToast(L"Copied " + r.target + L" to clipboard", 1);
+    return;
+  }
+  if (r.kind == Kind::Command) {
+    if (r.target == L"search_files") return PushBarView(BarView::FileSearch);
+    if (r.target == L"kill_process") return PushBarView(BarView::KillProcess);
+    if (r.target == L"create_quicklink") return StartQuicklinkForm(nullptr);
+    if (r.target == L"manage_quicklinks") return PushBarView(BarView::Quicklinks);
+    if (r.target == L"open_settings") return SetWindowTextW(g.edit, L""), ShowPage(Prefs);
+    if (r.target == L"open_scripts") {
+      EnsureScriptsFolder(g.set.scriptsDir);
+      Launch(ScriptsFolderPath(g.set.scriptsDir));
+      return Hide();
+    }
+    if (r.target == L"reload_all") {
+      RefreshBarData();
+      ShowToast(std::format(L"Reloaded {} scripts, {} quicklinks", g.scripts.size(), g.quicklinks.size()), 1);
+      UpdateResults();
+      return;
+    }
+    bool ok = true;
+    const std::wstring msg = RunSystemCommand(r.target, &ok);
+    if (r.target == L"toggle_theme" && ok) {
+      g.t = MakeTheme(g.set);
+      Build();
+    }
+    ShowToast(msg, ok ? 1 : 3);
+    return;
+  }
+  if (r.kind == Kind::Quicklink) {
+    if (QuicklinkHasQuery(r.target)) {
+      if (!r.arg.empty()) {
+        Launch(ExpandQuicklink(r.target, r.arg));
+        return Hide();
+      }
+      g.argMode = true;
+      g.argItem = r;
+      SetWindowTextW(g.edit, L"");
+      UpdateResults();
+      UpdateSearchBar();
+      UpdateBarFoot();
+      return;
+    }
+    Launch(r.target);
+    return Hide();
+  }
+  if (r.kind == Kind::Script) {
+    ScriptCmd sc{};
+    for (auto const& s : g.scripts)
+      if (s.id == r.id) sc = s;
+    if (sc.path.empty()) return;
+    if (!sc.argPlaceholder.empty() && r.arg.empty()) {
+      g.argMode = true;
+      g.argItem = r;
+      SetWindowTextW(g.edit, L"");
+      UpdateResults();
+      UpdateSearchBar();
+      UpdateBarFoot();
+      return;
+    }
+    return ExecuteScript(sc, r.arg);
+  }
+  if (r.kind == Kind::Process) {
+    const DWORD pid = DWORD(std::stoul(r.target));
+    std::wstring err;
+    if (KillProcessByPid(pid, &err)) {
+      std::erase_if(g.procs, [&](ProcInfo const& p) { return p.pid == pid; });
+      ShowToast(L"Terminated " + r.name, 1);
+      UpdateResults();
+    } else {
+      ShowToast(err, 3);
+    }
+    return;
+  }
+  if (admin && r.kind == Kind::App && !IsPackaged(r.target)) Launch(r.target, true);
+  else Run(r);
+  Hide();
+}
 
 static std::wstring ShortFolder(std::wstring_view path) {  // Bar file breadcrumb: "Documents › Projects"
   const size_t slash = path.find_last_of(L"\\/");
@@ -1394,8 +2144,348 @@ static std::wstring ShortFolder(std::wstring_view path) {  // Bar file breadcrum
   return std::wstring(parent) + L" \x203A " + std::wstring(leaf);
 }
 
-static wchar_t const* BarTagLabel() {  // active prefix or filter chip pill shown inside Bar's command input
-  if (!Bar()) return nullptr;
+static Result MakeSysCmdResult(SysCmd const& c, size_t hit = 0, size_t hitLen = 0) {
+  Result r{Kind::Command, c.name, c.desc, c.id, nullptr, hit, hitLen, L"cmd:" + c.id};
+  r.glyph = c.glyph;
+  return r;
+}
+
+static Result MakeQuicklinkResult(Quicklink const& q, size_t hit = 0, size_t hitLen = 0, std::wstring const& arg = {}) {
+  const bool hasQ = QuicklinkHasQuery(q.link);
+  const std::wstring sub = !arg.empty() ? (L"Query: \"" + arg + L"\"") : q.link;
+  Result r{Kind::Quicklink, q.name, sub, q.link, nullptr, hit, hitLen, L"ql:" + q.id, arg, hasQ ? L"Query" : L""};
+  r.glyph = hasQ ? L"\xE774" : L"\xE71B";
+  return r;
+}
+
+static Result MakeScriptResult(ScriptCmd const& sc, size_t hit = 0, size_t hitLen = 0, std::wstring const& arg = {}) {
+  const std::wstring sub = !arg.empty() ? (sc.argPlaceholder + L": \"" + arg + L"\"") : (!sc.desc.empty() ? sc.desc : sc.path);
+  Result r{Kind::Script, sc.title, sub, sc.path, nullptr, hit, hitLen, sc.id, arg, sc.argPlaceholder};
+  r.glyph = L"\xE756";
+  return r;
+}
+
+static std::optional<Result> ResolveFavorite(std::wstring const& id) {
+  if (id.starts_with(L"app:")) {
+    const std::wstring t = id.substr(4);
+    if (int i = AppIndex(t); i >= 0) {
+      Result r{Kind::App, g.apps[i].name, L"", g.apps[i].target, g.apps[i].icon, 0, 0, id};
+      return r;
+    }
+  } else if (id.starts_with(L"cmd:")) {
+    const std::wstring cid = id.substr(4);
+    for (auto const& c : SystemCommands())
+      if (c.id == cid) return MakeSysCmdResult(c);
+  } else if (id.starts_with(L"ql:")) {
+    const std::wstring qid = id.substr(3);
+    for (auto const& q : g.quicklinks)
+      if (q.id == qid) return MakeQuicklinkResult(q);
+  } else if (id.starts_with(L"script:")) {
+    for (auto const& s : g.scripts)
+      if (s.id == id) return MakeScriptResult(s);
+  }
+  return std::nullopt;
+}
+
+static std::vector<Result> BuildBarResults() {
+  std::vector<Result> out;
+  auto pushSection = [&](wchar_t const* title) { out.push_back({Kind::Section, title}); };
+
+  if (g.barView == BarView::QuicklinkForm || g.barView == BarView::ScriptOutput || g.barView == BarView::AliasForm) return out;
+
+  // Inline argument mode: show live preview of the Quicklink or Script about to run
+  if (g.argMode) {
+    pushSection(g.argItem.kind == Kind::Quicklink ? L"Quicklink" : L"Script Command");
+    Result r = g.argItem;
+    r.arg = g.query;
+    r.sub = g.query.empty() ? (L"Type " + (r.argPlaceholder.empty() ? std::wstring(L"argument") : r.argPlaceholder) + L", then press Enter")
+                            : (r.kind == Kind::Quicklink ? ExpandQuicklink(r.target, g.query) : (r.argPlaceholder + L": " + g.query));
+    out.push_back(std::move(r));
+    return out;
+  }
+
+  // Dedicated File Search sub-view
+  if (g.barView == BarView::FileSearch) {
+    if (g.query.empty()) {
+      if (!g.fileRecent.empty()) {
+        pushSection(L"Recent Files");
+        for (auto const& f : g.fileRecent) out.push_back(f);
+      }
+    } else if (!g.files.empty()) {
+      pushSection(L"Files");
+      for (auto f : g.files) {
+        size_t at = 0;
+        const int m = MatchQuery(f.name, g.query, &at);
+        f.hit = at, f.hitLen = (m == 0 || m == 1) ? g.query.size() : 0;
+        f.id = L"file:" + f.target;
+        out.push_back(std::move(f));
+      }
+    }
+    return out;
+  }
+
+  // Kill Process sub-view
+  if (g.barView == BarView::KillProcess) {
+    if (g.procsLoading) return out;
+    std::vector<Result> apps, bg;
+    for (auto const& p : g.procs) {
+      size_t at = 0;
+      int m = 0;
+      if (!g.query.empty()) {
+        m = MatchQuery(p.name, g.query, &at);
+        if (m < 0 && MatchQuery(std::to_wstring(p.pid), g.query) < 0) continue;
+      }
+      Result r{Kind::Process, p.name, L"PID " + std::to_wstring(p.pid), std::to_wstring(p.pid), p.icon,
+               at, (!g.query.empty() && (m == 0 || m == 1)) ? g.query.size() : 0, L"proc:" + std::to_wstring(p.pid)};
+      r.badge = p.memBytes ? FormatSize(p.memBytes) : L"";
+      r.glyph = L"\xE756";
+      (p.hasWindow ? apps : bg).push_back(std::move(r));
+    }
+    if (!apps.empty()) {
+      pushSection(L"Applications");
+      for (auto& r : apps) out.push_back(std::move(r));
+    }
+    if (!bg.empty()) {
+      pushSection(L"Background Processes");
+      for (auto& r : bg) out.push_back(std::move(r));
+    }
+    return out;
+  }
+
+  // Manage Quicklinks sub-view
+  if (g.barView == BarView::Quicklinks) {
+    if (g.query.empty()) {
+      pushSection(L"Actions");
+      out.push_back(MakeSysCmdResult(SystemCommands()[2]));  // Create Quicklink
+    }
+    std::vector<Result> qls;
+    for (auto const& q : g.quicklinks) {
+      size_t at = 0;
+      int m = 0;
+      if (!g.query.empty()) {
+        m = MatchQuery(q.name, g.query, &at);
+        if (m < 0 && MatchQuery(q.link, g.query) < 0 && MatchQuery(q.alias, g.query) < 0) continue;
+      }
+      qls.push_back(MakeQuicklinkResult(q, at, (!g.query.empty() && (m == 0 || m == 1)) ? g.query.size() : 0));
+    }
+    if (!qls.empty()) {
+      pushSection(L"Quicklinks");
+      for (auto& r : qls) out.push_back(std::move(r));
+    }
+    return out;
+  }
+
+  // Root view — Empty search: authentic Raycast sectioned root list
+  if (g.query.empty()) {
+    std::vector<std::wstring> shownIds;
+    auto mark = [&](std::wstring const& id) {
+      if (!id.empty()) shownIds.push_back(id);
+    };
+    auto already = [&](std::wstring const& id) {
+      return !id.empty() && std::ranges::find(shownIds, id) != shownIds.end();
+    };
+
+    // 1. Favorites
+    std::vector<Result> favs;
+    for (auto const& id : g.set.favorites) {
+      if (auto r = ResolveFavorite(id)) {
+        mark(r->id);
+        favs.push_back(std::move(*r));
+      }
+    }
+    if (!favs.empty()) {
+      pushSection(L"Favorites");
+      for (auto& r : favs) out.push_back(std::move(r));
+    }
+
+    // 2. Suggestions (recently used apps)
+    std::vector<Result> sugg;
+    for (auto const& [target, at] : g.set.used) {
+      if (sugg.size() >= 5) break;
+      const std::wstring id = L"app:" + target;
+      if (already(id)) continue;
+      if (int i = AppIndex(target); i >= 0) {
+        mark(id);
+        sugg.push_back({Kind::App, g.apps[i].name, L"", g.apps[i].target, g.apps[i].icon, 0, 0, id});
+      }
+    }
+    if (!sugg.empty()) {
+      pushSection(L"Suggestions");
+      for (auto& r : sugg) out.push_back(std::move(r));
+    }
+
+    // 3. Built-in Commands
+    pushSection(L"Commands");
+    for (auto const& c : SystemCommands()) {
+      if (!already(L"cmd:" + c.id)) out.push_back(MakeSysCmdResult(c));
+    }
+
+    // 4. Quicklinks
+    if (!g.quicklinks.empty()) {
+      pushSection(L"Quicklinks");
+      for (auto const& q : g.quicklinks)
+        if (!already(L"ql:" + q.id)) out.push_back(MakeQuicklinkResult(q));
+    }
+
+    // 5. Local Script Commands
+    if (!g.scripts.empty()) {
+      pushSection(L"Script Commands");
+      for (auto const& sc : g.scripts)
+        if (!already(sc.id)) out.push_back(MakeScriptResult(sc));
+    }
+    return out;
+  }
+
+  // Root view — Active Search Query
+  const ParsedQuery pq = ParsePrefix(g.query);
+  const std::wstring q(pq.body);
+  if (pq.prefix != Prefix::None) {
+    auto raw = Search(g.query, g.chip, g.apps, g.files, g.set.used, g.set.settings, g.tasks);
+    if (!raw.empty()) {
+      pushSection(pq.prefix == Prefix::Calc ? L"Calculator" : pq.prefix == Prefix::Run ? L"Run Command" : pq.prefix == Prefix::Web ? L"Web Search" : L"System & Settings");
+      for (auto& r : raw) {
+        if (r.kind == Kind::App) r.id = L"app:" + r.target;
+        out.push_back(std::move(r));
+      }
+    }
+    return out;
+  }
+
+  // Split "<firstWord> <rest>" for instant Raycast alias + inline argument (e.g. "gh direct2d")
+  std::wstring firstWord, restArg;
+  if (const size_t sp = q.find(L' '); sp != q.npos) {
+    firstWord = q.substr(0, sp);
+    const size_t a = q.find_first_not_of(L' ', sp + 1);
+    if (a != q.npos) restArg = q.substr(a);
+  }
+  auto aliasEq = [](std::wstring const& a, std::wstring_view b) {
+    return !a.empty() && a.size() == b.size() && CompareStringOrdinal(a.c_str(), int(a.size()), b.data(), int(b.size()), TRUE) == CSTR_EQUAL;
+  };
+
+  struct Cand {
+    int score;
+    Result r;
+  };
+  std::vector<Cand> cands;
+  std::optional<Result> calcHit, webHit;
+  std::vector<Result> fileHits;
+
+  // Base search (Apps, Settings, Power, Calc, Run, Files, Web)
+  auto base = Search(g.query, g.chip, g.apps, g.files, g.set.used, g.set.settings, g.tasks);
+  int rank = 900;
+  for (auto& r : base) {
+    if (r.kind == Kind::Calc) {
+      calcHit = std::move(r);
+      continue;
+    }
+    if (r.kind == Kind::Web) {
+      webHit = std::move(r);
+      continue;
+    }
+    if (r.kind == Kind::File) {
+      r.id = L"file:" + r.target;
+      fileHits.push_back(std::move(r));
+      continue;
+    }
+    if (r.kind == Kind::App) r.id = L"app:" + r.target;
+    int sc = rank;
+    rank = std::max(100, rank - 15);
+    if (IsFavorite(r.id)) sc += 35;
+    if (aliasEq(AliasOf(r.id), q)) sc = 1200;
+    cands.push_back({sc, std::move(r)});
+  }
+
+  // Also check Apps matched exclusively via custom alias
+  if (g.chip == ChipAll || g.chip == ChipApps) {
+    for (auto const& [id, al] : g.set.aliases) {
+      if (!id.starts_with(L"app:") || !aliasEq(al, q)) continue;
+      if (std::ranges::any_of(cands, [&](Cand const& c) { return c.r.id == id; })) continue;
+      if (int idx = AppIndex(id.substr(4)); idx >= 0)
+        cands.push_back({1200, {Kind::App, g.apps[idx].name, L"", g.apps[idx].target, g.apps[idx].icon, 0, 0, id}});
+    }
+  }
+
+  // System Commands, Quicklinks, and Scripts (under ChipAll)
+  if (g.chip == ChipAll) {
+    for (auto const& c : SystemCommands()) {
+      const std::wstring id = L"cmd:" + c.id;
+      const std::wstring defAl = c.id == L"search_files" ? L"f" : c.id == L"kill_process" ? L"kill" : c.id == L"manage_quicklinks" ? L"ql" : L"";
+      const std::wstring al = AliasOf(id, defAl);
+      size_t at = 0;
+      const int m = MatchQuery(c.name, q, &at);
+      int sc = -1;
+      if (aliasEq(al, q)) sc = 1150;
+      else if (m == 0) sc = c.name.size() == q.size() ? 1050 : 840;
+      else if (m == 1) sc = 650;
+      else if (m == 2) sc = 480;
+      else if (q.size() >= 3 && MatchQuery(c.keywords, q) >= 0) sc = 420;
+      if (sc >= 0) {
+        if (IsFavorite(id)) sc += 35;
+        cands.push_back({sc, MakeSysCmdResult(c, at, (m == 0 || m == 1) ? q.size() : 0)});
+      }
+    }
+    for (auto const& ql : g.quicklinks) {
+      const std::wstring id = L"ql:" + ql.id;
+      const std::wstring al = AliasOf(id, ql.alias);
+      if (!firstWord.empty() && !restArg.empty() && QuicklinkHasQuery(ql.link) && aliasEq(al, firstWord)) {
+        cands.push_back({1400, MakeQuicklinkResult(ql, 0, 0, restArg)});
+        continue;
+      }
+      size_t at = 0;
+      const int m = MatchQuery(ql.name, q, &at);
+      int sc = -1;
+      if (aliasEq(al, q)) sc = 1180;
+      else if (m == 0) sc = ql.name.size() == q.size() ? 1040 : 830;
+      else if (m == 1) sc = 640;
+      else if (m == 2) sc = 470;
+      if (sc >= 0) {
+        if (IsFavorite(id)) sc += 35;
+        cands.push_back({sc, MakeQuicklinkResult(ql, at, (m == 0 || m == 1) ? q.size() : 0)});
+      }
+    }
+    for (auto const& scmd : g.scripts) {
+      const std::wstring al = AliasOf(scmd.id, scmd.alias);
+      if (!firstWord.empty() && !restArg.empty() && !scmd.argPlaceholder.empty() && aliasEq(al, firstWord)) {
+        cands.push_back({1400, MakeScriptResult(scmd, 0, 0, restArg)});
+        continue;
+      }
+      size_t at = 0;
+      const int m = MatchQuery(scmd.title, q, &at);
+      int sc = -1;
+      if (aliasEq(al, q)) sc = 1180;
+      else if (m == 0) sc = scmd.title.size() == q.size() ? 1040 : 835;
+      else if (m == 1) sc = 645;
+      else if (m == 2) sc = 475;
+      if (sc >= 0) {
+        if (IsFavorite(scmd.id)) sc += 35;
+        cands.push_back({sc, MakeScriptResult(scmd, at, (m == 0 || m == 1) ? q.size() : 0)});
+      }
+    }
+  }
+
+  std::stable_sort(cands.begin(), cands.end(), [](Cand const& a, Cand const& b) { return a.score > b.score; });
+
+  if (calcHit) {
+    pushSection(L"Calculator");
+    out.push_back(std::move(*calcHit));
+  }
+  if (!cands.empty()) {
+    pushSection(L"Results");
+    for (size_t i = 0; i < cands.size() && i < 40; ++i) out.push_back(std::move(cands[i].r));
+  }
+  if (!fileHits.empty()) {
+    pushSection(L"Files");
+    for (size_t i = 0; i < fileHits.size() && i < (g.chip == ChipFiles ? 40 : 5); ++i) out.push_back(std::move(fileHits[i]));
+  }
+  if (webHit && g.chip == ChipAll) {
+    pushSection(L"Fallback");
+    out.push_back(std::move(*webHit));
+  }
+  return out;
+}
+
+static wchar_t const* BarTagLabel() {  // active prefix or filter chip pill shown inside Bar's pure search bar
+  if (!Bar() || g.page == Prefs || g.barView != BarView::Root || g.argMode) return nullptr;
   switch (ParsePrefix(g.query).prefix) {
     case Prefix::Run: return L"Run";
     case Prefix::Calc: return L"Calc";
@@ -1408,10 +2498,11 @@ static wchar_t const* BarTagLabel() {  // active prefix or filter chip pill show
 }
 static float TagW() {
   const wchar_t* tag = BarTagLabel();
-  return tag ? 22.f + TextWidth(tag, 11.5f, Font::Semibold) + 8.f : 0.f;
+  return tag ? 24.f + TextWidth(tag, 11.5f, Font::Semibold) + 14.f : 0.f;
 }
 static void PaintLens(DC* dc) {
   if (g.renaming >= 0) return Text(dc, L"\xE8AC", 15, Font::Icon, {0, 0, 24, 24}, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+  if (Bar() && BarHasBack()) return;  // back button is drawn directly on searchBar
   wchar_t const* glyph = L"\xE721";
   if (Bar()) {
     const Prefix p = ParsePrefix(g.query).prefix;
@@ -1423,35 +2514,70 @@ static void PaintLens(DC* dc) {
   }
   Text(dc, glyph, 15, Font::Icon, {0, 0, 24, 24}, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
 }
-static void PaintBarAction(DC* dc) {
-  if (!Bar() || g.page == Prefs) return;
-  const wchar_t* glyph = !g.query.empty() ? L"\xE711" : g.barQuick ? L"\xE70E" : L"\xE70D";
-  Text(dc, glyph, !g.query.empty() ? 13.f : 11.f, Font::Icon, {0, 0, 40, 40}, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
-}
+static void PaintBarAction(DC* dc) { (void)dc; }
+
 static void PaintSearchBar(DC* dc) {
-  if (!Bar()) Fill(dc, {0, 0, SBW, BAR}, INNER, Layer());  // Bar: the text sits on the panel, as in Raycast
-  if (const wchar_t* label = BarTagLabel()) {  // Bar: clean uniform mode/scope badge at the right end of the input
-    const float w = 22.f + TextWidth(label, 11.5f, Font::Text);
-    const D2D1_RECT_F tag{SBW - w - 6.f, BAR / 2 - 12.f, SBW - 6.f, BAR / 2 + 12.f};
-    Fill(dc, tag, 12.f, Raised());
-    if (g.hc) Outline(dc, tag, 12.f, Stroke(), 1.f);
-    Text(dc, label, 11.5f, Font::Text, tag, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER);
+  if (!Bar()) Fill(dc, {0, 0, SBW, BAR}, INNER, Layer());
+  g.barBackRect = {}, g.barScopeRect = {};
+  if (Bar() && BarHasBack()) {
+    const D2D1_RECT_F back{14.f, BAR / 2.f - 14.f, 42.f, BAR / 2.f + 14.f};
+    g.barBackRect = back;
+    Fill(dc, back, 6.f, Raised());
+    Text(dc, L"\xE72B", 12.f, Font::Icon, back, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER);
+  }
+  if (Bar()) {
+    const std::wstring chip = BarArgChipText();
+    if (!chip.empty()) {
+      const float x0 = BarHasBack() ? 52.f : 48.f;
+      const float cw = BarArgChipW() - 10.f;
+      const D2D1_RECT_F pill{x0, BAR / 2.f - 13.f, x0 + cw, BAR / 2.f + 13.f};
+      auto bg = Accent();
+      bg.a = .18f;
+      Fill(dc, pill, 6.f, bg);
+      Outline(dc, pill, 6.f, Accent(), 1.f);
+      Text(dc, chip, 12.f, Font::Semibold, {pill.left + 8.f, pill.top, pill.right - 8.f, pill.bottom}, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+  }
+  if (const wchar_t* label = BarTagLabel()) {
+    const float w = 24.f + TextWidth(label, 11.5f, Font::Semibold);
+    const D2D1_RECT_F tag{SBW - w - 14.f, BAR / 2.f - 12.f, SBW - 14.f, BAR / 2.f + 12.f};
+    g.barScopeRect = tag;
+    Fill(dc, tag, 6.f, Raised());
+    if (g.hc) Outline(dc, tag, 6.f, Stroke(), 1.f);
+    Text(dc, label, 11.5f, Font::Semibold, tag, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER);
+  }
+  if (Bar() && g.page == Prefs) {
+    Text(dc, L"NeonStart Settings", QS(), Font::Semibold, {QX(), 0, SBW - 16.f, BAR}, Ink());
+    return;
+  }
+  if (Bar() && BarFormOrOutput()) {
+    const std::wstring header = g.barView == BarView::QuicklinkForm
+                                    ? (g.formEditId.empty() ? L"Create Quicklink" : L"Edit Quicklink")
+                                    : g.scriptOut.title;
+    Text(dc, header, QS(), Font::Semibold, {QX(), 0, SBW - 16.f, BAR}, Ink());
+    return;
   }
   std::wstring_view q = Field();
   if (q.empty()) {
     auto hint = Ink();
-    hint.a = .54f;
-    wchar_t const* prompt = g.renaming >= 0 ? L"Folder name, then press Enter"
-                          : Bar()           ? L"Type a command or search apps, math, files..."
-                          : !Classic()      ? L"Search for apps, settings, and files"
-                          : SBW >= 230      ? L"Search programs and files"
-                                            : L"Search";
-    Text(dc, prompt, QS(), Font::Text, {QX() + 3, 0, SBW - 14 - TagW(), BAR}, hint);  // clear of the caret
+    hint.a = .48f;
+    std::wstring prompt;
+    if (g.renaming >= 0) prompt = L"Folder name, then press Enter";
+    else if (Bar()) {
+      if (g.barView == BarView::AliasForm) prompt = L"Type short alias (empty to clear), then Enter...";
+      else if (g.argMode) prompt = L"Type " + (g.argItem.argPlaceholder.empty() ? std::wstring(L"query") : g.argItem.argPlaceholder) + L" and press Enter...";
+      else if (g.barView == BarView::FileSearch) prompt = L"Search files and folders...";
+      else if (g.barView == BarView::KillProcess) prompt = L"Search running processes...";
+      else if (g.barView == BarView::Quicklinks) prompt = L"Search Quicklinks...";
+      else prompt = L"Search for apps and commands...";
+    } else if (!Classic()) prompt = L"Search for apps, settings, and files";
+    else prompt = SBW >= 230 ? L"Search programs and files" : L"Search";
+    Text(dc, prompt, QS(), Font::Text, {QX() + 2, 0, SBW - 16 - TagW(), BAR}, hint);
   } else {
     DWORD a = 0, b = 0;
     SendMessageW(g.edit, EM_GETSEL, WPARAM(&a), LPARAM(&b));
     const float x = QX() + g.queryShift;
-    dc->PushAxisAlignedClip({QX(), 0, SBW - 14 - TagW(), BAR}, D2D1_ANTIALIAS_MODE_ALIASED);
+    dc->PushAxisAlignedClip({QX(), 0, SBW - 16 - TagW(), BAR}, D2D1_ANTIALIAS_MODE_ALIASED);
     if (a != b) {
       auto sel = Accent();
       sel.a = .35f;
@@ -1464,88 +2590,95 @@ static void PaintSearchBar(DC* dc) {
 }
 
 static void DrawKeycap(DC* dc, std::wstring_view label, D2D1_RECT_F r, bool icon = false) {
-  Fill(dc, r, 6.f, Raised());
-  if (g.hc) Outline(dc, r, 6.f, Stroke(), 1.f);
+  Fill(dc, r, 5.f, Raised());
+  if (g.hc) Outline(dc, r, 5.f, Stroke(), 1.f);
   Text(dc, label, 10.5f, icon ? Font::Icon : Font::Text, r, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
 }
 
 static void PaintBarFoot(DC* dc) {
-  const float fh = g.set.compact ? 32.f : 36.f, mid = (1.f + fh) / 2.f;
-  Fill(dc, {0, 0, W, fh}, 0, T().light ? Rgb(0, .035f) : Rgb(T().tint, .035f));
+  const float fh = BarFootH(), mid = (1.f + fh) / 2.f;
+  Fill(dc, {0, 0, W, fh}, 0, T().light ? Rgb(0, .03f) : Rgb(0xffffff, .025f));
   Fill(dc, {0, 0, W, 1}, 0, Stroke());
   for (auto& r : g.footChips) r = {};
   g.footPrimary = {}, g.footActions = {};
 
-  // Left: interactive scope pills (All · Apps · Files · Settings) or active prefix/Quick Access status
-  const Prefix pref = ParsePrefix(g.query).prefix;
-  if (!g.query.empty() && pref == Prefix::None) {
-    float x = PAD + 4.f;
-    for (int c = 0; c < 4; ++c) {
-      const bool on = c == g.chip;
-      const float tw = TextWidth(kChips[c], 11.5f, Font::Text) + 16.f;
-      const D2D1_RECT_F pill{x, mid - 10.f, x + tw, mid + 10.f};
-      g.footChips[c] = pill;
-      if (on) Fill(dc, pill, 10.f, Raised());
-      if (on && g.hc) Outline(dc, pill, 10.f, Stroke(), 1.f);
-      Text(dc, kChips[c], 11.5f, on ? Font::Semibold : Font::Text, pill, on ? Ink() : Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
-      x += tw + 4.f;
-    }
-    const D2D1_RECT_F tabCap{x + 4.f, mid - 9.f, x + 32.f, mid + 9.f};
-    DrawKeycap(dc, L"Tab", tabCap);
+  // Left: Raycast status icon + Toast notification OR current view context
+  float lx = 14.f;
+  if (!g.toastText.empty()) {
+    const D2D1_COLOR_F dot = g.toastKind == 3 ? Rgb(0xff5f57) : g.toastKind == 2 ? Rgb(0xffbd2e) : Rgb(0x28c840);
+    Fill(dc, {lx, mid - 4.f, lx + 8.f, mid + 4.f}, 4.f, dot);
+    Text(dc, g.toastText, 12.f, Font::Text, {lx + 14.f, mid - 10.f, W - 260.f, mid + 10.f}, Ink());
   } else {
-    std::wstring status;
-    if (g.query.empty()) status = L"Quick Access  \x2022  / Run   = Calc   ? Web   : System";
-    else if (pref == Prefix::Run) status = L"Run Command";
-    else if (pref == Prefix::Calc) status = L"Calculator";
-    else if (pref == Prefix::Web) status = L"Web Search";
-    else if (pref == Prefix::Files) status = L"File Search";
-    else status = L"System & Settings";
-    if (!g.query.empty() && !g.results.empty())
-      status += std::format(L"  \x2022  {} {}", g.results.size(), g.results.size() == 1 ? L"result" : L"results");
-    Text(dc, status, 11.5f, Font::Text, {PAD + 8.f, mid - 10.f, W - 220.f, mid + 10.f}, Sub());
+    wchar_t const* ico = g.barView == BarView::FileSearch     ? L"\xE8B7"
+                       : g.barView == BarView::KillProcess    ? L"\xE711"
+                       : g.barView == BarView::Quicklinks     ? L"\xE71B"
+                       : g.barView == BarView::QuicklinkForm  ? L"\xE710"
+                       : g.barView == BarView::ScriptOutput   ? L"\xE756"
+                                                              : L"\xE721";
+    std::wstring label = g.barView == BarView::FileSearch     ? L"Search Files"
+                       : g.barView == BarView::KillProcess    ? (g.procsLoading ? L"Loading processes..." : L"Kill Process")
+                       : g.barView == BarView::Quicklinks     ? L"Quicklinks"
+                       : g.barView == BarView::QuicklinkForm  ? L"Quicklink Editor"
+                       : g.barView == BarView::AliasForm      ? L"Set Alias"
+                       : g.barView == BarView::ScriptOutput   ? L"Script Output"
+                                                              : L"NeonStart";
+    Text(dc, ico, 12.f, Font::Icon, {lx, mid - 8.f, lx + 16.f, mid + 8.f}, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    Text(dc, label, 12.f, Font::Text, {lx + 22.f, mid - 10.f, W - 280.f, mid + 10.f}, Sub());
   }
 
-  // Right: dynamic Primary Action + Enter keycap, and Actions + Ctrl+K keycaps
-  if (g.results.empty()) return;
-  Result const& sel = g.results[std::clamp<size_t>(g.sel, 0, g.results.size() - 1)];
-  float rx = W - PAD - 4.f;
-  const bool hasActions = sel.kind == Kind::App || sel.kind == Kind::File || sel.kind == Kind::Calc || sel.kind == Kind::Run;
-  if (hasActions) {
+  // Right: Primary Action + Enter keycap | Actions + Ctrl+K keycaps
+  float rx = W - 14.f;
+  const bool hasSel = !BarFormOrOutput() && g.barView != BarView::AliasForm && IsSelectable(size_t(g.sel));
+  const bool showActions = hasSel || BarFormOrOutput();
+  if (showActions) {
     const D2D1_RECT_F kCap{rx - 18.f, mid - 9.f, rx, mid + 9.f};
     const D2D1_RECT_F ctrlCap{kCap.left - 30.f, mid - 9.f, kCap.left - 3.f, mid + 9.f};
-    const float lw = TextWidth(L"Actions", 11.5f, Font::Text);
+    const float lw = TextWidth(L"Actions", 12.f, Font::Text);
     const float left = ctrlCap.left - lw - 6.f;
-    g.footActions = {left - 4.f, mid - 11.f, rx + 2.f, mid + 11.f};
-    Text(dc, L"Actions", 11.5f, Font::Text, {left, mid - 10.f, ctrlCap.left - 4.f, mid + 10.f}, Sub());
+    g.footActions = {left - 6.f, mid - 12.f, rx + 4.f, mid + 12.f};
+    Text(dc, L"Actions", 12.f, Font::Text, {left, mid - 10.f, ctrlCap.left - 4.f, mid + 10.f}, g.actionOpen ? Ink() : Sub());
     DrawKeycap(dc, L"Ctrl", ctrlCap);
     DrawKeycap(dc, L"K", kCap);
     rx = left - 12.f;
-    Fill(dc, {rx, mid - 6.f, rx + 1.f, mid + 6.f}, 0, Stroke());
-    rx -= 10.f;
+    Fill(dc, {rx, mid - 7.f, rx + 1.f, mid + 7.f}, 0, Stroke());
+    rx -= 12.f;
   }
-  wchar_t const* verb = sel.kind == Kind::Calc   ? L"Copy Answer"
-                      : sel.kind == Kind::Run    ? L"Run"
-                      : sel.kind == Kind::Web    ? L"Search"
-                      : sel.kind == Kind::Prefix ? L"Use"
-                                                 : L"Open";
-  const D2D1_RECT_F enterCap{rx - 22.f, mid - 9.f, rx, mid + 9.f};
-  const float vw = TextWidth(verb, 11.5f, Font::Text);
-  const float vLeft = enterCap.left - vw - 6.f;
-  g.footPrimary = {vLeft - 4.f, mid - 11.f, rx + 2.f, mid + 11.f};
-  Text(dc, verb, 11.5f, Font::Text, {vLeft, mid - 10.f, enterCap.left - 4.f, mid + 10.f}, Ink());
-  DrawKeycap(dc, L"\xE751", enterCap, true);
+
+  std::wstring verb;
+  if (g.barView == BarView::QuicklinkForm) verb = L"Save Quicklink";
+  else if (g.barView == BarView::AliasForm) verb = L"Save Alias";
+  else if (g.barView == BarView::ScriptOutput) verb = L"Copy Output";
+  else if (hasSel) {
+    Result const& sel = g.results[g.sel];
+    if (sel.kind == Kind::Calc) verb = L"Copy Answer";
+    else if (sel.kind == Kind::Run || sel.kind == Kind::Command) verb = L"Run Command";
+    else if (sel.kind == Kind::Script) verb = L"Run Script";
+    else if (sel.kind == Kind::Quicklink) verb = QuicklinkHasQuery(sel.target) && sel.arg.empty() && !g.argMode ? L"Enter Query" : L"Open Quicklink";
+    else if (sel.kind == Kind::Process) verb = L"Terminate Process";
+    else if (sel.kind == Kind::Web) verb = L"Search Web";
+    else if (sel.kind == Kind::File) verb = L"Open File";
+    else verb = L"Open Application";
+  }
+  if (!verb.empty()) {
+    const D2D1_RECT_F enterCap{rx - 22.f, mid - 9.f, rx, mid + 9.f};
+    const float vw = TextWidth(verb, 12.f, Font::Semibold);
+    const float vLeft = enterCap.left - vw - 6.f;
+    g.footPrimary = {vLeft - 6.f, mid - 12.f, rx + 4.f, mid + 12.f};
+    Text(dc, verb, 12.f, Font::Semibold, {vLeft, mid - 10.f, enterCap.left - 4.f, mid + 10.f}, Ink());
+    DrawKeycap(dc, L"\xE751", enterCap, true);
+  }
 }
 
 static void UpdateBarFoot() {
   if (Bar() && g.barFoot) Repaint(g.barFoot, g.scale, PaintBarFoot);
-  if (Bar() && g.barAction) Repaint(g.barAction, g.scale, PaintBarAction);
 }
 
 static void Blink() {  // caret blink runs on the compositor; stopped in Hide()
   g.caret.StopAnimation(L"Opacity");
-  g.caret.Opacity(1);
+  const bool hideCaret = Bar() && (g.page == Prefs || BarFormOrOutput() || g.actionOpen);
+  g.caret.Opacity(hideCaret ? 0.f : 1.f);
   const UINT t = GetCaretBlinkTime();
-  if (!g.shown || !g.motion || t == INFINITE) return;
+  if (hideCaret || !g.shown || !g.motion || t == INFINITE) return;
   auto a = g.comp.CreateScalarKeyFrameAnimation();
   a.InsertKeyFrame(0, 1);
   a.InsertKeyFrame(.5f, 1);
@@ -1564,25 +2697,22 @@ static size_t Caret() {  // caret position: the end of the selection the user is
 
 static void UpdateSearchBar(bool typed) {  // typed: the caret keeps up with the text instead of gliding after it
   const size_t caret = std::min(Caret(), Field().size());
-  const float box = SBW - 14 - TagW() - QX() - 2, caretX = TextWidth(std::wstring_view(Field()).substr(0, caret), QS(), Font::Text);
+  const float box = SBW - 16 - TagW() - QX() - 2, caretX = TextWidth(std::wstring_view(Field()).substr(0, caret), QS(), Font::Text);
   g.queryShift = std::min(0.f, box - caretX);
   Repaint(g.searchBar, g.scale, PaintSearchBar);
-  if (Bar()) {
-    if (g.lens) Repaint(g.lens, g.scale, PaintLens);
-    if (g.barAction) Repaint(g.barAction, g.scale, PaintBarAction);
-  }
-  const float3 at = Snap(PAD + QX() + g.queryShift + caretX, SearchY() + BAR / 2 - 10);
+  if (Bar() && g.lens) Repaint(g.lens, g.scale, PaintLens);
+  if (Bar() && g.barView == BarView::QuicklinkForm && g.formPane) Repaint(g.formPane, g.scale, PaintFormPane);
+  const float3 at = Snap(SearchX() + QX() + g.queryShift + caretX, SearchY() + BAR / 2 - 10);
   if (g.motion && g.shown && !typed) Animate(g.caret, L"Offset", std::nullopt, at, 55ms, Ease(.2f, .8f, .3f, 1));
   else g.caret.StopAnimation(L"Offset"), g.caret.Offset(at);
   Blink();
 }
 
-static D2D1_RECT_F TextBox() { return {PAD + 40, SearchY(), PAD + SBW - 8, SearchY() + BAR}; }  // mouse area of the search text
+static D2D1_RECT_F TextBox() { return {SearchX() + QX() - 4, SearchY(), SearchX() + SBW - 12 - TagW(), SearchY() + BAR}; }
 
-static size_t CharAt(float x) {  // nearest character boundary to a panel x
-  return TextCharAt(Field(), QS(), Font::Text, x - (PAD + QX() + g.queryShift));
+static size_t CharAt(float x) {
+  return TextCharAt(Field(), QS(), Font::Text, x - (SearchX() + QX() + g.queryShift));
 }
-
 
 static void PaintChips(DC* dc) {
   for (int c = 0; c < 4; ++c) {
@@ -1592,53 +2722,105 @@ static void PaintChips(DC* dc) {
 }
 
 static void PaintRow(DC* dc, size_t i) {  // one result, at 0
-  if (g.results.empty()) return Text(dc, L"No matches", 14, Font::Text, {18, 0, CW, RROW}, Sub());
+  const float rw = RowW();
+  if (g.results.empty()) {
+    wchar_t const* empty = Bar() && g.barView == BarView::KillProcess && g.procsLoading ? L"Loading running processes..."
+                         : Bar() && g.barView == BarView::FileSearch && g.query.empty() ? L"Type to search files and folders..."
+                                                                                        : L"No matches";
+    return Text(dc, empty, 13.5f, Font::Text, {16, 0, rw - 16, RROW}, Sub());
+  }
   Result const& r = g.results[i];
   const float rh = RowH(i), mid = rh / 2.f;
-  // Bar: clean Raycast-style split Calculator Hero Card when row 0 is a math evaluation
-  if (Bar() && i == 0 && r.kind == Kind::Calc) {
-    const std::wstring expr(ParsePrefix(g.query).body);
-    const float halfW = CW / 2.f;
-    auto exprCol = Ink();
-    exprCol.a = .8f;
-    Text(dc, expr, 17, Font::Text, {24, mid - 22, halfW - 26, mid + 4}, exprCol, DWRITE_TEXT_ALIGNMENT_CENTER);
-    Text(dc, L"Expression", 11.5f, Font::Text, {24, mid + 8, halfW - 26, mid + 26}, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
-    const D2D1_RECT_F badge{halfW - 13, mid - 13, halfW + 13, mid + 13};
-    Fill(dc, badge, 13, Raised());
-    Text(dc, L"\xE72A", 11, Font::Icon, badge, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
-    Text(dc, r.name, 25, Font::Semibold, {halfW + 24, mid - 26, CW - 20, mid + 6}, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER);
-    Text(dc, L"Answer  \x2022  Enter to copy", 11.5f, Font::Text, {halfW + 24, mid + 8, CW - 20, mid + 26}, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+
+  // Section header row (Bar only)
+  if (r.kind == Kind::Section) {
+    auto col = Sub();
+    col.a = .78f;
+    Text(dc, r.name, 11.5f, Font::Semibold, {12.f, 4.f, rw - 12.f, rh}, col);
     return;
   }
-  const float half = Bar() ? 11.f : g.set.compact ? 12.f : 14.f;
-  const D2D1_RECT_F tile{30.f - half, mid - half, 30.f + half, mid + half};
+
+  // Bar: Raycast split Calculator Hero Card
+  if (IsHeroRow(i)) {
+    const std::wstring expr(ParsePrefix(g.query).body);
+    const D2D1_RECT_F card{0.f, 0.f, rw, rh};
+    Fill(dc, card, 8.f, Layer());
+    Outline(dc, card, 8.f, Stroke(), 1.f);
+    const float halfW = rw / 2.f;
+    auto exprCol = Ink();
+    exprCol.a = .85f;
+    Text(dc, expr, 17, Font::Text, {20, mid - 22, halfW - 24, mid + 4}, exprCol, DWRITE_TEXT_ALIGNMENT_CENTER);
+    Text(dc, L"Expression", 11.5f, Font::Text, {20, mid + 8, halfW - 24, mid + 26}, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    const D2D1_RECT_F badge{halfW - 12, mid - 12, halfW + 12, mid + 12};
+    Fill(dc, badge, 12, Raised());
+    Text(dc, L"\xE72A", 10.5f, Font::Icon, badge, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    Text(dc, r.name, 24, Font::Semibold, {halfW + 22, mid - 26, rw - 18, mid + 6}, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    Text(dc, L"Answer  \x2022  Enter to copy", 11.5f, Font::Text, {halfW + 22, mid + 8, rw - 18, mid + 26}, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    return;
+  }
+
+  const float half = Bar() ? 10.f : g.set.compact ? 12.f : 14.f;
+  const float icx = Bar() ? 22.f : 30.f;
+  const D2D1_RECT_F tile{icx - half, mid - half, icx + half, mid + half};
   if (r.icon) {
     Image(dc, r.icon.get(), tile);
   } else {
-    Fill(dc, tile, half * .6f, Raised());  // uniform neutral icon tile matching Modern & Classic
-    static constexpr wchar_t const* kGlyphs[] = {L"\xE8EF", L"\xE756", L"\xE71D", L"\xE713", L"\xE8A5", L"\xE774", L"\xE7E8", L"\xE756"};
-    const wchar_t* glyph = r.kind == Kind::Prefix ? (r.target.starts_with(L"/") ? L"\xE756" : r.target.starts_with(L"=") ? L"\xE8EF" : r.target.starts_with(L"?") ? L"\xE774" : L"\xE713")
-                                                  : kGlyphs[int(r.kind)];
-    Text(dc, glyph, half + 2, Font::Icon, tile, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    Fill(dc, {icx - half - 1, mid - half - 1, icx + half + 1, mid + half + 1}, Bar() ? 6.f : half * .6f, Raised());
+    static constexpr wchar_t const* kGlyphs[] = {L"\xE8EF", L"\xE756", L"\xE71D", L"\xE713", L"\xE8A5", L"\xE774", L"\xE7E8",
+                                                 L"\xE756", L"\xE945", L"\xE71B", L"\xE756", L"\xE711", L""};
+    const wchar_t* glyph = r.glyph ? r.glyph : kGlyphs[std::min<size_t>(size_t(r.kind), std::size(kGlyphs) - 1)];
+    Text(dc, glyph, Bar() ? 12.f : half + 2, Font::Icon, tile, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER);
   }
-  if (Bar()) {  // Uniform clean one-line command row: name, muted inline detail/breadcrumb, plain kind label on the right
-    const bool hasMore = int(i) == g.sel && (r.kind == Kind::App || r.kind == Kind::File);
-    const float right = hasMore ? CW - 44.f : CW - 14.f;
-    static constexpr wchar_t const* kKinds[] = {L"Copy result", L"Command", L"Application", L"Settings", L"File", L"Web", L"System", L"Shortcut"};
-    std::wstring kindLabel = r.kind == Kind::File && !r.sub.empty() ? r.sub : kKinds[int(r.kind)];
-    const float kindX = right - TextWidth(kindLabel, 12, Font::Text);
-    const float nameR = std::min(58.f + TextWidth(r.name, 14, Font::Semibold) + 3.f, kindX - 16.f);
-    TextHit(dc, r.name, 14, {58.f, 0, nameR, rh}, Ink(), r.hit, r.hitLen, Ink());
+
+  if (Bar()) {  // Crisp Raycast command row: 20px icon, title, muted inline subtitle/breadcrumb, optional alias pill, right-aligned type/RAM
+    const float textX = 44.f;
+    float right = rw - 12.f;
+    static constexpr wchar_t const* kKinds[] = {L"Calculator", L"Run", L"Application", L"Settings", L"File", L"Web",
+                                                L"System", L"Shortcut", L"Command", L"Quicklink", L"Script", L"Process", L""};
+    std::wstring kindLabel = !r.badge.empty() ? r.badge
+                           : BarSplit()       ? L""
+                           : (r.kind == Kind::File && !r.sub.empty()) ? r.sub
+                                              : kKinds[std::min<size_t>(size_t(r.kind), std::size(kKinds) - 1)];
+    if (!kindLabel.empty()) {
+      const float kw = TextWidth(kindLabel, 11.5f, Font::Text);
+      Text(dc, kindLabel, 11.5f, Font::Text, {right - kw, 0, right, rh}, Sub());
+      right -= kw + 10.f;
+    }
+    // Show subtle alias pill on the right when item has an alias (in Root view)
+    if (!BarSplit() && !r.id.empty()) {
+      std::wstring fb;
+      if (r.kind == Kind::Quicklink) {
+        for (auto const& ql : g.quicklinks)
+          if (L"ql:" + ql.id == r.id) fb = ql.alias;
+      } else if (r.kind == Kind::Script) {
+        for (auto const& sc : g.scripts)
+          if (sc.id == r.id) fb = sc.alias;
+      }
+      const std::wstring al = AliasOf(r.id, fb);
+      if (!al.empty()) {
+        const float aw = TextWidth(al, 10.5f, Font::Mono) + 12.f;
+        if (right - aw > textX + 120.f) {
+          const D2D1_RECT_F pill{right - aw, mid - 9.f, right, mid + 9.f};
+          Fill(dc, pill, 5.f, Raised());
+          Text(dc, al, 10.5f, Font::Mono, pill, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+          right = pill.left - 10.f;
+        }
+      }
+    }
+    const float nameW = TextWidth(r.name, 13.5f, Font::Semibold) + 3.f;
+    const float nameR = std::min(textX + nameW, right);
+    TextHit(dc, r.name, 13.5f, {textX, 0, nameR, rh}, Ink(), r.hit, r.hitLen, Ink());
     std::wstring detail;
     if (r.kind == Kind::File) detail = ShortFolder(r.target);
-    else if (!r.sub.empty() && r.kind != Kind::Calc && r.kind != Kind::Web && r.sub != kindLabel) detail = r.sub;
-    if (!detail.empty() && nameR + 10.f < kindX - 16.f)
-      Text(dc, detail, 12, Font::Text, {nameR + 10.f, 0, kindX - 16.f, rh}, Sub());
-    Text(dc, kindLabel, 12, Font::Text, {kindX, 0, right, rh}, Sub());
-    if (hasMore)
-      Text(dc, L"\xE712", 15, Font::Icon, {CW - 40.f, 0, CW - 10.f, rh}, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    else if (!r.sub.empty() && r.kind != Kind::Calc && r.kind != Kind::Web && r.sub != kindLabel && r.sub != L"Application") detail = r.sub;
+    if (!detail.empty() && nameR + 10.f < right - 24.f) {
+      auto subC = Sub();
+      subC.a = .72f;
+      Text(dc, detail, 12.f, Font::Text, {nameR + 10.f, 0, right, rh}, subC);
+    }
     return;
   }
+
   // Modern & Classic: selected row's More and Enter buttons (PaintPill) sit at the right end.
   const float right = int(i) != g.sel ? CW - 14 : r.kind == Kind::App || r.kind == Kind::File ? CW - 90 : CW - 50;
   if (r.sub.empty()) {
@@ -1651,29 +2833,28 @@ static void PaintRow(DC* dc, size_t i) {  // one result, at 0
 
 // Paints row i into its surface unless it shows the same already: most of a keystroke's time is painting rows.
 static void PaintResRow(size_t i) {
-  const float rh = RowH(i);
+  const float rw = RowW(), rh = RowH(i);
   std::wstring sig;
   if (i < g.results.size()) {
     Result const& r = g.results[i];
-    sig = std::format(L"{}\n{}\n{}\n{} {} {} {} {} {} {} {} {}", r.name, r.sub, r.target, int(r.kind), r.hitLen ? r.hit : 0, r.hitLen,
-                      static_cast<void const*>(r.icon.get()), T().text, T().sub, T().accent, int(rh), BarHero() ? g.query : L"") +
+    sig = std::format(L"{}\n{}\n{}\n{}\n{} {} {} {} {} {} {} {} {} {}", r.name, r.sub, r.target, r.badge, int(r.kind), r.hitLen ? r.hit : 0, r.hitLen,
+                      static_cast<void const*>(r.icon.get()), T().text, T().sub, T().accent, int(rh), int(rw), IsHeroRow(i) ? g.query : L"") +
           (int(i) == g.sel ? L"*" : L"");
   }
   const Draw draw = [i](DC* dc) { PaintRow(dc, i); };
   if (i == g.resRows.size()) {
-    g.resRows.push_back(Paint(CW, rh, g.scale, draw));
+    g.resRows.push_back(Paint(rw, rh, g.scale, draw));
     g.resRowH.resize(i);
     g.resRowH.push_back(rh);
-    g.resSig.resize(i);  // a rebuild dropped the surfaces: their texts go too
+    g.resSig.resize(i);
     g.resSig.push_back(std::move(sig));
-  } else if (g.resRowH[i] != rh) {
-    // Surface height changed (entering/leaving Bar Calculator Hero Card): replace surface & Live visual cleanly.
+  } else if (g.resRowH[i] != rh || g.resListW != rw) {
     g.resultsView.Children().Remove(g.resLive[i].body);
-    g.resRows[i] = Paint(CW, rh, g.scale, draw);
+    g.resRows[i] = Paint(rw, rh, g.scale, draw);
     g.resRowH[i] = rh;
     g.resSig[i] = std::move(sig);
-    const bool hero = Bar() && i == 0 && BarHero();
-    g.resLive[i] = Lift(g.resRows[i], g.resultsView, {0, 0, CW, rh}, hero ? 0.f : 14.f, hero ? 0.f : 46.f);
+    const bool plain = IsHeroRow(i) || (i < g.results.size() && g.results[i].kind == Kind::Section);
+    g.resLive[i] = Lift(g.resRows[i], g.resultsView, {0, 0, rw, rh}, plain ? 0.f : (Bar() ? 8.f : 14.f), plain ? 0.f : (Bar() ? 38.f : 46.f));
     g.resLive[i].base = Snap(0, RowY(i));
     g.resLive[i].body.Offset(g.resLive[i].base);
   } else if (g.resSig[i] != sig) {
@@ -1684,6 +2865,7 @@ static void PaintResRow(size_t i) {
 
 // A keystroke paints the rows in view, not all 60; scrolling paints the next ones as they come up.
 static void PaintRows(bool snap) {
+  const float rw = RowW();
   size_t n = 1;
   if (!g.results.empty()) {
     n = 0;
@@ -1696,8 +2878,8 @@ static void PaintRows(bool snap) {
     PaintResRow(i);
     const float rh = RowH(i);
     if (fresh) {
-      const bool hero = Bar() && i == 0 && BarHero();
-      g.resLive.push_back(Lift(g.resRows[i], g.resultsView, {0, 0, CW, rh}, hero ? 0.f : 14.f, hero ? 0.f : 46.f));
+      const bool plain = IsHeroRow(i) || (i < g.results.size() && g.results[i].kind == Kind::Section);
+      g.resLive.push_back(Lift(g.resRows[i], g.resultsView, {0, 0, rw, rh}, plain ? 0.f : (Bar() ? 8.f : 14.f), plain ? 0.f : (Bar() ? 38.f : 46.f)));
       g.resLive[i].base = Snap(0, RowY(i));
       g.resLive[i].body.Offset(g.resLive[i].base);
     } else {
@@ -1714,15 +2896,20 @@ static void PaintRows(bool snap) {
 }
 
 static void PaintPill(DC* dc) {
+  const float rw = RowW();
   const size_t i = g.results.empty() ? 0 : std::min<size_t>(g.sel, g.results.size() - 1);
   const float ph = RowH(i), mid = ph / 2.f;
-  // Uniform clean borderless highlight pill across Modern, Classic, and Bar (matches Classic hover)
+  if (Bar()) {  // Raycast subtle neutral selection highlight (no icon-color glow)
+    const auto fill = T().light ? Rgb(0, .075f) : Rgb(0xffffff, .095f);
+    Fill(dc, {0, 0, rw, ph}, BarRowR(), fill);
+    if (g.hc) Outline(dc, {0, 0, rw, ph}, BarRowR(), Stroke(), 1);
+    return;
+  }
   Fill(dc, {0, 0, CW, ph}, INNER, g.results.empty() ? Layer() : Lit(g.results[i].icon, Layer()));
   if (g.hc) Outline(dc, {0, 0, CW, ph}, INNER, Stroke(), 1);
-  if (Bar()) return;  // Bar shows Enter & Actions cleanly in its bottom command bar
   if (!g.results.empty() && (g.results[i].kind == Kind::App || g.results[i].kind == Kind::File))
-    Text(dc, L"\xE712", 16, Font::Icon, {CW - 84, mid - 17, CW - 50, mid + 17}, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER);  // More
-  const D2D1_RECT_F key{CW - 38, mid - 12, CW - 8, mid + 12};  // an Enter keycap: Enter or a click opens the row
+    Text(dc, L"\xE712", 16, Font::Icon, {CW - 84, mid - 17, CW - 50, mid + 17}, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER);
+  const D2D1_RECT_F key{CW - 38, mid - 12, CW - 8, mid + 12};
   Fill(dc, key, 8, Raised());
   if (g.hc) Outline(dc, key, 8, Stroke(), 1);
   Text(dc, L"\xE751", 13, Font::Icon, key, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1730,19 +2917,20 @@ static void PaintPill(DC* dc) {
 
 static void UpdatePill() {
   if (!g.pill) return;
-  g.pill.IsVisible(!g.results.empty());
-  if (g.results.empty()) return;
-  const float needH = RowH(size_t(g.sel));
-  if (g.pillH != needH && g.resList) {
+  const bool vis = !g.results.empty() && IsSelectable(size_t(g.sel)) && !BarFormOrOutput();
+  g.pill.IsVisible(vis);
+  if (!vis) return;
+  const float rw = RowW(), needH = RowH(size_t(g.sel));
+  if ((g.pillH != needH || g.resListW != rw) && g.resList) {
     const float3 was = g.pill.Offset();
     g.resList.Children().Remove(g.pill);
-    g.pill = Paint(CW, needH, g.scale, PaintPill);
+    g.pill = Paint(rw, needH, g.scale, PaintPill);
     g.pillH = needH;
     g.pill.Offset(was);
     g.resList.Children().InsertAtBottom(g.pill);
     return;
   }
-  Repaint(g.pill, g.scale, PaintPill);  // "More" only for apps and files
+  Repaint(g.pill, g.scale, PaintPill);
 }
 
 static void SideFor(Page p);
@@ -1750,7 +2938,7 @@ static void SideFor(Page p);
 static void Turn(float3 shift, bool animate) {
   const Page from = std::exchange(g.at, Visible()), to = g.at;
   for (int i : {Home, All, Find, Prefs}) {
-    if (i == from && animate) continue;  // still arriving, or about to leave
+    if (i == from && animate) continue;
     auto& p = g.pages[i];
     p.IsVisible(i == to);
     p.StopAnimation(L"Opacity");
@@ -1781,37 +2969,14 @@ static void SideFor(Page p) {  // Classic: the right column shows on Home and Al
   else g.side.Opacity(on ? 1.f : 0.f);
 }
 
-// A row's identity between two searches. The calculator, run and web rows follow the text, so their kind alone names them.
 static std::wstring RowKey(Result const& r) {
   std::wstring key(1, wchar_t(L'0' + int(r.kind)));
+  if (r.kind == Kind::Section) return key + r.name;
   return r.kind == Kind::Calc || r.kind == Kind::Run || r.kind == Kind::Web ? key : key + r.target;
 }
 
-static std::vector<Result> BuildQuickResults() {  // Bar Quick Access drawer: recent/pinned apps + command starters
-  std::vector<Result> out;
-  auto seen = [&](std::wstring const& target) {
-    return std::ranges::any_of(out, [&](Result const& r) { return r.target == target; });
-  };
-  for (auto const& [target, at] : g.set.used) {
-    if (out.size() >= 4) break;
-    if (int i = AppIndex(target); i >= 0 && !seen(target))
-      out.push_back({Kind::App, g.apps[i].name, L"Recent", g.apps[i].target, g.apps[i].icon});
-  }
-  for (auto const& p : g.set.pins) {
-    if (out.size() >= 5) break;
-    if (!p.folder.empty() || p.apps.empty()) continue;
-    if (int i = AppIndex(p.apps[0]); i >= 0 && !seen(p.apps[0]))
-      out.push_back({Kind::App, g.apps[i].name, L"Pinned", g.apps[i].target, g.apps[i].icon});
-  }
-  out.push_back({Kind::Prefix, L"Run shell command", L"Prefix /  \x2022  wt, powershell, ipconfig...", L"/ "});
-  out.push_back({Kind::Prefix, L"Quick calculator", L"Prefix =  \x2022  math, powers (^), percentages (%)", L"= "});
-  out.push_back({Kind::Prefix, L"Search the web", L"Prefix ?  \x2022  instant browser search", L"? "});
-  out.push_back({Kind::Prefix, L"System & settings", L"Prefix :  \x2022  Windows settings and power actions", L": "});
-  return out;
-}
-
 static void UpdateResults() {
-  std::vector<std::wstring> before;  // the rows on screen, top to bottom
+  std::vector<std::wstring> before;
   std::vector<float> beforeY;
   const bool wasFind = g.at == Find;
   const bool hadPill = g.pill && g.pill.IsVisible();
@@ -1819,24 +2984,24 @@ static void UpdateResults() {
   if (wasFind && !slide)
     for (size_t i = 0; i < std::min(g.resPainted, g.results.size()); ++i)
       before.push_back(RowKey(g.results[i])), beforeY.push_back(RowY(i));
-  // Files or apps can arrive after the user moved the selection: it stays on its row's item. A new query sets g.sel to 0 first.
   Result chosen{};
-  if (g.sel > 0 && g.sel < int(g.results.size())) chosen = g.results[g.sel];
-  if (g.query.empty() && Bar() && g.barQuick && g.page == Home)
-    g.results = BuildQuickResults();
-  else
-    g.results = Search(g.query, g.chip, g.apps, g.files, g.set.used, g.set.settings, g.tasks);
+  if (g.sel >= 0 && g.sel < int(g.results.size()) && IsSelectable(size_t(g.sel))) chosen = g.results[g.sel];
+  if (Bar()) g.results = BuildBarResults();
+  else g.results = Search(g.query, g.chip, g.apps, g.files, g.set.used, g.set.settings, g.tasks);
+  ComputeRowLayout();
   if (!chosen.name.empty()) {
     const auto it = std::ranges::find_if(g.results, [&](Result const& r) { return r.kind == chosen.kind && r.target == chosen.target; });
-    if (it != g.results.end()) g.sel = int(it - g.results.begin());
-    else g.sel = 0, g.resScroll = 0;
+    if (it != g.results.end() && IsSelectable(size_t(it - g.results.begin()))) g.sel = int(it - g.results.begin());
+    else g.sel = FirstSelectable(), g.resScroll = 0;
+  } else {
+    g.sel = FirstSelectable();
   }
-  g.sel = std::clamp(g.sel, 0, std::max(0, int(g.results.size()) - 1));
+  if (!IsSelectable(size_t(g.sel))) g.sel = FirstSelectable();
   Refit();
   Need(Visible());
-  Turn({0, 8, 0}, g.motion && g.shown);  // search starts or ends: the new page rises into place
+  Turn({0, 8, 0}, g.motion && g.shown);
   g.resPainted = 0;
-  if (Visible() != Find) {  // keeps one screen of row surfaces and frees the rest of a long list
+  if (Visible() != Find) {
     UpdateBarFoot();
     while (g.resRows.size() > size_t(std::max(1.f, RES_H / (RROW + 2))) + 1) {
       g.resultsView.Children().Remove(g.resLive.back().body);
@@ -1844,6 +3009,14 @@ static void UpdateResults() {
       if (g.resSig.size() > g.resRows.size()) g.resSig.resize(g.resRows.size());
     }
     return;
+  }
+  SyncBarSubPanes();
+  const float rw = RowW();
+  if (g.resClip && g.resListW != rw) {
+    g.resClip.Size({rw, RES_H});
+    for (auto& l : g.resLive) g.resultsView.Children().Remove(l.body);
+    g.resRows.clear(), g.resRowH.clear(), g.resSig.clear(), g.resLive.clear();
+    g.pillH = 0;
   }
   for (auto& row : g.resLive) row.body.IsVisible(false);
   if (g.chips) {
@@ -1854,7 +3027,9 @@ static void UpdateResults() {
     else g.chipShape.Offset(at), g.chipShape.Size(size), SetNow(g.chipShape, L"Offset", at), SetNow(g.chipShape, L"Size", size);
   }
   UpdatePill();
+  g.resListW = rw;
   UpdateBarFoot();
+  if (BarFormOrOutput()) return;
   const float3 pillTo = Snap(0, RowY(size_t(g.sel)));
   if (g.motion && g.shown && wasFind && hadPill) {
     Go(g.pill, L"Offset", std::nullopt, pillTo, Look().move);
@@ -1864,9 +3039,9 @@ static void UpdateResults() {
     if (g.motion && g.shown && !g.results.empty()) Animate(g.pill, L"Opacity", 0.f, 1.f, 75ms, Ease(0, 0, .2f, 1));
     else g.pill.Opacity(1.f);
   }
-  ResScroll(g.resScroll, false, false);  // fewer rows than before: back in range; loop below positions/animates every row
+  ResScroll(g.resScroll, false, false);
   const bool move = g.motion && g.shown;
-  for (size_t i = 0, fresh = 0; i < g.resPainted; ++i) {  // rows that stay glide smoothly; new rows snap to their exact slot
+  for (size_t i = 0, fresh = 0; i < g.resPainted; ++i) {
     Live const& l = g.resLive[i];
     if (!move) {
       l.body.Offset(l.base);
@@ -1875,7 +3050,7 @@ static void UpdateResults() {
       l.body.Opacity(1.f);
     }
     if (l.icon) {
-      const float k = move && int(i) == g.sel ? Look().pop : 1;
+      const float k = move && !Bar() && int(i) == g.sel ? Look().pop : 1;
       l.icon.Scale({k, k, 1});
       SetNow(l.icon, L"Scale", float3{k, k, 1});
     }
@@ -1884,12 +3059,10 @@ static void UpdateResults() {
     if (it != before.end()) {
       const float oldY = beforeY[size_t(it - before.begin())];
       if (std::fabs(oldY - l.base.y) > .5f) Go(l.body, L"Offset", Snap(0, oldY), l.base, Look().move);
-      // When oldY == l.base.y, leave any running spring to l.base untouched so fast keystrokes finish gliding into place!
       l.body.StopAnimation(L"Opacity"), l.body.Opacity(1.f);
       continue;
     }
     if (!slide) {
-      // New row occupying slot i: cleanly replace any prior spring on this slot and fade in at its exact position.
       l.body.Offset(l.base);
       SetNow(l.body, L"Offset", l.base);
       Animate(l.body, L"Opacity", .45f, 1.f, 65ms, Ease(0, 0, .2f, 1));
@@ -1899,6 +3072,7 @@ static void UpdateResults() {
     Go(l.body, L"Offset", l.base + float3{slide, 0, 0}, l.base, Look().page, at);
     Animate(l.body, L"Opacity", 0.f, 1.f, 95ms, Ease(0, 0, .2f, 1), at);
   }
+  if (BarSplit()) UpdateFilePreview();
 }
 
 static void OnQuery() {  // EN_CHANGE from the edit control
@@ -1908,18 +3082,25 @@ static void OnQuery() {  // EN_CHANGE from the edit control
     g.rename = std::move(q);
     return UpdateSearchBar();
   }
+  if (Bar() && g.barView == BarView::QuicklinkForm) {
+    g.formVals[g.formField] = std::move(q);
+    if (g.formPane) Repaint(g.formPane, g.scale, PaintFormPane);
+    return;
+  }
   if (g.query.empty() != q.empty()) {
     ClosePopup();
+    CloseActionPanel();
     SetHover(-1, -1);
   }
   if (!q.empty()) g.barQuick = false;
   g.query = std::move(q);
   g.sel = 0, g.resScroll = 0;
-  // File rows stay while the new search runs, so the list does not jump; those that no longer match go at once.
   const std::wstring_view body = ParsePrefix(g.query).body;
   std::erase_if(g.files, [&](Result const& f) { return body.empty() || !NameMatches(f.name, body); });
-  ++g.gen;  // file results for older text are dropped
-  FileSearch(g.hwnd, WM_APP_FILES, g.set.files ? g.query : L"", g.gen, g.iconPx);  // empty: stops a search still running
+  ++g.gen;
+  const bool wantFiles = Bar() ? (g.barView == BarView::FileSearch || (g.barView == BarView::Root && !g.argMode && g.set.files)) : g.set.files;
+  const size_t fileLimit = (Bar() && g.barView == BarView::FileSearch) ? 40 : 6;
+  FileSearch(g.hwnd, WM_APP_FILES, wantFiles ? g.query : L"", g.gen, g.iconPx, fileLimit);
   UpdateResults();
   UpdateSearchBar(true);
 }
@@ -1939,61 +3120,168 @@ static void DeleteWordLeft() {  // Ctrl+Backspace; the plain edit control would 
 // Keys reach the edit control, which keeps focus while the menu is open. Returns true when handled.
 static bool OnKey(UINT vk) {
   const bool searching = Visible() == Find, shift = GetKeyState(VK_SHIFT) < 0, ctrl = GetKeyState(VK_CONTROL) < 0;
+
+  // When Bar's searchable Action Panel is open, it owns navigation and execution.
+  if (g.actionOpen) {
+    if (vk == VK_ESCAPE || (vk == 'K' && ctrl)) return CloseActionPanel(), true;
+    if (vk == VK_RETURN) return RunSelectedAction(), true;
+    if (vk == VK_UP || vk == VK_DOWN) {
+      if (!g.actionFiltered.empty()) {
+        g.actionSel = std::clamp(g.actionSel + (vk == VK_DOWN ? 1 : -1), 0, int(g.actionFiltered.size()) - 1);
+        if (g.actionPanel) Repaint(g.actionPanel, g.scale, PaintActionPanel);
+      }
+      return true;
+    }
+    if (vk == VK_BACK) {
+      if (!g.actionQuery.empty()) g.actionQuery.pop_back(), FilterActions(), g.actionPanel ? Repaint(g.actionPanel, g.scale, PaintActionPanel) : void();
+      return true;
+    }
+    if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_HOME || vk == VK_END || vk == VK_TAB) return true;
+    return false;
+  }
+
+  // Bar Quicklink Form navigation
+  if (Bar() && g.page != Prefs && g.barView == BarView::QuicklinkForm) {
+    if (vk == VK_ESCAPE) return PopBarView(), true;
+    if (vk == 'K' && ctrl) return OpenBarActions(), true;
+    if (vk == VK_RETURN) {
+      if (ctrl || g.formField == 2) SaveQuicklinkForm();
+      else SetFormField(g.formField + 1);
+      return true;
+    }
+    if (vk == VK_TAB) return SetFormField((g.formField + (shift ? 2 : 1)) % 3), true;
+    if (vk == VK_DOWN) return SetFormField((g.formField + 1) % 3), true;
+    if (vk == VK_UP) return SetFormField((g.formField + 2) % 3), true;
+    if (vk == 'A' && ctrl) return SendMessageW(g.edit, EM_SETSEL, 0, -1), true;
+    if (vk == VK_BACK && ctrl) return DeleteWordLeft(), true;
+    return false;
+  }
+
+  // Bar Script Output viewer shortcuts
+  if (Bar() && g.page != Prefs && g.barView == BarView::ScriptOutput) {
+    if (vk == VK_ESCAPE) return PopBarView(), true;
+    if (vk == 'K' && ctrl) return OpenBarActions(), true;
+    if (vk == 'C' && ctrl) return CopyClipboardText(g.scriptOut.output), ShowToast(L"Copied output", 1), true;
+    if (vk == 'R' && ctrl) return ExecuteScript(g.lastScript, g.lastScriptArg), true;
+    if (vk == VK_DOWN || vk == VK_UP) {
+      g.scriptScroll = std::max(0.f, g.scriptScroll + (vk == VK_DOWN ? 40.f : -40.f));
+      if (g.scriptPane) Repaint(g.scriptPane, g.scale, PaintScriptPane);
+      return true;
+    }
+    return false;
+  }
+
+  // Bar Alias Form shortcuts
+  if (Bar() && g.page != Prefs && g.barView == BarView::AliasForm) {
+    if (vk == VK_ESCAPE) return PopBarView(), true;
+    if (vk == VK_RETURN) return SaveAliasForm(), true;
+    if (vk == 'A' && ctrl) return SendMessageW(g.edit, EM_SETSEL, 0, -1), true;
+    if (vk == VK_BACK && ctrl) return DeleteWordLeft(), true;
+    return false;
+  }
+
+  // Bar global Raycast power-user shortcuts
+  if (Bar() && ctrl && !g.popup) {
+    if (vk == VK_OEM_COMMA) {  // Ctrl+, opens/closes Settings
+      SetWindowTextW(g.edit, L"");
+      ShowPage(g.page == Prefs ? Home : Prefs);
+      return true;
+    }
+    if (g.page != Prefs && IsSelectable(size_t(g.sel))) {
+      Result const& r = g.results[g.sel];
+      if (vk == 'P' && !r.id.empty()) return ToggleFavorite(r.id), true;
+      if (vk == 'E' && (r.kind == Kind::App || r.kind == Kind::File || r.kind == Kind::Script)) {
+        OpenLocation(r.target);
+        return Hide(), true;
+      }
+      if (vk == 'C' && shift) {
+        CopyClipboardText(r.target);
+        ShowToast(L"Copied to clipboard", 1);
+        return true;
+      }
+      if (vk == 'R' && g.barView == BarView::KillProcess) return PushBarView(BarView::KillProcess), true;
+      if (vk == VK_DELETE) {
+        if (r.kind == Kind::File && MoveToRecycleBin(r.target)) {
+          ShowToast(L"Moved " + r.name + L" to Recycle Bin", 1);
+          std::erase_if(g.files, [&](Result const& f) { return f.target == r.target; });
+          std::erase_if(g.fileRecent, [&](Result const& f) { return f.target == r.target; });
+          UpdateResults();
+          return true;
+        }
+        if (r.kind == Kind::Quicklink) {
+          std::erase_if(g.quicklinks, [&](Quicklink const& q) { return L"ql:" + q.id == r.id; });
+          SaveQuicklinks(g.quicklinks);
+          ShowToast(L"Deleted " + r.name, 1);
+          UpdateResults();
+          return true;
+        }
+      }
+    }
+  }
+
   switch (vk) {
-    case VK_ESCAPE:  // steps back: popup, rename, query, Quick Access, page, menu
+    case VK_ESCAPE:
       if (g.popup) ClosePopup();
       else if (g.renaming >= 0) EndRename(false);
       else if (!g.query.empty()) SetWindowTextW(g.edit, L"");
-      else if (g.barQuick) g.barQuick = false, UpdateResults(), UpdateSearchBar();
+      else if (Bar() && (g.argMode || g.barView != BarView::Root || g.page == Prefs)) PopBarView();
       else if (g.page != Home) ShowPage(Home);
       else Hide(true);
       return true;
     case VK_RETURN:
       if (g.renaming >= 0 && !g.popup) EndRename(true);
-      else if (searching && !g.popup && !g.results.empty() && g.hot < 0) RunResult(g.sel, ctrl && shift);  // Ctrl+Shift+Enter: as administrator
+      else if (searching && !g.popup && !g.results.empty() && g.hot < 0) RunResult(size_t(g.sel), ctrl && shift);
       else if (searching && !g.popup && g.results.empty() && g.hot < 0) Shake(g.lens, g.lens.Offset());
       else Activate();
       return true;
     case VK_TAB:
-      if (!g.query.empty() && !g.popup && ParsePrefix(g.query).prefix == Prefix::None) {
+      if (Bar() && g.page != Prefs && g.barView == BarView::Root && !g.argMode && IsSelectable(size_t(g.sel))) {
+        Result const& r = g.results[g.sel];
+        if (!r.argPlaceholder.empty() && r.arg.empty()) {
+          g.argMode = true;
+          g.argItem = r;
+          SetWindowTextW(g.edit, L"");
+          UpdateResults();
+          UpdateSearchBar();
+          UpdateBarFoot();
+          return true;
+        }
+      }
+      if (!g.query.empty() && !g.popup && (!Bar() || (g.barView == BarView::Root && !g.argMode)) && ParsePrefix(g.query).prefix == Prefix::None) {
         g.chip = Chip((g.chip + (shift ? 3 : 1)) % 4);
         g.slide = shift ? -26.f : 26.f;
         g.sel = 0, g.resScroll = 0;
         UpdateResults();
+        UpdateSearchBar();
       }
       return true;
     case VK_UP:
     case VK_DOWN:
-      if (vk == VK_DOWN && Bar() && g.query.empty() && !g.barQuick && g.page == Home && !g.popup && g.hot < 0) {
-        g.barQuick = true;
-        g.sel = 0, g.resScroll = 0;
-        UpdateResults();
-        UpdateSearchBar();
-        return true;
-      }
       if (searching && !g.popup && g.hot < 0) {
-        if (vk == VK_UP && g.sel == 0 && g.barQuick && g.query.empty()) {
-          g.barQuick = false;
-          UpdateResults();
-          UpdateSearchBar();
-          return true;
-        }
-        Select(g.sel + (vk == VK_DOWN ? 1 : -1));
+        const int next = NextSelectable(g.sel, vk == VK_DOWN ? 1 : -1);
+        Select(next);
         ResIntoView(g.sel);
         NotifyWinEvent(EVENT_OBJECT_FOCUS, g.hwnd, OBJID_CLIENT, LONG(g.hots.size() + g.rows.size() + g.sel + 1));
+      } else {
+        Navigate(0, vk == VK_DOWN ? 1.f : -1.f);
       }
-      else Navigate(0, vk == VK_DOWN ? 1.f : -1.f);
       return true;
     case VK_PRIOR:
     case VK_NEXT:
       if (!searching || g.popup || g.hot >= 0) return false;
-      Select(std::clamp(g.sel + (vk == VK_NEXT ? 1 : -1) * std::max(1, int(RES_H / (RROW + 2))), 0, std::max(0, int(g.results.size()) - 1)));
-      ResIntoView(g.sel);
-      NotifyWinEvent(EVENT_OBJECT_FOCUS, g.hwnd, OBJID_CLIENT, LONG(g.hots.size() + g.rows.size() + g.sel + 1));
+      {
+        const int dir = vk == VK_NEXT ? 1 : -1;
+        int cur = g.sel;
+        const int steps = std::max(1, int(RES_H / (RROW + 2)));
+        for (int s = 0; s < steps; ++s) cur = NextSelectable(cur, dir);
+        Select(cur);
+        ResIntoView(g.sel);
+        NotifyWinEvent(EVENT_OBJECT_FOCUS, g.hwnd, OBJID_CLIENT, LONG(g.hots.size() + g.rows.size() + g.sel + 1));
+      }
       return true;
     case VK_LEFT:
     case VK_RIGHT:
-      if ((!g.query.empty() || g.renaming >= 0) && !g.popup) return false;  // moves the caret
+      if ((!g.query.empty() || g.renaming >= 0 || Bar()) && !g.popup) return false;
       Navigate(vk == VK_RIGHT ? 1.f : -1.f, 0);
       return true;
     case VK_APPS:
@@ -2004,7 +3292,7 @@ static bool OnKey(UINT vk) {
       Context(true);
       return true;
     case 'K':
-      if (!ctrl || !searching || g.popup || g.results.empty()) return false;
+      if (!ctrl || !searching || g.popup || (g.results.empty() && !BarFormOrOutput())) return false;
       Context(true);
       return true;
     case 'A':
@@ -2012,25 +3300,33 @@ static bool OnKey(UINT vk) {
       SendMessageW(g.edit, EM_SETSEL, 0, -1);
       return true;
     case VK_BACK:
-      if (!ctrl) return false;
-      DeleteWordLeft();
-      return true;
+      if (ctrl) return DeleteWordLeft(), true;
+      if (Bar() && g.query.empty() && (g.argMode || g.barView != BarView::Root)) return PopBarView(), true;
+      return false;
   }
   return false;
 }
 
 static LRESULT CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   if (msg == WM_NCHITTEST) return HTTRANSPARENT;  // the menu handles the mouse; it draws the text where the edit is not
+  if (g.actionOpen && msg == WM_CHAR) {
+    const wchar_t ch = wchar_t(wp);
+    if (ch >= 32 && ch != 127) {
+      g.actionQuery.push_back(ch);
+      FilterActions();
+      if (g.actionPanel) Repaint(g.actionPanel, g.scale, PaintActionPanel);
+    }
+    return 0;
+  }
   if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && OnKey(UINT(wp))) {
     UpdateSearchBar();
     return 0;
   }
-  if (msg == WM_CHAR && wcschr(L"\r\n\x1b\t\x01\x0b\x7f", wchar_t(wp))) return 0;  // keys handled above; the edit would beep or type them
+  if (msg == WM_CHAR && wcschr(L"\r\n\x1b\t\x01\x0b\x7f", wchar_t(wp))) return 0;
   const unsigned gen = g.gen;
   DWORD a = 0, b = 0, c = 0, d = 0;
   CallWindowProcW(g.editProc, hwnd, EM_GETSEL, WPARAM(&a), LPARAM(&b));
   LRESULT r = CallWindowProcW(g.editProc, hwnd, msg, wp, lp);
-  // The caret or selection may have moved. A changed query already repainted the bar (OnQuery).
   if ((msg == WM_KEYDOWN || msg == WM_CHAR) && gen == g.gen) {
     CallWindowProcW(g.editProc, hwnd, EM_GETSEL, WPARAM(&c), LPARAM(&d));
     if (a != c || b != d) UpdateSearchBar();
@@ -2596,8 +3892,21 @@ static void BuildPrefs(wuc::ContainerVisual const& page) {
       {Button, L"\xE713", L"Windows settings", L"Opens the Settings app", nullptr, L"Open", Opener(L"ms-settings:")},
       {Heading, nullptr, L"NeonStart by neonekki"},
   });
-  if (Bar())  // Bar's search text has no box to underline
-    std::erase_if(items, [](Item const& it) { return it.flag == &Settings::underline; });
+  if (Bar()) {  // Bar has a pure Raycast search bar (no underline or toolbar power buttons) + Quicklinks & Scripts helpers
+    std::erase_if(items, [](Item const& it) {
+      return it.flag == &Settings::underline || it.kind == Powers || (it.kind == Heading && it.label && !wcscmp(it.label, L"Power"));
+    });
+    auto credit = items.end() - 1;
+    items.insert(credit, {
+        {Heading, nullptr, L"Quicklinks & Scripts"},
+        {Button, L"\xE71B", L"Quicklinks file", L"Edit custom URL & folder shortcuts", nullptr, L"Open", [] { Launch(QuicklinksFilePath()); Hide(); }},
+        {Button, L"\xE756", L"Scripts folder", L"Drop .bat, .cmd, .ps1, or .py scripts here", nullptr, L"Open", [] {
+           EnsureScriptsFolder(g.set.scriptsDir);
+           Launch(ScriptsFolderPath(g.set.scriptsDir));
+           Hide();
+         }},
+    });
+  }
   struct PowerToggle {
     wchar_t const *glyph, *name;
     bool Settings::*flag;
@@ -2862,7 +4171,37 @@ static void BuildSide(wuc::ContainerVisual const& panel) {
 }
 
 static void BuildChrome(wuc::ContainerVisual const& panel) {
-  const float s = g.scale, fy = Bar() ? PAD + (BAR - FOOT) / 2 : FooterY();  // Bar: the buttons share the search row
+  const float s = g.scale;
+  g.side = nullptr;
+  g.divider = nullptr;
+  g.barFoot = nullptr;
+  g.barAction = nullptr;
+  g.underline = nullptr;
+  g.cog = nullptr;
+  g.cogIcon = nullptr;
+
+  if (Bar()) {  // Pure Raycast chrome: edge-to-edge search bar, 1px hairline divider, edge-to-edge footer (no cog/power clutter)
+    SBW = W;
+    g.searchBar = Paint(W, BAR, s, PaintSearchBar);
+    Place(panel, g.searchBar, 0, 0);
+    g.lens = Paint(24, 24, s, PaintLens);
+    g.lens.CenterPoint({12, 12, 0});
+    Place(panel, g.lens, 16.f, BAR / 2.f - 12.f);
+    g.caret = g.comp.CreateSpriteVisual();
+    g.caret.Size({1.5f, 20.f});
+    g.caret.Brush(g.comp.CreateColorBrush(WinColor(g.hc ? Ink() : Accent())));
+    Place(panel, g.caret, QX(), BAR / 2.f - 10.f);
+    g.divider = Paint(W, 1, s, [](DC* dc) { Fill(dc, {0, 0, W, 1}, 0, Stroke()); });
+    Place(panel, g.divider, 0, BAR);
+    const float fh = BarFootH();
+    g.barFoot = Paint(W, fh, s, PaintBarFoot);
+    g.barFootOn = g.page != Prefs;
+    Place(panel, g.barFoot, 0, H - fh);
+    g.barFoot.Opacity(g.barFootOn ? 1.f : 0.f);
+    return;
+  }
+
+  const float fy = FooterY();
   std::vector<std::pair<wchar_t const*, Power>> power;
   const bool restricted = PowerRestricted();
   for (auto [glyph, p, on] : {std::tuple{L"\xE72E", Power::Lock, g.set.pLock}, {L"\xF3B1", Power::SignOut, g.set.pSignOut},
@@ -2872,19 +4211,17 @@ static void BuildChrome(wuc::ContainerVisual const& panel) {
     if (on) power.push_back({glyph, p});
   const bool menu = power.empty();
   if (menu) power = {{L"\xE7E8", Power::ShutDown}};  // one button that opens the power menu
-  const float p0 = CW - power.size() * 44 + 4, cogX = p0 - 44, actX = cogX - 44, nameW = std::min(TextWidth(g.user, 13, Font::Text), cogX - 64);
-  if (Bar()) SBW = actX - 8;
-  else if (Classic()) SBW = cogX - 10;  // Classic: the search bar fills the footer row up to the cog, so fewer power buttons give it more room
+  const float p0 = CW - power.size() * 44 + 4, cogX = p0 - 44, nameW = std::min(TextWidth(g.user, 13, Font::Text), cogX - 64);
+  if (Classic()) SBW = cogX - 10;  // Classic: the search bar fills the footer row up to the cog, so fewer power buttons give it more room
   const float sy = SearchY();
-  if (!Classic() && !Bar())  // the footer's strip runs edge to edge
+  if (!Classic())  // the footer's strip runs edge to edge
     Place(panel, Paint(W, FOOT + 16, s, [](DC* dc) { Fill(dc, {0, 0, W, FOOT + 16}, 0, T().light ? Rgb(0, .035f) : Rgb(T().tint, .04f)); }), 0, fy - 8);
   g.searchBar = Paint(SBW, BAR, s, PaintSearchBar);
   Place(panel, g.searchBar, PAD, sy);
   g.lens = Paint(24, 24, s, PaintLens);
   g.lens.CenterPoint({12, 12, 0});
-  Place(panel, g.lens, PAD + (Bar() ? 18 : 13.5f), sy + BAR / 2 - 12);
-  g.underline = nullptr;
-  if (!g.hc && g.set.underline && !Bar()) {  // focused Windows 11 text box: a solid accent bottom edge that follows the rounded corners
+  Place(panel, g.lens, PAD + 13.5f, sy + BAR / 2 - 12);
+  if (!g.hc && g.set.underline) {  // focused Windows 11 text box: a solid accent bottom edge that follows the rounded corners
     g.underline = Paint(SBW, 2, s, [](DC* dc) { Fill(dc, {0, 2 - BAR, SBW, 2}, INNER, Accent()); });
     Place(panel, g.underline, PAD, sy + BAR - 2);
   }
@@ -2892,48 +4229,16 @@ static void BuildChrome(wuc::ContainerVisual const& panel) {
   g.caret.Size({1.5f, 20.f});
   g.caret.Brush(g.comp.CreateColorBrush(WinColor(g.hc ? Ink() : Accent())));
   Place(panel, g.caret, PAD + QX(), sy + BAR / 2 - 10.f);
-  g.side = nullptr;
   if (Classic()) BuildSide(panel);
-  g.divider = nullptr;
-  g.barFoot = nullptr;
-  g.barAction = nullptr;
-  if (Bar()) {  // hairline under the search row + bottom action bar
-    g.divider = Paint(W, 1, s, [](DC* dc) { Fill(dc, {0, 0, W, 1}, 0, Stroke()); });
-    Place(panel, g.divider, 0, PAD + BAR + GAP / 2);
-    g.divider.Opacity(CH > 0 ? 1.f : 0.f);
-    const float fh = g.set.compact ? 32.f : 36.f;
-    g.barFoot = Paint(W, fh, s, PaintBarFoot);
-    g.barFootOn = Visible() == Find;
-    Place(panel, g.barFoot, 0, g.barFootOn ? H - fh : H);
-    g.barFoot.Opacity(g.barFootOn ? 1.f : 0.f);
-  }
 
   const float m = FOOT / 2;  // footer row middle: buttons are 40 high around it
-  if (Bar()) {  // contextual Clear (×) when typing, Quick Access toggle (⌄) when empty — exact 40×40 matching Settings & Power
-    g.barAction = Paint(40, 40, s, PaintBarAction);
-    g.barAction.CenterPoint({20, 20, 0});
-    Place(panel, g.barAction, PAD + actX, fy + m - 20);
-    Hot& act = AddHot({PAD + actX, fy + m - 20, PAD + actX + 40, fy + m + 20}, 20, -1, [] {
-      if (g.page == Prefs) return;
-      if (!g.query.empty()) {
-        SetWindowTextW(g.edit, L"");
-      } else {
-        g.barQuick = !g.barQuick;
-        g.sel = 0, g.resScroll = 0;
-        UpdateResults();
-        UpdateSearchBar();
-      }
-    });
-    act.name = L"Clear or Quick Access";
-    act.live.icon = g.barAction;
-  }
   g.cog = Paint(40, 40, s, [](DC* dc) { Fill(dc, {0, 0, 40, 40}, 20, Layer()); });
   Place(panel, g.cog, PAD + cogX, fy + m - 20);
   g.cog.CenterPoint({20, 20, 0});
   g.cog.Opacity(g.page == Prefs ? 1.f : 0.f);
   Place(panel, Paint(CW, FOOT, s, [&](DC* dc) {
           const D2D1_RECT_F av{6, m - 15, 36, m + 15};
-          if (!Classic() && !Bar()) {  // Classic's user is at the top of the right column; Bar has none
+          if (!Classic()) {  // Classic's user is at the top of the right column
             if (g.avatar) {
               CircleImage(dc, g.avatar.get(), av);
             } else {
@@ -2944,9 +4249,9 @@ static void BuildChrome(wuc::ContainerVisual const& panel) {
           }
         }),
         PAD, fy);
-  if (!Classic() && !Bar()) AddHot({PAD, fy + m - 20, PAD + 61 + nameW, fy + m + 20}, 20, -1, Opener(L"ms-settings:yourinfo")).name = g.user + L", account settings";
+  if (!Classic()) AddHot({PAD, fy + m - 20, PAD + 61 + nameW, fy + m + 20}, 20, -1, Opener(L"ms-settings:yourinfo")).name = g.user + L", account settings";
   auto glyph = [&](float x, wchar_t const* c) {
-    return IconSprite(panel, x, fy + m - 20, 40, [&](DC* dc) { Text(dc, c, 16, Font::Icon, {0, 0, 40, 40}, Bar() ? Sub() : Ink(), DWRITE_TEXT_ALIGNMENT_CENTER); });
+    return IconSprite(panel, x, fy + m - 20, 40, [&](DC* dc) { Text(dc, c, 16, Font::Icon, {0, 0, 40, 40}, Ink(), DWRITE_TEXT_ALIGNMENT_CENTER); });
   };
   Hot& cog = AddHot({PAD + cogX, fy + m - 20, PAD + cogX + 40, fy + m + 20}, 20, -1, [] {
     SetWindowTextW(g.edit, L"");
@@ -2962,7 +4267,7 @@ static void BuildChrome(wuc::ContainerVisual const& panel) {
     const D2D1_RECT_F r{PAD + p0 + i * 44, fy + m - 20, PAD + p0 + i * 44 + 40, fy + m + 20};
     if (menu)
       AddHot(r, 20, -1, [r] {
-        g.anchor = {r.right, Bar() ? 2 * PAD + BAR + 6 : r.top - 8};  // Bar: drops clear of the closed bar
+        g.anchor = {r.right, r.top - 8};
         PowerMenu();
       }).name = L"Power";
     else
@@ -3026,8 +4331,21 @@ static void BuildSearch(wuc::ContainerVisual const& page) {
   thumbCol.a = .55f;
   g.resThumb.Brush(g.comp.CreateColorBrush(WinColor(thumbCol)));
   g.resThumb.Opacity(0.f);
-  Place(clip, g.resThumb, CW - 4, 0);
+  Place(clip, g.resThumb, RowW() - 4, 0);
   Place(page, clip, 0, ChipsH());
+  g.previewPane = g.formPane = g.scriptPane = nullptr;
+  if (Bar()) {
+    const float splitX = std::floor(CW * .45f) + 12.f;
+    g.previewPane = Paint(CW - splitX, RES_H, g.scale, PaintPreviewPane);
+    g.previewPane.IsVisible(false);
+    Place(page, g.previewPane, splitX, 0);
+    g.formPane = Paint(CW, RES_H, g.scale, PaintFormPane);
+    g.formPane.IsVisible(false);
+    Place(page, g.formPane, 0, 0);
+    g.scriptPane = Paint(CW, RES_H, g.scale, PaintScriptPane);
+    g.scriptPane.IsVisible(false);
+    Place(page, g.scriptPane, 0, 0);
+  }
 }
 
 // All apps, search and Settings are painted on first visit, so a rebuild (also one at open) costs only Home.
@@ -3053,14 +4371,17 @@ static void Build() {
   g.chipRects.clear();
   g.resRows.clear();
   g.resRowH.clear();
+  g.resRowY.clear();
   g.resLive.clear();
   g.prefLive.clear();
   g.treeLive.clear();
   g.excited = g.squeezedLive = {};
   g.squeezed = false;
-  g.pillH = 0;
+  g.pillH = 0, g.resListW = 0;
   g.backdrop = g.set.backdrop;
   g.thumb = g.chips = g.pill = g.resThumb = g.barFoot = g.barAction = nullptr;
+  g.previewPane = g.formPane = g.scriptPane = g.actionPanel = nullptr;
+  g.actionOpen = false;
   g.barFootOn = false;
   g.list = g.prefView = nullptr;
   g.chipShape = nullptr;
@@ -3256,21 +4577,25 @@ static void Drag(float x, float y) {
 
 static void ShowPage(Page p, bool animate) {
   ClosePopup();
+  CloseActionPanel();
   SetHover(-1, -1);
   if (p != Home) g.barQuick = false;
   g.page = p;
   Refit();
   Need(Visible());
   UpdateBarFoot();
+  UpdateSearchBar();
   if (p == Prefs) SetPrefScroll(0);
-  if (animate && g.motion) {  // the cog and the disc behind it show whether settings are open
-    Animate(g.cog, L"Opacity", std::nullopt, p == Prefs ? 1.f : 0.f, 120ms, Ease(0, 0, .2f, 1));
-    Go(g.cog, L"Scale", std::nullopt, p == Prefs ? float3{1, 1, 1} : float3{.5f, .5f, 1}, Look().page);
-    Go(g.cogIcon, L"RotationAngleInDegrees", std::nullopt, CogAngle(), Look().page);
-  } else {
-    g.cog.StopAnimation(L"Opacity"), g.cog.StopAnimation(L"Scale");
-    g.cog.Opacity(p == Prefs ? 1.f : 0.f), g.cog.Scale({1, 1, 1});
-    g.cogIcon.StopAnimation(L"RotationAngleInDegrees"), g.cogIcon.RotationAngleInDegrees(CogAngle());
+  if (g.cog && g.cogIcon) {
+    if (animate && g.motion) {  // the cog and the disc behind it show whether settings are open
+      Animate(g.cog, L"Opacity", std::nullopt, p == Prefs ? 1.f : 0.f, 120ms, Ease(0, 0, .2f, 1));
+      Go(g.cog, L"Scale", std::nullopt, p == Prefs ? float3{1, 1, 1} : float3{.5f, .5f, 1}, Look().page);
+      Go(g.cogIcon, L"RotationAngleInDegrees", std::nullopt, CogAngle(), Look().page);
+    } else {
+      g.cog.StopAnimation(L"Opacity"), g.cog.StopAnimation(L"Scale");
+      g.cog.Opacity(p == Prefs ? 1.f : 0.f), g.cog.Scale({1, 1, 1});
+      g.cogIcon.StopAnimation(L"RotationAngleInDegrees"), g.cogIcon.RotationAngleInDegrees(CogAngle());
+    }
   }
   Turn({p == Home ? -16.f : 16.f, 0, 0}, animate && g.motion);
 }
@@ -3283,11 +4608,20 @@ static void SetRegion(bool open) {
   SetWindowRgn(g.hwnd, open ? nullptr : CreateRoundRectRgn(room, room, room + w + 1, room + h + 1, g.panelR, g.panelR), FALSE);
 }
 
-static void Reset() {  // closed-menu state: empty search, first chip, Quick Access closed
+static void Reset() {  // closed-menu state: empty search, first chip, Bar back at Root with transient data freed
+  CloseActionPanel();
   g.chip = ChipAll;
   g.renaming = -1;
   g.barQuick = false;
+  g.barView = BarView::Root;
+  g.argMode = false, g.argItem = {};
+  g.preview.reset(), g.previewPath.clear();
+  g.procs.clear(), g.procsLoading = false;
+  g.fileRecent.clear();
+  g.scriptOut = {};
+  g.toastText.clear(), g.toastKind = 0;
   SetWindowTextW(g.edit, L"");
+  SyncBarSubPanes();
 }
 
 // Sizes and places the window for the layout. Centered taskbar: centered menu. Left-aligned taskbar: menu on the left.
@@ -3298,21 +4632,18 @@ static void Fit(HMONITOR mon, bool gap) {
   const bool left = g.left = RegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", L"TaskbarAl", 1) == 0;
   const int w = std::lround(W * g.scale), h = std::lround(H * g.scale), edge = std::lround(EDGE * g.scale), room = Room();
   const RECT& wa = mi.rcWork;
-  // The window reaches down to the taskbar so the panel can slide up from its edge, and has room around the panel for
-  // overshoot; the region opens both while the panel moves.
   g.panelPx = {w, h};
   g.panelR = std::lround(2 * R * g.scale) - 6;
   SetRegion(gap);
-  if (Bar()) {  // centered, ~23% down the work area (Raycast / PowerToys sweet spot); grows downward with room for overshoot
-    const int x = (wa.left + wa.right - w) / 2, y = wa.top + (wa.bottom - wa.top) * 23 / 100;
-    const int tall = std::lround((BarMaxH() + POP_ROOM) * g.scale);  // Refit() changes only the region, never the window
+  if (Bar()) {  // Raycast placement: centered horizontally, ~18% down the work area
+    const int x = (wa.left + wa.right - w) / 2, y = wa.top + (wa.bottom - wa.top) * 18 / 100;
+    const int tall = std::lround((BarMaxH() + POP_ROOM) * g.scale);
     SetWindowPos(g.hwnd, HWND_TOPMOST, x - room, y - room, w + 2 * room, tall + 2 * room, SWP_SHOWWINDOW);
   } else {
     const int x = left ? wa.left + edge : (wa.left + wa.right - w) / 2;
     SetWindowPos(g.hwnd, HWND_TOPMOST, x - room, wa.bottom - h - edge - room, w + 2 * room, room + h + edge, SWP_SHOWWINDOW);
   }
-  // The edit sits under the search text so the IME candidate window opens there. It draws nothing itself.
-  MoveWindow(g.edit, room + std::lround((PAD + QX()) * g.scale), room + std::lround((SearchY() + BAR / 2 - 10) * g.scale),
+  MoveWindow(g.edit, room + std::lround((SearchX() + QX()) * g.scale), room + std::lround((SearchY() + BAR / 2 - 10) * g.scale),
              std::lround((SBW - 18 - QX()) * g.scale), std::lround(20 * g.scale), FALSE);
 }
 
@@ -3921,6 +5252,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           else g.resThumb.Opacity(0.f);
         }
       }
+      if (wp == 16) {
+        KillTimer(hwnd, 16);
+        g.toastText.clear(), g.toastKind = 0;
+        UpdateBarFoot();
+      }
       if (wp == 13) KillTimer(hwnd, 13), CheckFocus();
       if (wp == 12 && g.shown) KillTimer(hwnd, 12);
       else if (wp == 12) PrivateMemory() > kIdleFloor + (2 << 20) ? Trim() : void(KillTimer(hwnd, 12));  // grew back while closed
@@ -3948,7 +5284,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         POINT p;
         GetCursorPos(&p);
         ScreenToClient(hwnd, &p);
-        const bool text = !g.popup && In(TextBox(), (p.x - Room()) / g.scale, (p.y - Room()) / g.scale);
+        const bool canEdit = !g.popup && !g.actionOpen && !(Bar() && (g.page == Prefs || BarFormOrOutput()));
+        const bool text = canEdit && In(TextBox(), (p.x - Room()) / g.scale, (p.y - Room()) / g.scale);
         SetCursor(LoadCursorW(nullptr, text ? IDC_IBEAM : IDC_ARROW));
         return TRUE;
       }
@@ -3975,7 +5312,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN:
       SetFocus(g.edit);
       SetCapture(hwnd);
-      if (!g.popup && In(TextBox(), x, y)) {
+      if (!g.popup && !g.actionOpen && !(Bar() && (g.page == Prefs || BarFormOrOutput())) && In(TextBox(), x, y)) {
         DWORD a = 0, b = 0;
         SendMessageW(g.edit, EM_GETSEL, WPARAM(&a), LPARAM(&b));
         const size_t at = CharAt(x);
@@ -3993,7 +5330,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       Squeeze(true);
       return 0;
     case WM_LBUTTONDBLCLK:
-      if (In(TextBox(), x, y)) {
+      if (!g.popup && !g.actionOpen && !(Bar() && (g.page == Prefs || BarFormOrOutput())) && In(TextBox(), x, y)) {
         SendMessageW(g.edit, EM_SETSEL, 0, -1);
         UpdateSearchBar();
       }
@@ -4026,10 +5363,46 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       std::unique_ptr<std::vector<Result>> files(reinterpret_cast<std::vector<Result>*>(lp));
       if (wp == g.gen) {
         const bool same = std::ranges::equal(g.files, *files, [](Result const& a, Result const& b) { return a.target == b.target; });
-        if (!same) {  // an identical answer repaints nothing, so the list does not blink
+        if (!same) {
           g.files = std::move(*files);
           UpdateResults();
         }
+      }
+      return 0;
+    }
+    case WM_APP_PREVIEW: {
+      std::unique_ptr<FilePreview> p(reinterpret_cast<FilePreview*>(lp));
+      if (wp == g.previewGen && BarSplit()) {
+        g.preview = std::move(p);
+        if (g.previewPane) Repaint(g.previewPane, g.scale, PaintPreviewPane);
+      }
+      return 0;
+    }
+    case WM_APP_PROCS: {
+      std::unique_ptr<std::vector<ProcInfo>> procs(reinterpret_cast<std::vector<ProcInfo>*>(lp));
+      g.procsLoading = false;
+      if (Bar() && g.barView == BarView::KillProcess && procs) {
+        g.procs = std::move(*procs);
+        UpdateResults();
+        UpdateBarFoot();
+      }
+      return 0;
+    }
+    case WM_APP_SCRIPT: {
+      std::unique_ptr<ScriptRunResult> res(reinterpret_cast<ScriptRunResult*>(lp));
+      if (!res) return 0;
+      const ScriptMode mode = ScriptMode(wp);
+      if (mode == ScriptMode::FullOutput) {
+        g.scriptOut = std::move(*res);
+        g.scriptScroll = 0;
+        g.barView = BarView::ScriptOutput;
+        SyncBarSubPanes();
+        UpdateSearchBar();
+        UpdateBarFoot();
+      } else if (mode == ScriptMode::Compact) {
+        ShowToast(res->compactLine.empty() ? (res->ok ? res->title + L" finished" : res->title + L" failed") : res->compactLine, res->ok ? 1 : 3);
+      } else {
+        ShowToast(res->ok ? res->title + L" completed" : std::format(L"{} failed (exit {})", res->title, res->exitCode), res->ok ? 1 : 3);
       }
       return 0;
     }
@@ -4240,6 +5613,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     // Pinned icons are the largest drawn: 36 DIPs, sharp up to 125%, a little soft with Menu size 125% on top. Above 48 px the shell keeps its 256 px icon list in this process: 23 MB for 134 apps.
     g.iconPx = 30 * 1.25f * maxScale <= 48 ? 48 : int(std::ceil(48 * maxScale));
     g.scale = ScaleFor(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY));
+    RefreshBarData();
     Build();
     WatchApps();
     StartLoad();

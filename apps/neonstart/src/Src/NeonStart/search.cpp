@@ -17,12 +17,16 @@
 #include <optional>
 #include <thread>
 
-// ---- calculator: + - * / and brackets, own parser, no script engine
+// ---- calculator: + - * / ^ %, mod, functions (sqrt/sin/cos/tan/log/ln/abs/floor/ceil/round/min/max/pow), constants (pi/e/tau), implicit multiply
+
+static std::wstring Lower(std::wstring_view s);
 
 struct Parser {
   std::wstring_view s;
   size_t i = 0;
   bool ok = true;
+  bool hasOpOrFn = false;  // true when an operator, function call, or multi-part expression was parsed
+
   void Skip() {
     while (i < s.size() && s[i] == L' ') ++i;
   }
@@ -31,60 +35,154 @@ struct Parser {
     if (i < s.size() && s[i] == c) return ++i, true;
     return false;
   }
+  bool EatWord(std::wstring_view w) {
+    Skip();
+    if (i + w.size() > s.size()) return false;
+    for (size_t k = 0; k < w.size(); ++k)
+      if (towlower(s[i + k]) != w[k]) return false;
+    if (i + w.size() < s.size() && iswalnum(s[i + w.size()])) return false;
+    i += w.size();
+    return true;
+  }
+  bool PeekImplicitFactor() {
+    Skip();
+    if (i >= s.size()) return false;
+    if (s[i] == L'(') return true;
+    if (iswalpha(s[i])) {
+      // Do not treat "mod" or "of" as implicit multiplication factors.
+      size_t j = i;
+      while (j < s.size() && iswalnum(s[j])) ++j;
+      const std::wstring w = Lower(s.substr(i, j - i));
+      return w != L"mod" && w != L"of";
+    }
+    return false;
+  }
   double Atom() {
-    if (Eat(L'-')) return -Atom();
-    if (Eat(L'+')) return Atom();
+    if (Eat(L'-')) return hasOpOrFn = true, -Atom();
+    if (Eat(L'+')) return hasOpOrFn = true, Atom();
     double v = 0;
     if (Eat(L'(')) {
       v = Sum();
       ok = ok && Eat(L')');
     } else {
       Skip();
-      size_t start = i;
-      while (i < s.size() && (iswdigit(s[i]) || s[i] == L'.')) ++i;
-      std::wstring num(s.substr(start, i - start));
-      wchar_t* end = nullptr;
-      v = num.empty() ? 0 : wcstod(num.c_str(), &end);
-      ok = ok && !num.empty() && !*end;
+      if (i < s.size() && iswalpha(s[i])) {
+        const size_t start = i;
+        while (i < s.size() && iswalnum(s[i])) ++i;
+        const std::wstring id = Lower(s.substr(start, i - start));
+        constexpr double kPi = 3.14159265358979323846, kE = 2.71828182845904523536;
+        if (id == L"pi") {
+          v = kPi;
+        } else if (id == L"tau") {
+          v = 2.0 * kPi;
+        } else if (id == L"e") {
+          v = kE;
+        } else if (Eat(L'(')) {
+          hasOpOrFn = true;
+          std::vector<double> args;
+          if (!Eat(L')')) {
+            args.push_back(Sum());
+            while (Eat(L',')) args.push_back(Sum());
+            ok = ok && Eat(L')');
+          }
+          auto one = [&](auto fn) { ok = ok && args.size() == 1; return args.size() == 1 ? fn(args[0]) : 0.0; };
+          if (id == L"sqrt") v = one([](double x) { return std::sqrt(x); });
+          else if (id == L"cbrt") v = one([](double x) { return std::cbrt(x); });
+          else if (id == L"abs") v = one([](double x) { return std::fabs(x); });
+          else if (id == L"sin") v = one([](double x) { return std::sin(x); });
+          else if (id == L"cos") v = one([](double x) { return std::cos(x); });
+          else if (id == L"tan") v = one([](double x) { return std::tan(x); });
+          else if (id == L"asin") v = one([](double x) { return std::asin(x); });
+          else if (id == L"acos") v = one([](double x) { return std::acos(x); });
+          else if (id == L"atan") v = one([](double x) { return std::atan(x); });
+          else if (id == L"log" || id == L"log10") v = one([](double x) { return std::log10(x); });
+          else if (id == L"ln") v = one([](double x) { return std::log(x); });
+          else if (id == L"log2") v = one([](double x) { return std::log2(x); });
+          else if (id == L"exp") v = one([](double x) { return std::exp(x); });
+          else if (id == L"floor") v = one([](double x) { return std::floor(x); });
+          else if (id == L"ceil") v = one([](double x) { return std::ceil(x); });
+          else if (id == L"round") v = one([](double x) { return std::round(x); });
+          else if (id == L"pow") {
+            ok = ok && args.size() == 2;
+            v = args.size() == 2 ? std::pow(args[0], args[1]) : 0.0;
+          } else if (id == L"min" && !args.empty()) {
+            v = *std::min_element(args.begin(), args.end());
+          } else if (id == L"max" && !args.empty()) {
+            v = *std::max_element(args.begin(), args.end());
+          } else {
+            ok = false;
+          }
+        } else {
+          ok = false;
+        }
+      } else {
+        const size_t start = i;
+        while (i < s.size() && (iswdigit(s[i]) || s[i] == L'.')) ++i;
+        std::wstring num(s.substr(start, i - start));
+        wchar_t* end = nullptr;
+        v = num.empty() ? 0 : wcstod(num.c_str(), &end);
+        ok = ok && !num.empty() && !*end;
+      }
     }
-    while (Eat(L'%')) v *= 0.01;
+    while (Eat(L'%')) {
+      hasOpOrFn = true;
+      v *= 0.01;
+    }
     return v;
   }
   double Power() {
     double v = Atom();
-    if (Eat(L'^')) v = std::pow(v, Power());
+    if (Eat(L'^')) {
+      hasOpOrFn = true;
+      v = std::pow(v, Power());
+    }
     return v;
   }
   double Product() {
     double v = Power();
     for (;;) {
-      if (Eat(L'*')) v *= Power();
-      else if (Eat(L'/')) v /= Power();
-      else return v;
+      if (Eat(L'*') || EatWord(L"of")) {
+        hasOpOrFn = true;
+        v *= Power();
+      } else if (Eat(L'/')) {
+        hasOpOrFn = true;
+        v /= Power();
+      } else if (EatWord(L"mod")) {
+        hasOpOrFn = true;
+        v = std::fmod(v, Power());
+      } else if (PeekImplicitFactor()) {
+        hasOpOrFn = true;
+        v *= Power();
+      } else {
+        return v;
+      }
     }
   }
   double Sum() {
     double v = Product();
     for (;;) {
-      if (Eat(L'+')) v += Product();
-      else if (Eat(L'-')) v -= Product();
-      else return v;
+      if (Eat(L'+')) {
+        hasOpOrFn = true;
+        v += Product();
+      } else if (Eat(L'-')) {
+        hasOpOrFn = true;
+        v -= Product();
+      } else {
+        return v;
+      }
     }
   }
 };
 
 static std::optional<double> Calc(std::wstring_view q, bool explicitMode = false) {
-  if (q.empty() || q.size() > 200 || q.find_first_not_of(L"0123456789+-*/^%(). ") != q.npos) return std::nullopt;
-  bool digit = false, op = false;  // needs an operator after a digit unless explicit '=' mode, so "42" alone stays a search
-  for (wchar_t c : q) {
-    if (iswdigit(c)) digit = true;
-    else if (digit && wcschr(L"+-*/^%", c)) op = true;
-  }
-  if (!digit || (!explicitMode && !op)) return std::nullopt;
+  if (q.empty() || q.size() > 200) return std::nullopt;
+  for (wchar_t c : q)
+    if (!iswalnum(c) && !wcschr(L"+-*/^%()., ", c)) return std::nullopt;
   Parser p{q};
-  double v = p.Sum();
+  const double v = p.Sum();
   p.Skip();
   if (!p.ok || p.i != q.size() || !std::isfinite(v)) return std::nullopt;
+  if (!explicitMode && !p.hasOpOrFn) return std::nullopt;  // "42", "pi", "e" alone stay normal searches unless '=' prefix
   return v;
 }
 
@@ -436,6 +534,13 @@ bool NameMatches(std::wstring_view name, std::wstring_view query) {
   return a != query.npos && Match(name, Lower(query.substr(a, b - a + 1)), &at) >= 0;
 }
 
+int MatchQuery(std::wstring_view name, std::wstring_view query, size_t* at) {
+  size_t dummy = 0;
+  const size_t a = query.find_first_not_of(L' '), b = query.find_last_not_of(L' ');
+  if (a == query.npos) return at ? (*at = 0) : 0, -1;
+  return Match(name, Lower(query.substr(a, b - a + 1)), at ? at : &dummy);
+}
+
 // One typo away from the start of a word: a wrong, missing, extra or swapped letter after the first ("discrod", "thorum").
 static bool Typo(std::wstring_view name, std::wstring_view q) {
   if (q.size() < 4) return false;
@@ -454,6 +559,11 @@ static bool Typo(std::wstring_view name, std::wstring_view q) {
       return true;
   }
   return false;
+}
+
+bool TypoQuery(std::wstring_view name, std::wstring_view query) {
+  const size_t a = query.find_first_not_of(L' '), b = query.find_last_not_of(L' ');
+  return a != query.npos && Typo(name, Lower(query.substr(a, b - a + 1)));
 }
 
 // Uninstallers, manuals and web links that installers leave in the Start menu. They rank low until their own word is typed.
@@ -493,6 +603,8 @@ static std::wstring TypeOf(std::wstring const& path) {
   return L"File";
 }
 
+std::wstring FileTypeOf(std::wstring const& path) { return TypeOf(path); }
+
 static std::wstring UrlEncode(std::wstring_view s) {
   std::string utf8(WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0, nullptr, nullptr), '\0');
   WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), utf8.data(), int(utf8.size()), nullptr, nullptr);
@@ -508,6 +620,8 @@ static std::wstring UrlEncode(std::wstring_view s) {
   }
   return out;
 }
+
+std::wstring UrlEncodeText(std::wstring_view s) { return UrlEncode(s); }
 
 // 0 to 300: opened from NeonStart (newest highest), or started often by any means.
 static int Boost(Entry const& e, std::vector<std::pair<std::wstring, uint64_t>> const& used) {
@@ -860,7 +974,7 @@ static std::vector<Result> Walk(std::wstring const& lq, IWICImagingFactory* wic,
   return out;
 }
 
-static std::vector<Result> QueryIndex(std::wstring const& q, IWICImagingFactory* wic, int px) {
+static std::vector<Result> QueryIndex(std::wstring const& q, IWICImagingFactory* wic, int px, size_t maxResults = 6) {
   std::vector<Result> out;
   ATL::CDataSource source;
   ATL::CSession session;
@@ -886,14 +1000,14 @@ static std::vector<Result> QueryIndex(std::wstring const& q, IWICImagingFactory*
   }
   helper->put_QueryWhereRestrictions((L"AND " + scope + L" AND NOT System.Shell.SFGAOFlagsStrings = SOME ARRAY['superhidden'] AND System.Shell.OmitFromView!='true'").c_str());
   helper->put_QuerySorting(L"System.Search.Rank DESC");
-  helper->put_QueryMaxResults(6);  // the loop below keeps 6
+  helper->put_QueryMaxResults(LONG(maxResults));
   LPWSTR sql = nullptr;
   if (FAILED(helper->GenerateSQLFromUserQuery(q.c_str(), &sql))) return out;  // the helper escapes the user's text
   ATL::CCommand<ATL::CDynamicStringAccessorW, ATL::CRowset> rows;
   HRESULT hr = rows.Open(session, sql);
   CoTaskMemFree(sql);
   if (FAILED(hr)) return out;
-  for (hr = rows.MoveFirst(); hr == S_OK && out.size() < 6; hr = rows.MoveNext()) {
+  for (hr = rows.MoveFirst(); hr == S_OK && out.size() < maxResults && !Superseded(); hr = rows.MoveNext()) {
     auto text = [&](DBORDINAL col) { auto s = rows.GetString(col); return std::wstring(s ? s : L""); };
     Result r{Kind::File, text(1), L"", text(2)};
     r.sub = TypeOf(r.target);
@@ -911,6 +1025,7 @@ static struct {
   UINT msg{};
   unsigned gen{};
   int px{};
+  size_t limit = 6;
   bool pending = false, started = false;
 } s_files;
 
@@ -919,7 +1034,7 @@ static bool Superseded() {  // a newer query is waiting
   return s_files.pending;
 }
 
-void FileSearch(HWND hwnd, UINT msg, std::wstring query, unsigned gen, int iconPx) {
+void FileSearch(HWND hwnd, UINT msg, std::wstring query, unsigned gen, int iconPx, size_t maxResults) {
   const ParsedQuery parsed = ParsePrefix(query);
   if (parsed.prefix != Prefix::None && parsed.prefix != Prefix::Files) query.clear();
   else query = std::wstring(parsed.body);
@@ -931,6 +1046,7 @@ void FileSearch(HWND hwnd, UINT msg, std::wstring query, unsigned gen, int iconP
     s_files.msg = msg;
     s_files.gen = gen;
     s_files.px = iconPx;
+    s_files.limit = maxResults;
     s_files.pending = true;
     if (s_files.started) {
       s_files.wake.notify_one();
@@ -948,11 +1064,12 @@ void FileSearch(HWND hwnd, UINT msg, std::wstring query, unsigned gen, int iconP
       UINT msg;
       unsigned gen;
       int px;
+      size_t limit;
       {
         std::unique_lock l(s_files.lock);
         s_files.wake.wait(l, [] { return s_files.pending; });
         s_files.pending = false;
-        q = s_files.query, hwnd = s_files.hwnd, msg = s_files.msg, gen = s_files.gen, px = s_files.px;
+        q = s_files.query, hwnd = s_files.hwnd, msg = s_files.msg, gen = s_files.gen, px = s_files.px, limit = s_files.limit;
       }
       if (q.empty()) {
         s_last = {};
@@ -960,7 +1077,7 @@ void FileSearch(HWND hwnd, UINT msg, std::wstring query, unsigned gen, int iconP
       }
       Sleep(60);  // lets fast typing replace the query before the index is asked
       if (Superseded()) continue;
-      auto results = std::make_unique<std::vector<Result>>(QueryIndex(q, wic.get(), px));
+      auto results = std::make_unique<std::vector<Result>>(QueryIndex(q, wic.get(), px, limit));
       if (Superseded()) continue;
       if (PostMessageW(hwnd, msg, gen, LPARAM(results.get()))) results.release();
     }
@@ -1101,8 +1218,12 @@ int SelfCheck() {
           std::any_of(r.begin(), r.end(), [](Result const& x) { return x.kind == Kind::Power && x.name == L"Sign out"; }));
     check(Search(L"reboot", ChipApps, apps, {}).empty());
   }
-  // Command bar prefixes and extended calculator operators
+  // Command bar prefixes and extended calculator operators & math functions
   check(calc(L"2^10") == 1024 && calc(L"200*15%") == 30);
+  check(calc(L"sqrt(144)") == 12 && calc(L"abs(-7.5)") == 7.5 && calc(L"floor(3.9)") == 3 && calc(L"ceil(3.1)") == 4);
+  check(calc(L"min(9, 4, 7)") == 4 && calc(L"max(2, 8, 5)") == 8 && calc(L"pow(2, 8)") == 256);
+  check(calc(L"2(3+4)") == 14 && calc(L"(2+1)(3+1)") == 12 && calc(L"17 mod 5") == 2 && calc(L"20% of 450") == 90);
+  check(std::fabs(calc(L"2pi") - 6.28318530718) < 1e-6 && !Calc(L"pi") && !Calc(L"e") && Calc(L"pi", true).has_value());
   check(ParsePrefix(L"/ipconfig /all").prefix == Prefix::Run && ParsePrefix(L"/ipconfig /all").body == L"ipconfig /all");
   check(ParsePrefix(L"=42").prefix == Prefix::Calc && ParsePrefix(L"?rust").prefix == Prefix::Web);
   r = Search(L"=42", ChipAll, apps, {});
@@ -1113,5 +1234,6 @@ int SelfCheck() {
   check(r.size() == 1 && r[0].kind == Kind::Web && r[0].target == L"neon");
   r = Search(L":display", ChipAll, apps, {});
   check(!r.empty() && r[0].kind == Kind::Setting && r[0].name == L"Display");
+  failed += RaycastSelfCheck();
   return failed;
 }

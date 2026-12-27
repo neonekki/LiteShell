@@ -50,7 +50,7 @@ static std::wstring Folder(KNOWNFOLDERID const& id) {
   return dir;
 }
 
-// Pins and the most used list.
+// Pins, favorites, aliases and the most used list.
 static void ReadState(json const& j, Settings& s) {
   s.since = j.value("since", uint64_t{0});
   if (j.contains("used"))
@@ -63,6 +63,12 @@ static void ReadState(json const& j, Settings& s) {
       if (!pin.apps.empty()) s.pins.push_back(std::move(pin));
     }
   }
+  if (j.contains("favorites"))
+    for (auto const& f : j.at("favorites"))
+      if (f.is_string()) s.favorites.push_back(Wide(f.get<std::string>()));
+  if (j.contains("aliases") && j.at("aliases").is_object())
+    for (auto const& [k, v] : j.at("aliases").items())
+      if (v.is_string()) s.aliases.push_back({Wide(k), Wide(v.get<std::string>())});
 }
 
 // Parses a JSON file; a damaged one is kept as <file>.bak for the user and reads as empty.
@@ -119,6 +125,7 @@ Settings LoadSettings() {
   wchar_t list[2048];
   if (IniGet(&d, L"search", L"hide", list, 2048)) s.hide = list;
   if (IniGet(&d, L"search", L"locations", list, 2048)) s.locations = list;
+  if (IniGet(&d, L"search", L"scripts_dir", list, 2048)) s.scriptsDir = list;
   IniGetBool(&d, L"power", L"lock", &s.pLock);
   IniGetBool(&d, L"power", L"sign_out", &s.pSignOut);
   IniGetBool(&d, L"power", L"sleep", &s.pSleep);
@@ -172,6 +179,7 @@ static bool SaveIni(std::wstring const& file, Settings const& s) {
   ok = IniSet(&d, L"search", L"web_engine", kWebs[std::clamp(s.web, 0, 5)]) && ok;
   ok = IniSet(&d, L"search", L"hide", s.hide.c_str()) && ok;
   ok = IniSet(&d, L"search", L"locations", s.locations.c_str()) && ok;
+  if (!s.scriptsDir.empty()) ok = IniSet(&d, L"search", L"scripts_dir", s.scriptsDir.c_str()) && ok;
   ok = IniSetBool(&d, L"power", L"lock", s.pLock) && ok;
   ok = IniSetBool(&d, L"power", L"sign_out", s.pSignOut) && ok;
   ok = IniSetBool(&d, L"power", L"sleep", s.pSleep) && ok;
@@ -210,6 +218,17 @@ void SaveState(Settings const& s) {
   json used = json::array();
   for (auto const& [app, at] : s.used) used.push_back({{"app", Utf8(app)}, {"at", at}});
   j["used"] = used;
+  if (!s.favorites.empty()) {
+    json favs = json::array();
+    for (auto const& f : s.favorites) favs.push_back(Utf8(f));
+    j["favorites"] = favs;
+  }
+  if (!s.aliases.empty()) {
+    json al = json::object();
+    for (auto const& [k, v] : s.aliases)
+      if (!v.empty()) al[Utf8(k)] = Utf8(v);
+    if (!al.empty()) j["aliases"] = al;
+  }
   if (s.since) j["since"] = s.since;
   const std::wstring file = dir + L"\\state.json", tmp = file + L".tmp";
   static std::string last;  // what this process wrote last; only NeonStart writes the file

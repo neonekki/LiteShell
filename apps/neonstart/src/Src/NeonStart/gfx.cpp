@@ -110,19 +110,24 @@ void Fill(DC* dc, D2D1_RECT_F r, float radius, D2D1_COLOR_F color) {
     dc->FillRectangle(r, brush.get());
 }
 
-static IDWriteTextFormat* Format(float size, Font font) {
-  static std::map<std::pair<int, Font>, com_ptr<IDWriteTextFormat>> cache;
-  auto& fmt = cache[{int(size * 10), font}];
+static IDWriteTextFormat* Format(float size, Font font, bool wrap = false) {
+  static std::map<std::tuple<int, Font, bool>, com_ptr<IDWriteTextFormat>> cache;
+  auto& fmt = cache[{int(size * 10), font, wrap}];
   if (!fmt) {
-    check_hresult(g_dw->CreateTextFormat(font == Font::Icon ? L"Segoe Fluent Icons" : L"Segoe UI Variable Text", nullptr,
+    wchar_t const* family = font == Font::Icon ? L"Segoe Fluent Icons"
+                          : font == Font::Mono ? L"Consolas"
+                                               : L"Segoe UI Variable Text";
+    check_hresult(g_dw->CreateTextFormat(family, nullptr,
                                          font == Font::Semibold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
                                          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", fmt.put()));
-    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    com_ptr<IDWriteInlineObject> ellipsis;
-    g_dw->CreateEllipsisTrimmingSign(fmt.get(), ellipsis.put());
-    DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-    fmt->SetTrimming(&trim, ellipsis.get());
+    fmt->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_EMERGENCY_BREAK : DWRITE_WORD_WRAPPING_NO_WRAP);
+    fmt->SetParagraphAlignment(wrap ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    if (!wrap) {
+      com_ptr<IDWriteInlineObject> ellipsis;
+      g_dw->CreateEllipsisTrimmingSign(fmt.get(), ellipsis.put());
+      DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+      fmt->SetTrimming(&trim, ellipsis.get());
+    }
   }
   return fmt.get();
 }
@@ -133,6 +138,14 @@ void Text(DC* dc, std::wstring_view s, float size, Font font, D2D1_RECT_F r, D2D
   auto fmt = Format(size, font);
   fmt->SetTextAlignment(align);
   dc->DrawTextW(s.data(), UINT32(s.size()), fmt, r, brush.get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+}
+
+void TextWrap(DC* dc, std::wstring_view s, float size, Font font, D2D1_RECT_F r, D2D1_COLOR_F color) {
+  com_ptr<ID2D1SolidColorBrush> brush;
+  dc->CreateSolidColorBrush(color, brush.put());
+  auto fmt = Format(size, font, true);
+  fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+  dc->DrawTextW(s.data(), UINT32(s.size()), fmt, r, brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 void TextHit(DC* dc, std::wstring_view s, float size, D2D1_RECT_F r, D2D1_COLOR_F color, size_t hit, size_t hitLen, D2D1_COLOR_F hitColor) {
@@ -173,6 +186,17 @@ void Image(DC* dc, IWICBitmapSource* bmp, D2D1_RECT_F r) {
   com_ptr<ID2D1Bitmap1> b;
   if (bmp && SUCCEEDED(dc->CreateBitmapFromWicBitmap(bmp, nullptr, b.put())))
     dc->DrawBitmap(b.get(), r, 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+}
+
+void ImageContain(DC* dc, IWICBitmapSource* bmp, D2D1_RECT_F r) {
+  UINT w = 0, h = 0;
+  if (!bmp || FAILED(bmp->GetSize(&w, &h)) || !w || !h) return;
+  const float rw = r.right - r.left, rh = r.bottom - r.top;
+  if (rw <= 0 || rh <= 0) return;
+  const float scale = std::min(rw / float(w), rh / float(h));
+  const float dw = float(w) * scale, dh = float(h) * scale;
+  const float x = r.left + (rw - dw) / 2.f, y = r.top + (rh - dh) / 2.f;
+  Image(dc, bmp, {x, y, x + dw, y + dh});
 }
 
 uint32_t Dominant(uint32_t const* px, size_t n) {
@@ -257,4 +281,24 @@ Bitmap LoadImageFile(std::wstring const& path) {
       FAILED(dec->GetFrame(0, frame.put())))
     return nullptr;
   return ToPbgra(g_wic.get(), frame.get());
+}
+
+Bitmap LoadImageThumb(std::wstring const& path, int maxPx) {
+  auto wic = create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);
+  com_ptr<IWICBitmapDecoder> dec;
+  com_ptr<IWICBitmapFrameDecode> frame;
+  if (!wic || FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, dec.put())) ||
+      FAILED(dec->GetFrame(0, frame.put())))
+    return nullptr;
+  UINT w = 0, h = 0;
+  if (FAILED(frame->GetSize(&w, &h)) || !w || !h) return nullptr;
+  com_ptr<IWICBitmapSource> src = frame;
+  if (int(std::max(w, h)) > maxPx && maxPx > 0) {
+    const float k = float(maxPx) / float(std::max(w, h));
+    com_ptr<IWICBitmapScaler> scaler;
+    if (SUCCEEDED(wic->CreateBitmapScaler(scaler.put())) &&
+        SUCCEEDED(scaler->Initialize(frame.get(), std::max(1u, UINT(std::lround(w * k))), std::max(1u, UINT(std::lround(h * k))), WICBitmapInterpolationModeFant)))
+      src = scaler;
+  }
+  return ToPbgra(wic.get(), src.get());
 }
