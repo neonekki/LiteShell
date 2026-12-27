@@ -179,7 +179,9 @@ static struct {
   wuc::ContainerVisual content{nullptr}, resClip{nullptr};
   wuc::SpriteVisual divider{nullptr}, barFoot{nullptr}, barAction{nullptr}, resThumb{nullptr};  // Bar: hairline, bottom action bar, scrollbar
   bool barQuick = false, barFootOn = false;
-  D2D1_RECT_F footChips[4]{}, footPrimary{}, footActions{}, barBackRect{}, barScopeRect{};  // Bar hit targets
+  D2D1_RECT_F footChips[4]{}, footPrimary{}, footActions{}, footSettings{}, barBackRect{}, barScopeRect{};  // Bar hit targets
+  std::vector<std::pair<D2D1_RECT_F, Power>> footPowers;
+  bool footPowerIsMenu = true;
   std::vector<wuc::SpriteVisual> resRows;  // one surface per result row, reused between searches; resLive shows it
   std::vector<float> resRowH, resRowY;     // height & Y offset of each result row (sections, calc hero, normal rows)
   std::vector<std::wstring> resSig;        // what each of those surfaces shows, so an unchanged row is not painted again
@@ -260,6 +262,7 @@ static struct {
 
 static void Hide(bool back = false);  // back: closed by a key or the Start button (focus is left alone either way)
 static void ShowPage(Page p, bool animate = true);
+static void PowerMenu();
 static void Enter(bool reopening);
 static bool AnimationsOn();
 static void UnderCursor();
@@ -346,10 +349,10 @@ static float TotalResH() {
   return RowY(last) + RowH(last);
 }
 static float BarFootH() { return Bar() ? (g.set.compact ? 34.f : 38.f) : 0.f; }
-// Bar's fixed Raycast-proportioned height: consistent across Root, File Search, Kill Process, Quicklinks, and Settings.
+// Bar's fixed Raycast-proportioned height: respects bar_rows (4..12) across Root, sub-views, and Settings.
 static float BarCH() {
-  const int rows = std::clamp(g.set.rows, 6, 12);
-  return float(rows) * (RROW + 2.f) + 22.f;
+  const int rows = std::clamp(g.set.rows, 4, 12);
+  return std::max(240.f, float(rows) * (RROW + 2.f) + 22.f);
 }
 static float BarH() { return BAR + 1.f + PAD + CH + PAD + BarFootH(); }
 static float BarMaxH() { return BarH(); }
@@ -390,7 +393,7 @@ static void SetLayout() {  // Classic keeps Modern's padding, radii, footer and 
 static float ContentY() { return Bar() ? BAR + 1.f + PAD : Top() ? PAD + BAR + GAP : PAD; }  // content top
 static float FooterY() { return Classic() ? H - PAD - FOOT : H - 8 - FOOT; }  // Modern: in the middle of its strip
 static float SearchY() { return Bar() ? 0.f : Top() ? PAD : Classic() ? FooterY() + (FOOT - BAR) / 2 : PAD + CH + GAP; }  // search bar top
-static float PrefTop() { return ContentY() + 38; }                   // settings list top
+static float PrefTop() { return ContentY() + (Bar() ? 4.f : 38.f); }  // settings list top
 static float HomeViewH() { return CH - LROW - 10; }                 // Classic's program list, above the All apps row
 
 // ---- colors
@@ -485,10 +488,10 @@ static SIZE_T PrivateMemory(SIZE_T* total = nullptr) {
 static void Trim() {
   const HANDLE self = GetCurrentProcess();
   SIZE_T total = 0, mine = PrivateMemory(&total), keep = mine ? total : 24 << 20;  // no private figure (older Windows): 24 MB in all
-  // The cap evicts shared pages too, so one pass leaves private memory above the floor: cap again, at most 4 times.
-  for (int pass = 0; pass < 4 && (!mine || mine > kIdleFloor + (1 << 20)); ++pass) {
-    if (mine) keep = total - (mine - kIdleFloor);
-    SetProcessWorkingSetSizeEx(self, 1 << 20, keep, QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
+  // The cap evicts shared pages too, so one pass leaves private memory above the floor: cap again, at most 6 times.
+  for (int pass = 0; pass < 6 && (!mine || mine > kIdleFloor + (512 << 10)); ++pass) {
+    if (mine) keep = total > (mine - kIdleFloor) ? total - (mine - kIdleFloor) : (2 << 20);
+    SetProcessWorkingSetSizeEx(self, 1 << 20, std::max<SIZE_T>(2 << 20, keep), QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
     if (!mine) break;
     mine = PrivateMemory(&total);
     keep = total;
@@ -738,17 +741,16 @@ static void Land(Live const& l, int nth, ms after = 0ms) {
   if (from < 1) Go(v, L"Scale", float3{from, from, 1}, float3{1, 1, 1}, s.item, at);
   Animate(v, L"Opacity", 0.f, 1.f, 80ms, Ease(0, 0, .2f, 1), at);
 }
-// Bar uses a consistent Raycast window frame (~750x485); Refit keeps divider/footer visibility in sync.
+// Bar uses a consistent Raycast window frame; footer stays visible on all Bar pages (including Settings).
 static void Refit() {
   if (!Bar() || !g.panel) return;
-  const bool footOn = g.page != Prefs;
-  g.barFootOn = footOn;
+  g.barFootOn = true;
   if (g.divider) g.divider.StopAnimation(L"Opacity"), g.divider.Opacity(1.f);
   if (g.barFoot) {
     const float fh = BarFootH();
     const float3 footAt = Snap(0, H - fh);
     g.barFoot.Offset(footAt), SetNow(g.barFoot, L"Offset", footAt);
-    g.barFoot.StopAnimation(L"Opacity"), g.barFoot.Opacity(footOn ? 1.f : 0.f);
+    g.barFoot.StopAnimation(L"Opacity"), g.barFoot.Opacity(1.f);
   }
 }
 
@@ -804,7 +806,8 @@ static void SetRing(bool on) {
   // Screen readers: children 1..hots are hots, then All apps rows (see Access below).
   NotifyWinEvent(EVENT_OBJECT_FOCUS, g.hwnd, OBJID_CLIENT, g.hot >= 0 ? g.hot + 1 : LONG(g.hots.size() + g.row + 1));
   const float2 at{r.left - 2, r.top - 2}, size{r.right - r.left + 4, r.bottom - r.top + 4};
-  g.ringShape.CornerRadius({radius + 2, radius + 2});
+  const float cr = std::max(0.f, radius + 2);
+  g.ringShape.CornerRadius({cr, cr});
   if (g.motion) {  // closes in on its first item, then slides
     Go(g.ringShape, L"Offset", was ? std::nullopt : std::optional(at - float2{6, 6}), at, Look().move);
     Go(g.ringShape, L"Size", was ? std::nullopt : std::optional(size + float2{12, 12}), size, Look().move);
@@ -826,7 +829,8 @@ static void LayerHover(bool low) {
 // The hover highlight fades in where it first appears, then slides from item to item.
 static void ShowHover(D2D1_RECT_F r, float radius) {
   const float2 at{r.left, r.top}, size{r.right - r.left, r.bottom - r.top};
-  g.hoverShape.CornerRadius({radius, radius});
+  const float cr = std::max(0.f, radius);
+  g.hoverShape.CornerRadius({cr, cr});
   const bool colorGlow = !Bar() && g.excited.art && g.glass;
   LayerHover(colorGlow);
   const auto color = WinColor(Bar() ? HoverColor() : Lit(g.excited.art, HoverColor()));
@@ -959,6 +963,9 @@ static void OnMouse(float x, float y) {  // panel DIPs
     if (g.barScopeRect.right > g.barScopeRect.left && In(g.barScopeRect, x, y)) return ShowHover(g.barScopeRect, 6.f);
     if (g.barFootOn && y >= H - BarFootH() && y <= H) {
       const float top = H - BarFootH(), fy = y - top;
+      if (g.footSettings.right > g.footSettings.left && In(g.footSettings, x, fy)) return ShowHover(Move(g.footSettings, 0, top), 6.f);
+      for (auto const& [pr, pw] : g.footPowers)
+        if (In(pr, x, fy)) return ShowHover(Move(pr, 0, top), 6.f);
       if (g.footPrimary.right > g.footPrimary.left && In(g.footPrimary, x, fy)) return ShowHover(Move(g.footPrimary, 0, top), 6.f);
       if (g.footActions.right > g.footActions.left && In(g.footActions, x, fy)) return ShowHover(Move(g.footActions, 0, top), 6.f);
       return HideHover();
@@ -998,8 +1005,9 @@ static void OpenPopup(std::vector<PopItem> items, bool keyboard, float above = -
   for (auto& it : items) text = std::max(text, TextWidth(it.label, 13, Font::Text));
   const float w = std::clamp(std::ceil(44 + text + 24), 140.f, 320.f), h = 12 + items.size() * (POPROW + 2) - 2;
   const float x = std::clamp(right ? g.anchor.x - w : g.anchor.x, PAD, W - PAD - w);
-  const float bottom = H - PAD + (Bar() ? POP_ROOM : 0);  // Bar's popups may hang below its short panel
-  const float y = std::clamp(g.anchor.y + h > bottom ? (above >= 0 ? above : g.anchor.y) - h : g.anchor.y, PAD, bottom - h);
+  const bool forceAbove = Bar() && above >= 0 && g.anchor.y >= H - BarFootH() - 12.f;
+  const float bottom = H - PAD + (Bar() && !forceAbove ? POP_ROOM : 0);  // Bar dropdowns may hang below; footer popups rise above
+  const float y = std::clamp((forceAbove || g.anchor.y + h > bottom) ? (above >= 0 ? above : g.anchor.y) - h : g.anchor.y, PAD, bottom - h);
   g.popup = Paint(w, h, g.scale, [&](DC* dc) {
     Fill(dc, {0, 0, w, h}, 22, Rgb(T().pop));
     Outline(dc, {0, 0, w, h}, 22, Stroke(), 1);
@@ -1288,6 +1296,23 @@ static void Click(float x, float y) {
     }
     if (g.barFootOn && y >= H - BarFootH() && y <= H) {
       const float fy = y - (H - BarFootH());
+      if (g.footSettings.right > g.footSettings.left && In(g.footSettings, x, fy)) {
+        SetWindowTextW(g.edit, L"");
+        ShowPage(g.page == Prefs ? Home : Prefs);
+        return;
+      }
+      for (auto const& [pr, pw] : g.footPowers) {
+        if (In(pr, x, fy)) {
+          if (g.footPowerIsMenu) {
+            g.anchor = {pr.left, H - BarFootH() - 6.f};
+            PowerMenu();
+          } else {
+            Hide();
+            DoPower(pw);
+          }
+          return;
+        }
+      }
       if (g.footPrimary.right > g.footPrimary.left && In(g.footPrimary, x, fy)) {
         if (BarFormOrOutput()) return HandleBarFormClick(-1, -1), void();
         if (IsSelectable(size_t(g.sel))) return RunResult(size_t(g.sel));
@@ -1342,7 +1367,7 @@ static void Glide(wuc::Visual const& v, float3 to, bool glide) {
 }
 
 static void SetPrefScroll(float y, bool glide = false) {
-  g.prefScroll = std::clamp(y, 0.f, std::max(0.f, g.prefH - (CH - 38)));
+  g.prefScroll = std::clamp(y, 0.f, std::max(0.f, g.prefH - (CH - (Bar() ? 4.f : 38.f))));
   Glide(g.prefView, Snap(0, -g.prefScroll), glide);
 }
 
@@ -1534,23 +1559,49 @@ static void RefreshBarData() {
   g.scripts = LoadScripts(g.set.scriptsDir);
 }
 
+static void DropVisual(wuc::SpriteVisual& v) {
+  if (!v) return;
+  if (auto p = v.Parent()) p.Children().Remove(v);
+  v = nullptr;
+}
+
 static void SyncBarSubPanes() {
   if (!Bar()) return;
   if (g.resClip) g.resClip.IsVisible(!BarFormOrOutput());
-  if (g.previewPane) {
-    const bool on = BarSplit();
-    g.previewPane.IsVisible(on);
-    if (on) Repaint(g.previewPane, g.scale, PaintPreviewPane);
+  // Lazy-allocate heavy sub-panes only while active, and free their surfaces immediately on leave to keep idle RAM < 10 MB.
+  const bool wantPreview = BarSplit();
+  if (wantPreview) {
+    if (!g.previewPane && g.pages[Find]) {
+      const float splitX = std::floor(CW * .45f) + 12.f;
+      g.previewPane = Paint(CW - splitX, RES_H, g.scale, PaintPreviewPane);
+      Place(g.pages[Find], g.previewPane, splitX, 0);
+    } else if (g.previewPane) {
+      Repaint(g.previewPane, g.scale, PaintPreviewPane);
+    }
+  } else {
+    DropVisual(g.previewPane);
   }
-  if (g.formPane) {
-    const bool on = g.page != Prefs && g.barView == BarView::QuicklinkForm;
-    g.formPane.IsVisible(on);
-    if (on) Repaint(g.formPane, g.scale, PaintFormPane);
+  const bool wantForm = g.page != Prefs && g.barView == BarView::QuicklinkForm;
+  if (wantForm) {
+    if (!g.formPane && g.pages[Find]) {
+      g.formPane = Paint(CW, RES_H, g.scale, PaintFormPane);
+      Place(g.pages[Find], g.formPane, 0, 0);
+    } else if (g.formPane) {
+      Repaint(g.formPane, g.scale, PaintFormPane);
+    }
+  } else {
+    DropVisual(g.formPane);
   }
-  if (g.scriptPane) {
-    const bool on = g.page != Prefs && g.barView == BarView::ScriptOutput;
-    g.scriptPane.IsVisible(on);
-    if (on) Repaint(g.scriptPane, g.scale, PaintScriptPane);
+  const bool wantScript = g.page != Prefs && g.barView == BarView::ScriptOutput;
+  if (wantScript) {
+    if (!g.scriptPane && g.pages[Find]) {
+      g.scriptPane = Paint(CW, RES_H, g.scale, PaintScriptPane);
+      Place(g.pages[Find], g.scriptPane, 0, 0);
+    } else if (g.scriptPane) {
+      Repaint(g.scriptPane, g.scale, PaintScriptPane);
+    }
+  } else {
+    DropVisual(g.scriptPane);
   }
 }
 
@@ -2600,31 +2651,41 @@ static void PaintBarFoot(DC* dc) {
   Fill(dc, {0, 0, W, fh}, 0, T().light ? Rgb(0, .03f) : Rgb(0xffffff, .025f));
   Fill(dc, {0, 0, W, 1}, 0, Stroke());
   for (auto& r : g.footChips) r = {};
-  g.footPrimary = {}, g.footActions = {};
+  g.footPrimary = {}, g.footActions = {}, g.footSettings = {};
+  g.footPowers.clear();
 
-  // Left: Raycast status icon + Toast notification OR current view context
-  float lx = 14.f;
+  // Left: Settings button + Power button(s) (respecting Power settings; none on = single Power menu) + optional transient toast
+  float lx = 10.f;
+  g.footSettings = {lx, mid - 13.f, lx + 26.f, mid + 13.f};
+  if (g.page == Prefs) Fill(dc, g.footSettings, 6.f, Raised());
+  Text(dc, L"\xE713", 13.5f, Font::Icon, g.footSettings, g.page == Prefs ? Ink() : Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+  lx += 30.f;
+
+  const bool restricted = PowerRestricted();
+  std::vector<std::pair<wchar_t const*, Power>> powers;
+  for (auto [glyph, p, on] : {std::tuple{L"\xE72E", Power::Lock, g.set.pLock}, {L"\xF3B1", Power::SignOut, g.set.pSignOut},
+                              {L"\xE708", Power::Sleep, g.set.pSleep && !restricted},
+                              {L"\xE769", Power::Hibernate, g.set.pHibernate && !restricted && CanHibernate()},
+                              {L"\xE777", Power::Restart, g.set.pRestart && !restricted}, {L"\xE7E8", Power::ShutDown, g.set.pShutDown && !restricted}})
+    if (on) powers.push_back({glyph, p});
+  g.footPowerIsMenu = powers.empty();
+  if (g.footPowerIsMenu) powers = {{L"\xE7E8", Power::ShutDown}};
+  for (auto const& [glyph, p] : powers) {
+    const D2D1_RECT_F pr{lx, mid - 13.f, lx + 26.f, mid + 13.f};
+    g.footPowers.push_back({pr, p});
+    Text(dc, glyph, 13.5f, Font::Icon, pr, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
+    lx += 30.f;
+  }
+
   if (!g.toastText.empty()) {
+    Fill(dc, {lx + 2.f, mid - 7.f, lx + 3.f, mid + 7.f}, 0, Stroke());
+    lx += 12.f;
     const D2D1_COLOR_F dot = g.toastKind == 3 ? Rgb(0xff5f57) : g.toastKind == 2 ? Rgb(0xffbd2e) : Rgb(0x28c840);
     Fill(dc, {lx, mid - 4.f, lx + 8.f, mid + 4.f}, 4.f, dot);
     Text(dc, g.toastText, 12.f, Font::Text, {lx + 14.f, mid - 10.f, W - 260.f, mid + 10.f}, Ink());
-  } else {
-    wchar_t const* ico = g.barView == BarView::FileSearch     ? L"\xE8B7"
-                       : g.barView == BarView::KillProcess    ? L"\xE711"
-                       : g.barView == BarView::Quicklinks     ? L"\xE71B"
-                       : g.barView == BarView::QuicklinkForm  ? L"\xE710"
-                       : g.barView == BarView::ScriptOutput   ? L"\xE756"
-                                                              : L"\xE721";
-    std::wstring label = g.barView == BarView::FileSearch     ? L"Search Files"
-                       : g.barView == BarView::KillProcess    ? (g.procsLoading ? L"Loading processes..." : L"Kill Process")
-                       : g.barView == BarView::Quicklinks     ? L"Quicklinks"
-                       : g.barView == BarView::QuicklinkForm  ? L"Quicklink Editor"
-                       : g.barView == BarView::AliasForm      ? L"Set Alias"
-                       : g.barView == BarView::ScriptOutput   ? L"Script Output"
-                                                              : L"NeonStart";
-    Text(dc, ico, 12.f, Font::Icon, {lx, mid - 8.f, lx + 16.f, mid + 8.f}, Sub(), DWRITE_TEXT_ALIGNMENT_CENTER);
-    Text(dc, label, 12.f, Font::Text, {lx + 22.f, mid - 10.f, W - 280.f, mid + 10.f}, Sub());
   }
+
+  if (g.page == Prefs) return;
 
   // Right: Primary Action + Enter keycap | Actions + Ctrl+K keycaps
   float rx = W - 14.f;
@@ -3777,7 +3838,7 @@ static void Dropdown(D2D1_RECT_F b, std::vector<std::wstring> const& choices, in
 }
 
 static void BuildPrefs(wuc::ContainerVisual const& page) {
-  BackButton(page, L"Settings", 18, Prefs, CW);
+  if (!Bar()) BackButton(page, L"Settings", 18, Prefs, CW);
 
   enum Kind { Heading, Toggle, Button, Accents, Surfaces, Powers };
   struct Item {
@@ -3837,9 +3898,10 @@ static void BuildPrefs(wuc::ContainerVisual const& page) {
     items.push_back(toggle(L"\xE823", L"Show recent apps", L"Most used, above the folders", &Settings::mostUsed));
   else if (Bar())
     items.push_back(choice(L"\xE8FD", L"Result rows", L"", {L"4", L"5", L"6", L"7", L"8", L"9", L"10", L"11", L"12"},
-                           g.set.rows - 4, [](int i) {
+                           std::clamp(g.set.rows - 4, 0, 8), [](int i) {
                              g.set.rows = i + 4;
                              Changed();
+                             Fit(MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTOPRIMARY), false);
                            }));
   else
     items.insert(items.end(), {choice(L"\xE721", L"Search bar position", L"Above or below the content", {L"Top", L"Bottom"}, g.set.top ? 0 : 1,
@@ -3892,10 +3954,7 @@ static void BuildPrefs(wuc::ContainerVisual const& page) {
       {Button, L"\xE713", L"Windows settings", L"Opens the Settings app", nullptr, L"Open", Opener(L"ms-settings:")},
       {Heading, nullptr, L"NeonStart by neonekki"},
   });
-  if (Bar()) {  // Bar has a pure Raycast search bar (no underline or toolbar power buttons) + Quicklinks & Scripts helpers
-    std::erase_if(items, [](Item const& it) {
-      return it.flag == &Settings::underline || it.kind == Powers || (it.kind == Heading && it.label && !wcscmp(it.label, L"Power"));
-    });
+  if (Bar()) {  // All classic settings work in Bar (Power buttons live in the bottom-left footer; underline sits under the search bar) + Quicklinks & Scripts helpers
     auto credit = items.end() - 1;
     items.insert(credit, {
         {Heading, nullptr, L"Quicklinks & Scripts"},
@@ -3952,11 +4011,12 @@ static void BuildPrefs(wuc::ContainerVisual const& page) {
     return out;
   };
 
+  const float prefViewH = CH - (Bar() ? 4.f : 38.f);
   auto list = g.comp.CreateContainerVisual();
-  list.Size({CW, CH - 38});
+  list.Size({CW, prefViewH});
   auto rounded = g.comp.CreateRoundedRectangleGeometry();  // cards cut by scrolling keep corners that follow the panel's
-  rounded.Size({CW, CH - 38});
-  rounded.CornerRadius({R - PAD, R - PAD});
+  rounded.Size({CW, prefViewH});
+  rounded.CornerRadius({Bar() ? 8.f : R - PAD, Bar() ? 8.f : R - PAD});
   list.Clip(g.comp.CreateGeometricClip(rounded));
   const auto cards = Paint(CW, g.prefH, g.scale, [&](DC* dc) {
     for (auto& it : items) {
@@ -4005,7 +4065,8 @@ static void BuildPrefs(wuc::ContainerVisual const& page) {
     auto shape = g.comp.CreateRoundedRectangleGeometry();
     shape.Offset({0, items[k + 1].y - INSET});
     shape.Size({CW, (end - k - 1) * RH + 2 * INSET});
-    shape.CornerRadius({R - PAD, R - PAD});
+    const float secR = Bar() ? 8.f : std::max(4.f, R - PAD);
+    shape.CornerRadius({secR, secR});
     auto card = g.comp.CreateSpriteShape(shape);
     card.FillBrush(g.comp.CreateColorBrush(WinColor(Layer())));
     sections.Shapes().Append(card);
@@ -4058,7 +4119,7 @@ static void BuildPrefs(wuc::ContainerVisual const& page) {
     }
   }
   Place(list, g.prefView, 0, 0);
-  Place(page, list, 0, 38);
+  Place(page, list, 0, Bar() ? 4.f : 38.f);
   SetPrefScroll(g.prefScroll);
 
   const float top = PrefTop();
@@ -4068,7 +4129,8 @@ static void BuildPrefs(wuc::ContainerVisual const& page) {
       it.act = [b = D2D1_RECT_F{PAD + CW - 14 - 92, top + it.y + mid - 15, PAD + CW - 14, top + it.y + mid + 15}, choices = it.choices, pick = it.pick,
                 choose = it.choose] { Dropdown(Move(b, 0, -g.prefScroll), choices, pick, choose); };
     if (it.kind == Toggle || it.kind == Button) {
-      Hot& h = AddHot({PAD + INSET, top + it.y, PAD + CW - INSET, top + it.y + RH}, R - PAD - INSET, Prefs, it.act);
+      const float rowR = Bar() ? 6.f : std::max(2.f, R - PAD - INSET);
+      Hot& h = AddHot({PAD + INSET, top + it.y, PAD + CW - INSET, top + it.y + RH}, rowR, Prefs, it.act);
       h.live = parts[k][0];
       h.scrolls = true;
       h.name = it.kind == Toggle ? it.label : it.label + std::wstring(L", ") + it.state;
@@ -4127,7 +4189,7 @@ static void PowerMenu() {
   if (!PowerRestricted())
     items.insert(items.end(), {{L"\xE777", {}, L"Restart", [] { Hide(), DoPower(Power::Restart); }},
                                {L"\xE7E8", {}, L"Shut down", [] { Hide(), DoPower(Power::ShutDown); }}});
-  OpenPopup(std::move(items), g.ring, -1, true);
+  OpenPopup(std::move(items), g.ring, Bar() ? H - BarFootH() - 6.f : -1.f, !Bar());
 }
 
 // Classic's right column, as in Windows 7: the user's picture and name on top, then the main folders and tools on one card.
@@ -4180,13 +4242,17 @@ static void BuildChrome(wuc::ContainerVisual const& panel) {
   g.cog = nullptr;
   g.cogIcon = nullptr;
 
-  if (Bar()) {  // Pure Raycast chrome: edge-to-edge search bar, 1px hairline divider, edge-to-edge footer (no cog/power clutter)
+  if (Bar()) {  // Pure Raycast chrome: edge-to-edge search bar, 1px hairline divider, edge-to-edge footer (Settings + Power on bottom-left)
     SBW = W;
     g.searchBar = Paint(W, BAR, s, PaintSearchBar);
     Place(panel, g.searchBar, 0, 0);
     g.lens = Paint(24, 24, s, PaintLens);
     g.lens.CenterPoint({12, 12, 0});
     Place(panel, g.lens, 16.f, BAR / 2.f - 12.f);
+    if (!g.hc && g.set.underline) {
+      g.underline = Paint(W, 2, s, [](DC* dc) { Fill(dc, {0, 0, W, 2}, 0, Accent()); });
+      Place(panel, g.underline, 0, BAR - 1.f);
+    }
     g.caret = g.comp.CreateSpriteVisual();
     g.caret.Size({1.5f, 20.f});
     g.caret.Brush(g.comp.CreateColorBrush(WinColor(g.hc ? Ink() : Accent())));
@@ -4195,9 +4261,9 @@ static void BuildChrome(wuc::ContainerVisual const& panel) {
     Place(panel, g.divider, 0, BAR);
     const float fh = BarFootH();
     g.barFoot = Paint(W, fh, s, PaintBarFoot);
-    g.barFootOn = g.page != Prefs;
+    g.barFootOn = true;
     Place(panel, g.barFoot, 0, H - fh);
-    g.barFoot.Opacity(g.barFootOn ? 1.f : 0.f);
+    g.barFoot.Opacity(1.f);
     return;
   }
 
@@ -4333,19 +4399,7 @@ static void BuildSearch(wuc::ContainerVisual const& page) {
   g.resThumb.Opacity(0.f);
   Place(clip, g.resThumb, RowW() - 4, 0);
   Place(page, clip, 0, ChipsH());
-  g.previewPane = g.formPane = g.scriptPane = nullptr;
-  if (Bar()) {
-    const float splitX = std::floor(CW * .45f) + 12.f;
-    g.previewPane = Paint(CW - splitX, RES_H, g.scale, PaintPreviewPane);
-    g.previewPane.IsVisible(false);
-    Place(page, g.previewPane, splitX, 0);
-    g.formPane = Paint(CW, RES_H, g.scale, PaintFormPane);
-    g.formPane.IsVisible(false);
-    Place(page, g.formPane, 0, 0);
-    g.scriptPane = Paint(CW, RES_H, g.scale, PaintScriptPane);
-    g.scriptPane.IsVisible(false);
-    Place(page, g.scriptPane, 0, 0);
-  }
+  g.previewPane = g.formPane = g.scriptPane = nullptr;  // Bar sub-panes are created lazily in SyncBarSubPanes()
 }
 
 // All apps, search and Settings are painted on first visit, so a rebuild (also one at open) costs only Home.
@@ -4616,8 +4670,9 @@ static void Reset() {  // closed-menu state: empty search, first chip, Bar back 
   g.barView = BarView::Root;
   g.argMode = false, g.argItem = {};
   g.preview.reset(), g.previewPath.clear();
-  g.procs.clear(), g.procsLoading = false;
-  g.fileRecent.clear();
+  g.procs.clear(), g.procs.shrink_to_fit(), g.procsLoading = false;
+  g.files.clear(), g.files.shrink_to_fit();
+  g.fileRecent.clear(), g.fileRecent.shrink_to_fit();
   g.scriptOut = {};
   g.toastText.clear(), g.toastKind = 0;
   SetWindowTextW(g.edit, L"");
@@ -5236,12 +5291,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
       if (wp == 7) KillTimer(hwnd, 7), StartLoad();  // reloads apps and recent files, then rebuilds; no polling
       if (wp == 8 && (KillTimer(hwnd, 8), !g.shown && !g.closing)) {
-        if (Collapse(g.tree) | g.built[All] | g.built[Find] | g.built[Prefs]) g.page = Home, Build();  // only Home stays drawn while closed
+        if (Collapse(g.tree) || g.built[All] || g.built[Prefs] || (!Bar() && g.built[Find])) {
+          g.page = Home, Build();  // only the landing page stays drawn while closed
+        } else if (Bar()) {
+          // Drop any off-screen result row surfaces and transient sub-panes without forcing a full rebuild right before Trim().
+          DropVisual(g.previewPane), DropVisual(g.formPane), DropVisual(g.scriptPane);
+          const size_t keep = size_t(std::max(1.f, RES_H / (RROW + 2))) + 1;
+          while (g.resRows.size() > keep && g.resultsView) {
+            g.resultsView.Children().Remove(g.resLive.back().body);
+            g.resRows.pop_back(), g.resRowH.pop_back(), g.resLive.pop_back();
+            if (g.resSig.size() > g.resRows.size()) g.resSig.resize(g.resRows.size());
+          }
+        }
         GfxTrim();
         HEAP_OPTIMIZE_RESOURCES_INFORMATION all{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0};  // every heap gives its unused pages back
         HeapSetInformation(nullptr, HeapOptimizeResources, &all, sizeof all);
         HeapCompact(GetProcessHeap(), 0);
         Trim();
+        SetTimer(hwnd, 12, 3000, nullptr);  // follow-up trim once DComp finishes committing
       }
       if (wp == 14 && (KillTimer(hwnd, 14), !g.shown && !g.closing && g.dirty))
         g.page = Home, Build(), SetTimer(hwnd, 8, kTrimAfter, nullptr);
