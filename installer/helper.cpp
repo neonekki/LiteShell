@@ -1,12 +1,16 @@
 // LiteShellSetupHelper.exe: the steps of a LiteShell install or uninstall that Inno Setup cannot do itself.
 // LiteShell.iss runs it from {tmp} (install) or a copy in {tmp} (uninstall); it shows no UI.
 //
-//   helper stop <dir>               close Lited, LiteStart and the Hub, unhook LiteHook.dll from explorer, end
-//                                   whatever else runs from <dir>. Exit 10: Lited was running, 0: it was not.
-//   helper deltree <dir>            delete <dir>; files explorer holds go at the next restart.
-//   helper run-as-user <exe> [args] start exe as the signed-in user through explorer, never elevated.
-//   helper stock-on <dir>           LiteStart -stock on: lift LiteStart's block of the stock Start host.
-// deltree exits 3010 when a restart is needed to finish. Log: %TEMP%\LiteShellSetup.log
+//   helper stop <dir> [keep-taskbar]  close Lited, LiteStart and the Hub, take LiteHook.dll and (unless told to keep
+//                                     it) TaskbarLiteTap.dll out of explorer, end what else of ours runs from <dir>.
+//                                     Exit 10: Lited was running, 0: it was not.
+//   helper remove-neontools           uninstall NeonTools, LiteShell's name until 0.11.1. Exit 0: gone, 3010: gone,
+//                                     but its taskbar DLL stays in explorer until a restart, 1: it is still there.
+//   helper run-as-user <exe> [args]   start exe as the signed-in user through explorer, never elevated.
+//   helper open-hub <dir>             open the Hub through Lited, so it joins Lited's group in Task Manager.
+//   helper stock-on <dir>             LiteStart -stock on: lift LiteStart's block of the stock Start host.
+//   helper restart-needed             note it in HKLM\Software\LiteShell\RebootRequired until Windows restarts.
+// Log: %TEMP%\LiteShellSetup.log
 #include <windows.h>
 #include <exdisp.h>
 #include <shldisp.h>
@@ -22,8 +26,6 @@
 #include "../apps/litesnip/src/common/protocol.h"
 
 using Microsoft::WRL::ComPtr;
-
-static bool g_restartNeeded;   // a file explorer holds goes at the next restart
 
 static void Log(const wchar_t* fmt, ...)
 {
@@ -41,35 +43,58 @@ static void Log(const wchar_t* fmt, ...)
     fclose(f);
 }
 
+// False when exe could not be started.
+static bool RunAndWait(const std::wstring& exe, const std::wstring& args)
+{
+    std::wstring cmd = L"\"" + exe + L"\" " + args;
+    STARTUPINFOW si{ sizeof si };
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return false;
+    WaitForSingleObject(pi.hProcess, 15000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 // ---- stopping what runs from the install folder ----
 
-static bool InFolder(const std::wstring& path, const std::wstring& dir)
+// Every program of the suite is LiteShell.exe, in dir or in its own folder there. dir may hold other people's programs too.
+static bool IsOurs(const std::wstring& path, const std::wstring& dir)
 {
-    return path.size() > dir.size() && path[dir.size()] == L'\\' && !_wcsnicmp(path.c_str(), dir.c_str(), dir.size());
+    for (const wchar_t* folder : { L"", L"\\LiteStart", L"\\LiteBar", L"\\LiteSnip", L"\\Hub" })
+        if (!_wcsicmp(path.c_str(), (dir + folder + L"\\LiteShell.exe").c_str())) return true;
+    return false;
 }
 
-// LiteHook.dll leaves explorer when asked (LiteStart.Unhook); waits for it, so its file is free.
-static void UnhookStart()
+// Whether explorer has a DLL loaded whose name starts with `name`.
+static bool InExplorer(const wchar_t* name)
 {
-    if (HWND shell = GetShellWindow()) PostMessageW(shell, RegisterWindowMessageW(L"LiteStart.Unhook"), 0, 0);
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     DWORD pid = 0;
-    if (!tray || !GetWindowThreadProcessId(tray, &pid)) return;
-    for (ULONGLONG end = GetTickCount64() + 5000; GetTickCount64() < end; Sleep(100)) {
-        bool loaded = false;
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
-        MODULEENTRY32W me{ sizeof me };
-        for (BOOL more = snap != INVALID_HANDLE_VALUE && Module32FirstW(snap, &me); more; more = Module32NextW(snap, &me))
-            loaded = loaded || !_wcsicmp(me.szModule, L"LiteHook.dll");
-        if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
-        if (!loaded) return Log(L"explorer has no LiteHook.dll loaded");
-    }
-    Log(L"explorer still has LiteHook.dll after 5 s");
+    if (!tray || !GetWindowThreadProcessId(tray, &pid)) return false;
+    HANDLE snap;
+    do snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+    while (snap == INVALID_HANDLE_VALUE && GetLastError() == ERROR_BAD_LENGTH);   // explorer was loading or unloading one
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    bool loaded = false;
+    MODULEENTRY32W me{ sizeof me };
+    for (BOOL more = Module32FirstW(snap, &me); more && !loaded; more = Module32NextW(snap, &me))
+        loaded = !_wcsnicmp(me.szModule, name, wcslen(name));
+    CloseHandle(snap);
+    return loaded;
 }
 
-// Closes Lited, LiteStart and the Hub, then ends anything else still running from dir.
+// The DLLs leave explorer when asked; waits for it, so their files are free.
+static void WaitUntilFree(const wchar_t* name)
+{
+    for (ULONGLONG end = GetTickCount64() + 5000; GetTickCount64() < end; Sleep(100))
+        if (!InExplorer(name)) return Log(L"explorer has no %ls loaded", name);
+    Log(L"explorer still has %ls after 5 s", name);
+}
+
+// Closes Lited, LiteStart and the Hub, then ends what else of ours still runs from dir.
 // Returns true when Lited was running, so it can be started again after an update.
-static bool StopAll(const std::wstring& dir)
+static bool StopAll(const std::wstring& dir, bool keepTaskbar)
 {
     bool lited = false;
     if (HWND s = FindWindowW(LITESNIP_DAEMON_WINDOW_CLASS, nullptr)) {
@@ -79,7 +104,10 @@ static bool StopAll(const std::wstring& dir)
     }
     if (HWND m = FindWindowW(L"LiteStart.Menu", nullptr)) PostMessageW(m, WM_CLOSE, 0, 0);
     if (HWND h = FindWindowW(L"WinUIDesktopWin32WindowClass", L"LiteShell Hub")) PostMessageW(h, WM_CLOSE, 0, 0);
-    UnhookStart();
+    if (HWND shell = GetShellWindow()) PostMessageW(shell, RegisterWindowMessageW(L"LiteStart.Unhook"), 0, 0);
+    WaitUntilFree(L"LiteHook");
+    if (!keepTaskbar && InExplorer(L"TaskbarLiteTap") && RunAndWait(dir + L"\\LiteBar\\LiteShell.exe", L"--off"))
+        WaitUntilFree(L"TaskbarLiteTap");
 
     std::vector<HANDLE> running;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -89,7 +117,7 @@ static bool StopAll(const std::wstring& dir)
         HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
         wchar_t path[MAX_PATH];
         DWORD n = MAX_PATH;
-        if (p && QueryFullProcessImageNameW(p, 0, path, &n) && InFolder(path, dir)) running.push_back(p);
+        if (p && QueryFullProcessImageNameW(p, 0, path, &n) && IsOurs(path, dir)) running.push_back(p);
         else if (p) CloseHandle(p);
     }
     CloseHandle(snap);
@@ -101,23 +129,36 @@ static bool StopAll(const std::wstring& dir)
     return lited;
 }
 
-// Deletes dir and everything in it; what cannot go now goes at the next restart.
-static void DeleteTree(const std::wstring& dir)
+// ---- coming from NeonTools ----
+
+static const wchar_t kNeonTools[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{132071C2-3540-4ED4-B884-6FC06DDB581A}_is1";
+
+// Runs the uninstaller that `key` names and waits for it. True when it is gone, and when there was none.
+static bool Uninstall(HKEY root, const wchar_t* key, DWORD timeout)
 {
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            const std::wstring name = fd.cFileName, path = dir + L"\\" + name;
-            if (name == L"." || name == L"..") continue;
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) DeleteTree(path);
-            else if (!DeleteFileW(path.c_str())) MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT), g_restartNeeded = true;
-        } while (FindNextFileW(h, &fd));
-        FindClose(h);
-    }
-    if (!RemoveDirectoryW(dir.c_str()) && GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES)
-        MoveFileExW(dir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    wchar_t cmd[MAX_PATH + 100];
+    auto registered = [&] {
+        DWORD size = MAX_PATH * sizeof(wchar_t);
+        return RegGetValueW(root, key, L"UninstallString", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, cmd, &size) == ERROR_SUCCESS;
+    };
+    if (!registered()) return true;
+    const ULONGLONG end = GetTickCount64() + timeout;
+    wcscat_s(cmd, L" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART");
+    STARTUPINFOW si{ sizeof si };
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return Log(L"%ls: error %lu", cmd, GetLastError()), false;
+    // The key goes first and the files after it. The uninstaller ends when both are done.
+    DWORD code = STILL_ACTIVE;
+    WaitForSingleObject(pi.hProcess, timeout);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    while (!code && registered() && GetTickCount64() < end) Sleep(100);
+    Log(L"uninstaller: exit %lu", code);
+    return !code && !registered();
 }
+
+// ---- starting programs as the user ----
 
 // Starts exe as the signed-in user: explorer's own ShellExecute, so it does not inherit admin rights.
 static bool RunAsUser(const std::wstring& exe, const std::wstring& args)
@@ -157,15 +198,14 @@ static bool RunAsUser(const std::wstring& exe, const std::wstring& args)
     return SUCCEEDED(hr);
 }
 
-static void RunAndWait(const std::wstring& exe, const std::wstring& args)
+static bool OpenHub(const std::wstring& dir)
 {
-    std::wstring cmd = L"\"" + exe + L"\" " + args;
-    STARTUPINFOW si{ sizeof si };
-    PROCESS_INFORMATION pi;
-    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return;
-    WaitForSingleObject(pi.hProcess, 15000);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    HWND lited;
+    for (int i = 0; !(lited = FindWindowW(LITESNIP_DAEMON_WINDOW_CLASS, nullptr)) && i < 50; i++) Sleep(100);   // setup may have just started it
+    AllowSetForegroundWindow(ASFW_ANY);
+    DWORD_PTR opened = 0;
+    if (lited) SendMessageTimeoutW(lited, RegisterWindowMessageW(LITESNIP_COMMAND_MESSAGE), LITED_CMD_OPEN_HUB, LITE_PAGE_HOME, SMTO_ABORTIFHUNG, 3000, &opened);
+    return opened || RunAsUser(dir + L"\\Hub\\LiteShell.exe", L"");
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
@@ -173,23 +213,27 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return 3;
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (!argv || argc < 3) return 2;
-    const std::wstring verb = argv[1], arg = argv[2];
+    if (!argv || argc < 2) return 2;
+    const std::wstring verb = argv[1], arg = argc > 2 ? argv[2] : L"";
     Log(L"helper %ls %ls", verb.c_str(), arg.c_str());
     int r = 2;
     if (verb == L"stop") {
-        r = StopAll(arg) ? 10 : 0;
-    } else if (verb == L"deltree") {
-        DeleteTree(arg);
-        r = g_restartNeeded ? 3010 : 0;
+        r = StopAll(arg, argc > 3 && !wcscmp(argv[3], L"keep-taskbar")) ? 10 : 0;
+    } else if (verb == L"remove-neontools") {
+        r = !Uninstall(HKEY_LOCAL_MACHINE, kNeonTools, 60000) ? 1 : InExplorer(L"TaskbarLiteTap") ? 3010 : 0;
     } else if (verb == L"run-as-user") {
         std::wstring args;
         for (int i = 3; i < argc; i++) args += (i > 3 ? L" " : L"") + std::wstring(argv[i]);
         r = RunAsUser(arg, args) ? 0 : 1;
+    } else if (verb == L"open-hub") {
+        r = OpenHub(arg) ? 0 : 1;
     } else if (verb == L"stock-on") {
-        const std::wstring exe = arg + L"\\LiteStart\\LiteShell.exe";
-        if (GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) RunAndWait(exe, L"-stock on");
+        RunAndWait(arg + L"\\LiteStart\\LiteShell.exe", L"-stock on");
         r = 0;
+    } else if (verb == L"restart-needed") {   // volatile: Windows drops the key when it restarts
+        HKEY k;
+        r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\LiteShell\\RebootRequired", 0, nullptr, REG_OPTION_VOLATILE, KEY_WRITE, nullptr, &k, nullptr);
+        if (!r) RegCloseKey(k);
     }
     LocalFree(argv);
     Log(L"helper %ls: exit %d", verb.c_str(), r);
