@@ -179,7 +179,7 @@ end;
 
 function OnOff(Component: String): String;
 begin
-  if WizardIsComponentSelected(Component) then Result := '1' else Result := '0';
+  if WizardIsComponentSelected(Component) then Result := 'true' else Result := 'false';   // IniGetBool reads nothing else
 end;
 
 function ComponentList(Param: String): String;
@@ -266,7 +266,14 @@ begin
   if not CanRunAsUser then Exit;
   // Neond again after an update, or for the first time after an interactive install (it turns the chosen apps on).
   if NeondWasRunning or not WizardSilent then RunHelper('run-as-user "' + App + '\NeonTools.exe"');
+  NeondWasRunning := False;
   if IsUpdate then RunHelper('run-as-user "' + App + '\Hub\NeonTools.exe"');   // the Hub closed to update itself
+end;
+
+// Setup stopped NeonTools and then did not finish: start it again, or the PC has no Start menu until the next sign-in.
+procedure DeinitializeSetup;
+begin
+  if NeondWasRunning and CanRunAsUser then RunHelper('run-as-user "' + ExpandConstant('{app}') + '\NeonTools.exe"');
 end;
 
 function NeedRestart: Boolean;

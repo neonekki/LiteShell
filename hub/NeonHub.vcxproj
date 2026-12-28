@@ -164,10 +164,11 @@
 
   <!-- App-local VC++ runtime. The Hub links the dynamic CRT; shipping those DLLs beside it
        is what lets the release folder start on a machine without the redistributable installed. -->
-  <Target Name="_CopyVCRuntime" AfterTargets="Build" Condition="'$(VCToolsVersion)' != ''">
+  <Target Name="_CopyVCRuntime" AfterTargets="Build">
     <ItemGroup>
-      <_VCRuntimeDll Include="$(VCInstallDir)Redist\MSVC\$(VCToolsVersion)\x64\Microsoft.VC*.CRT\*.dll" />
+      <_VCRuntimeDll Include="$(VC_CppRuntimeFilesPath_x64)\Microsoft.VC*.CRT\*.dll" />
     </ItemGroup>
+    <Error Condition="'@(_VCRuntimeDll)' == ''" Text="No VC++ runtime DLLs in $(VC_CppRuntimeFilesPath_x64). The Hub would not start on a PC without the redistributable." />
     <Copy SourceFiles="@(_VCRuntimeDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
 </Project>
