@@ -7,8 +7,8 @@
 **Small, fast Windows 11 tools that live in one tray icon.**
 A Start and search menu, a screenshot tool and a taskbar styler, all managed from one settings app.
 
-> [!WARNING]
-> **Beta software (`1.0.0-beta.1`).** LiteShell (formerly NeonTools) hooks into `explorer.exe` for Start and taskbar styling, so test on a machine you can restart, and keep a restore point.
+> [!NOTE]
+> **LiteShell 1.0.0** (formerly NeonTools) hooks into `explorer.exe` for Start and taskbar styling, so keep a restore point handy when trying new releases.
 
 ## What is in it
 
