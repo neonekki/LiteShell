@@ -1,22 +1,27 @@
-// Unit tests for src/common and src/core: INI read/write, settings validation, hotkey
-// strings, file name patterns, crop, encode, unique file names.
+// Unit tests for src/common, src/core and src/tools.
 // Plain asserts, no framework. Exit code = number of failures.
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <algorithm>
 #include <initializer_list>
 #include "common/hotkey_spec.h"
 #include "ini.h"
 #include "common/settings.h"
+#include "appearance.h"
 #include "core/capture.h"
 #include "core/export.h"
 #include "core/filename.h"
+#include "core/finish.h"
+#include "core/hdr.h"
 #include "tools/canvas.h"
 #include "tools/doc.h"
 #include "tools/effect.h"
 #include "tools/render.h"
+#include "tools/textedit.h"
 #include <wincodec.h>
+#include <sddl.h>
 
 static int g_failures, g_checks;
 
@@ -151,52 +156,148 @@ static void TestIniFileRoundTrip()
     DeleteFileW(path);
 }
 
-static void TestSettingsDefaultFile()
+// Any text file of the project; IniDoc happens to read UTF-8.
+static void LoadText(IniDoc* d, const wchar_t* name)
 {
-    // res/settings.default.ini must parse with zero invalid values and equal SettingsDefaults.
     wchar_t path[MAX_PATH];
-    wsprintfW(path, L"%s/res/settings.default.ini", LITESNIP_SOURCE_DIR);
+    wsprintfW(path, L"%s/%s", LITESNIP_SOURCE_DIR, name);
+    IniInit(d);
+    CHECK(IniLoadFile(d, path) == INI_OK);
+}
+
+// Copies the text between open and close, after from, into out. Returns where it ends, null when there is none.
+static const wchar_t* Between(const wchar_t* from, const wchar_t* open, const wchar_t* close, wchar_t* out, int cch)
+{
+    const wchar_t* a = wcsstr(from, open);
+    const wchar_t* b = a ? wcsstr(a + wcslen(open), close) : nullptr;
+    if (!b) return nullptr;
+    a += wcslen(open);
+    lstrcpynW(out, a, (int)(b - a) + 1 < cch ? (int)(b - a) + 1 : cch);
+    return b;
+}
+
+// What settings.cpp makes of the default file with one key changed.
+static int InvalidWith(const wchar_t* section, const wchar_t* key, const wchar_t* value, Settings* out)
+{
     IniDoc d;
-    IniInit(&d);
-    CHECK(IniLoadFile(&d, path) == INI_OK);
+    LoadText(&d, L"res/settings.default.ini");
+    CHECK(IniSet(&d, section, key, value));
+    SettingsReport rep;
+    SettingsDefaults(out);
+    SettingsLoad(out, &d, &rep);
+    IniFree(&d);
+    return rep.invalidCount;
+}
+
+// settings.cpp, settings.default.ini, docs/SETTINGS.md and settings.schema.json (the Hub's page) know the same keys
+// with the same defaults.
+static void TestSettingsAgree()
+{
+    IniDoc ini, md, json;
+    LoadText(&ini, L"res/settings.default.ini");
+    LoadText(&md, L"docs/SETTINGS.md");
+    LoadText(&json, L"settings.schema.json");
     Settings a, b;
     SettingsDefaults(&a);
     SettingsDefaults(&b);
     SettingsReport rep;
-    SettingsLoad(&b, &d, &rep);
+    SettingsLoad(&b, &ini, &rep);
     CHECK(rep.invalidCount == 0);
     if (rep.invalidCount) wprintf(L"  first invalid: %s\n", rep.firstInvalid);
     CHECK(memcmp(&a, &b, sizeof(Settings)) == 0);
 
-    // Every documented key is present in the default file.
-    static const wchar_t* const kKeys[][2] = {
-        { L"meta", L"schema_version" }, { L"general", L"enabled" }, { L"general", L"start_with_windows" },
-        { L"general", L"log_level" }, { L"hotkey", L"capture" }, { L"hotkey", L"takeover_windows_handler" },
-        { L"capture", L"default_mode" }, { L"capture", L"remember_last_mode" },
-        { L"capture", L"fullscreen_default_target" }, { L"capture", L"dim_opacity" },
-        { L"capture", L"show_dimensions" }, { L"capture", L"include_cursor" },
-        { L"annotation", L"default_tool" }, { L"annotation", L"palette" }, { L"annotation", L"default_color_index" },
-        { L"annotation", L"widths" }, { L"annotation", L"default_width_index" }, { L"annotation", L"rectangle_filled" },
-        { L"annotation", L"font" }, { L"annotation", L"font_size" }, { L"annotation", L"blur_mode" },
-        { L"annotation", L"blur_strength" }, { L"after_capture", L"on_confirm" },
-        { L"after_capture", L"close_after_copy" }, { L"after_capture", L"close_after_save" },
-        { L"after_capture", L"show_toast" }, { L"after_capture", L"toast_duration_ms" },
-        { L"after_capture", L"play_sound" }, { L"after_capture", L"open_folder_after_save" },
-        { L"saving", L"auto_save" }, { L"saving", L"folder" }, { L"saving", L"subfolder_by_date" },
-        { L"saving", L"format" }, { L"saving", L"jpeg_quality" }, { L"saving", L"filename_pattern" },
-        { L"saving", L"on_conflict" }, { L"saving", L"save_as_remember_last_folder" },
-        { L"saving", L"filename_prefix" },
-        { L"clipboard", L"formats" }, { L"ui", L"theme" }, { L"ui", L"bar_style" }, { L"ui", L"toolbar_position" },
-    };
-    for (auto& k : kKeys) {
-        wchar_t v[256];
-        bool found = IniGet(&d, k[0], k[1], v, 256);
-        CHECK(found);
-        if (!found) wprintf(L"  missing [%s] %s\n", k[0], k[1]);
+    // Every key of the default file is read by settings.cpp and has a line in SETTINGS.md with its default.
+    wchar_t section[64] = L"", line[512], key[64], want[256], got[256];
+    int keys = 0;
+    for (const wchar_t* p = ini.text; *p;) {
+        const wchar_t* end = wcschr(p, L'\n');
+        if (!end) end = p + wcslen(p);
+        lstrcpynW(line, p, (int)(end - p) + 1);
+        p = *end ? end + 1 : end;
+        wchar_t* eq = wcschr(line, L'=');
+        if (line[0] == L'[') Between(line, L"[", L"]", section, 64);
+        if (line[0] == L';' || line[0] == L'[' || !eq) continue;
+        *eq = 0;
+        keys++;
+        CHECK(IniGet(&ini, section, line, want, 256));
+        const bool read = InvalidWith(section, line, L"zz", &b) || memcmp(&a, &b, sizeof(Settings));
+        wchar_t heading[80], row[80];
+        wsprintfW(heading, L"## [%s]", section);
+        wsprintfW(row, L"\n| `%s` |", line);
+        const wchar_t* doc = wcsstr(md.text, heading);
+        doc = doc ? wcsstr(doc, row) : nullptr;
+        const bool documented = doc && Between(wcschr(doc + 3, L'|') + 1, L"| `", L"`", got, 256) && !wcscmp(got, want);
+        CHECK(read && documented);
+        if (!read || !documented) wprintf(L"  [%s] %s: read %d, documented %d\n", section, line, read, documented);
     }
-    IniFree(&d);
+    CHECK(keys > 30);
+    // Nothing is documented that is gone.
+    section[0] = 0;
+    for (const wchar_t* p = md.text; p && *p; p = wcschr(p, L'\n'), p = p ? p + 1 : nullptr) {
+        if (!wcsncmp(p, L"## ", 3)) section[0] = 0;
+        if (!wcsncmp(p, L"## [", 4)) Between(p, L"[", L"]", section, 64);
+        if (!section[0] || wcsncmp(p, L"| `", 3) || p[3] == L'{') continue;
+        Between(p, L"`", L"`", key, 64);
+        CHECK(IniGet(&ini, section, key, got, 256));
+        if (!IniGet(&ini, section, key, got, 256)) wprintf(L"  gone but documented: [%s] %s\n", section, key);
+    }
+
+    // The Hub's page: every item is a key with the same default, and settings.cpp takes everything it offers.
+    int items = 0;
+    const wchar_t* const kItem = L"\n      { \"section\": \"";
+    for (const wchar_t* p = wcsstr(json.text, kItem); p; items++) {
+        const wchar_t* next = wcsstr(p + 1, kItem);
+        wchar_t item[1024], value[256];
+        lstrcpynW(item, p, next && next - p < 1024 ? (int)(next - p) + 1 : 1024);
+        p = next;
+        const wchar_t* q = Between(item, L"\"section\": \"", L"\"", section, 64);
+        q = Between(q, L"\"key\": \"", L"\"", key, 64);
+        CHECK(Between(q, L"\"default\": \"", L"\"", value, 256));
+        wchar_t* to = value;   // JSON writes \ as \\.
+        for (wchar_t* c = value; (*to = *c) != 0; to++, c++)
+            if (c[0] == L'\\' && c[1] == L'\\') c++;
+        const bool same = IniGet(&ini, section, key, want, 256) && !wcscmp(want, value);
+        CHECK(same);
+        if (!same) wprintf(L"  settings.schema.json: [%s] %s=%s\n", section, key, value);
+        if (const wchar_t* c = wcsstr(item, L"\"choices\": [")) {
+            const wchar_t* stop = wcsstr(c, L"]]");
+            while ((c = Between(c, L"[\"", L"\"", value, 256)) != nullptr && c < stop) {
+                CHECK(InvalidWith(section, key, value, &b) == 0);
+                c = wcschr(c, L']');
+            }
+        }
+        int lo, hi;
+        const wchar_t* range = wcsstr(item, L"\"min\": ");
+        if (range && swscanf_s(range, L"\"min\": %d, \"max\": %d", &lo, &hi) == 2) {
+            const int values[] = { lo, hi, lo - 1, hi + 1 };
+            for (int i = 0; i < 4; i++) {
+                wsprintfW(value, L"%d", values[i]);
+                CHECK(InvalidWith(section, key, value, &b) == (i < 2 ? 0 : 1));
+            }
+        }
+    }
+    CHECK(items > 20);
+    CHECK(InvalidWith(L"annotation", L"blur_mode", L"pixelate", &b) == 0 && b.blurMode == BLUR_MOSAIC);   // the alpha's name
+    IniFree(&ini);
+    IniFree(&md);
+    IniFree(&json);
 }
 
+// The shared look: every color that carries text is readable on its ground.
+static void TestLook()
+{
+    const BYTE palette[32] = { 0x9C, 0xEB, 0xFF, 0, 0x40, 0xBD, 0xFF, 0 };
+    CHECK(LiteAccentShade(palette, 0x0078D4, 1, 0x1C1C1C, false) == 0x40BDFF);
+    CHECK(LiteContrast(LiteAccentShade(palette, 0x0078D4, 4, 0xEEEEEE, true), 0xEEEEEE) >= 4.5f);
+    CHECK(LiteContrast(LiteAccentShade(nullptr, 0x202020, 1, 0x1C1C1C, false), 0x1C1C1C) >= 4.5f);
+    CHECK(LiteContrast(LiteReadable(0xFFFF00, 0xEEEEEE, true), 0xEEEEEE) >= 4.5f);
+    for (LiteMode mode : { LITE_MODE_SYSTEM, LITE_MODE_APP }) {
+        LiteLook look;
+        LiteLookLoad(mode, &look);
+        CHECK(look.highContrast || LiteContrast(look.onAccent, look.accent) >= 4.0f);
+        CHECK(look.highContrast || LiteContrast(look.accentText, look.c.panel.solid) >= 4.5f);
+    }
+}
 static void TestSettingsEmpty()
 {
     IniDoc d;
@@ -228,7 +329,7 @@ static void TestSettingsInvalid()
     SettingsLoad(&s, &d, &rep);
     CHECK(s.enabled == true);                 // invalid -> default
     CHECK(s.logLevel == LOG_DEBUG);
-    CHECK(s.dimOpacity == 0.5f);
+    CHECK(s.dimOpacity == 0.45f);
     CHECK(s.defaultMode == MODE_WINDOW);      // enum names are case-insensitive
     CHECK(s.paletteCount == 2 && s.palette[1] == 0xFFFFFF);
     CHECK(s.defaultColorIndex == 0);          // 4 is out of range for 2 colors
@@ -362,6 +463,14 @@ static void TestEncodeAndSave()
         EncodedFree(&e);
     }
 
+    // The picture of a notification: always the same size, a small capture at most doubled, clear around it.
+    EncodedImage thumb;
+    UINT tw = 0, th = 0;
+    DWORD corner = 1;
+    CHECK(SUCCEEDED(EncodeThumb(&img, 200, 100, &thumb)) && DecodeSize(&thumb, &tw, &th, &corner));
+    CHECK(tw == 200 && th == 100 && (corner & 0xFFFFFF) == 0);
+    EncodedFree(&thumb);
+
     wchar_t dir[MAX_PATH];
     GetTempPathW(MAX_PATH, dir);
     lstrcatW(dir, L"litesnip_unit");
@@ -458,15 +567,6 @@ public:
 
 static void TestEffects()
 {
-    // Pixelate 2 x 2 blocks: each block is its average.
-    DWORD px[16] = { 0, 4, 8, 8, 4, 0, 8, 8, 100, 100, 1, 1, 100, 100, 3, 3 };
-    CHECK(EffectApply(px, 4, 4, BLUR_PIXELATE, 2));
-    CHECK(px[0] == 2 && px[1] == 2 && px[4] == 2 && px[5] == 2);
-    CHECK(px[2] == 8 && px[8] == 100 && px[10] == 2 && px[15] == 2);
-    // A grid offset of 1 cuts the first block to one column.
-    DWORD row[4] = { 10, 20, 30, 40 };
-    CHECK(EffectApply(row, 4, 1, BLUR_PIXELATE, 2, 1, 0));
-    CHECK(row[0] == 10 && row[1] == 25 && row[2] == 25 && row[3] == 40);
     // Blur keeps a flat image flat and spreads a bright pixel.
     DWORD flat[25];
     for (DWORD& v : flat) v = 0x404040;
@@ -483,29 +583,146 @@ static void TestEffects()
     dot[24] = 0xFFFFFF;
     CHECK(EffectApply(dot, 7, 7, BLUR_GAUSSIAN, 2));
     CHECK(dot[24] != 0xFFFFFF && dot[24] != 0 && dot[23] != 0 && (dot[24] & 0xFF) > (dot[0] & 0xFF));
+    CHECK(dot[23] == dot[25] && dot[17] == dot[31] && dot[17] == dot[23]);   // the same in all four directions
 
     // The cache: same key, same buffer and no second read; another strength reads again.
     TestSource src;
     RECT r = { 100, 50, 108, 54 };
-    const DWORD* a = EffectGet(&src, r, POINT{ 100, 50 }, BLUR_PIXELATE, 4);
-    const DWORD* b = EffectGet(&src, r, POINT{ 100, 50 }, BLUR_PIXELATE, 4);
+    const POINT o = { 0, 0 };
+    const DWORD* a = EffectGet(&src, r, o, BLUR_MOSAIC, 4);
+    const DWORD* b = EffectGet(&src, r, o, BLUR_MOSAIC, 4);
     CHECK(a && a == b && src.reads == 1);
-    // The first 4 x 4 block is the rounded average of its 16 source values.
-    unsigned long long sum = 0;
-    for (int y = 0; y < 4; y++)
-        for (int x = 0; x < 4; x++) sum += (DWORD)((x << 4) | y);
-    CHECK(a[0] == (DWORD)((sum + 8) / 16));
-    const DWORD* c = EffectGet(&src, r, POINT{ 100, 50 }, BLUR_PIXELATE, 2);
+    const DWORD* c = EffectGet(&src, r, o, BLUR_MOSAIC, 5);
     CHECK(c && src.reads == 2);
     // A new rectangle for the same owner reuses its buffer; another owner gets its own.
-    const DWORD* d = EffectGet(&src, r, POINT{ 100, 50 }, BLUR_PIXELATE, 3, &src);
+    const DWORD* d = EffectGet(&src, r, o, BLUR_MOSAIC, 6, &src);
     RECT smaller = { 100, 50, 107, 54 };
-    CHECK(d && EffectGet(&src, smaller, POINT{ 100, 50 }, BLUR_PIXELATE, 3, &src) == d);
-    CHECK(EffectGet(&src, r, POINT{ 100, 50 }, BLUR_PIXELATE, 3, &r) != d);
+    CHECK(d && EffectGet(&src, smaller, o, BLUR_MOSAIC, 6, &src) == d);
+    CHECK(EffectGet(&src, r, o, BLUR_MOSAIC, 6, &r) != d);
     EffectReset();
-    CHECK(EffectGet(nullptr, r, POINT{ 0, 0 }, BLUR_PIXELATE, 4) == nullptr);
+    CHECK(EffectGet(nullptr, r, o, BLUR_MOSAIC, 4) == nullptr);
 }
 
+// A page with one line of text on it.
+struct Page : PixelSource {
+    static const int W = 420, H = 200, X = 150, Y = 60;
+    DWORD px[W * H];
+    RECT ink;   // from the top of the digits to the baseline, as wide as the text
+    Page(const wchar_t* face, int height, int weight, DWORD color, DWORD ground, const wchar_t* text)
+    {
+        HDC dc = CreateCompatibleDC(nullptr);
+        BITMAPINFO bi = {};
+        bi.bmiHeader = { sizeof(bi.bmiHeader), W, -H, 1, 32 };
+        void* bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        HFONT font = CreateFontW(-height, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face);
+        SelectObject(dc, bmp);
+        SelectObject(dc, font);
+        for (int i = 0; i < W * H; i++) ((DWORD*)bits)[i] = ground;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RgbToColorref(color));
+        TextOutW(dc, X, Y, text, lstrlenW(text));
+        GdiFlush();
+        memcpy(px, bits, sizeof(px));
+        TEXTMETRICW tm;
+        SIZE size;
+        GetTextMetricsW(dc, &tm);
+        GetTextExtentPoint32W(dc, text, lstrlenW(text), &size);
+        ink = { X, Y + tm.tmInternalLeading, X + size.cx, Y + tm.tmAscent };
+        DeleteDC(dc);
+        DeleteObject(bmp);
+        DeleteObject(font);
+    }
+    void Read(const RECT& r, DWORD* out) const override
+    {
+        for (int y = r.top; y < r.bottom; y++)
+            for (int x = r.left; x < r.right; x++) *out++ = px[y * W + x] & 0xFFFFFF;
+    }
+    RECT Bounds() const override { return RECT{ 0, 0, W, H }; }
+};
+
+struct Hidden {
+    const wchar_t* face;
+    int height, weight;
+    DWORD color, ground;
+    int pad;                 // how far the box reaches past the digits
+    const wchar_t* format;   // the text, with the hidden digit as %c
+};
+
+// Hides each of the ten digits, then plays the attacker: hides all ten himself, in the same place and even with the
+// same random key, and takes the digit whose picture is the closest. Returns how many of the ten he gets right; with
+// ties he guesses, so 1 is chance.
+static float Recovered(const Hidden& h, int mode, int strength)
+{
+    static DWORD out[10][Page::W * Page::H];
+    int n = 0;
+    for (int d = 0; d < 10; d++) {
+        wchar_t text[32];
+        swprintf_s(text, h.format, L'0' + d);
+        const Page page(h.face, h.height, h.weight, h.color, h.ground, text);
+        RECT box = page.ink;
+        InflateRect(&box, h.pad, h.pad);
+        n = (box.right - box.left) * (box.bottom - box.top);
+        const DWORD* e = EffectGet(&page, box, POINT{ 0, 0 }, mode, strength);
+        CHECK(e != nullptr);
+        if (e) memcpy(out[d], e, n * sizeof(DWORD));
+        EffectReset();
+    }
+    float right = 0;
+    for (int d = 0; d < 10; d++) {
+        unsigned long long best = ~0ULL, mine = 0;
+        int ties = 0;
+        for (int g = 0; g < 10; g++) {
+            unsigned long long diff = 0;
+            for (int i = 0; i < n; i++)
+                for (int s = 0; s < 24; s += 8) diff += abs((int)(out[d][i] >> s & 255) - (int)(out[g][i] >> s & 255));
+            if (g == d) mine = diff;
+            if (diff < best) best = diff, ties = 0;
+            ties += diff == best;
+        }
+        if (mine == best) right += 1.0f / ties;
+    }
+    return right;
+}
+
+// What the mosaic hides stays hidden.
+static void TestMosaicHides()
+{
+    static const Hidden kCases[] = {
+        { L"Segoe UI", 14, FW_NORMAL, 0x1A1A1A, 0xFFFFFF, 2, L"%c" },        // one digit, a loose box
+        { L"Segoe UI", 14, FW_NORMAL, 0x1A1A1A, 0xFFFFFF, 0, L"%c" },        // a tight one
+        { L"Segoe UI", 20, FW_BLACK, 0x000000, 0xFFFFFF, 0, L"%c" },         // more ink than ground in the box
+        { L"Arial", 64, FW_BLACK, 0xFFFFFF, 0x202020, 0, L"%c" },
+        { L"Consolas", 16, FW_NORMAL, 0xD4D4D4, 0x1E1E1E, 1, L"48%c27391" }, // one unknown digit of a number
+        { L"Segoe UI", 28, FW_BOLD, 0xC02020, 0xF0F0F0, 4, L"DE%c4" },
+    };
+    for (const Hidden& h : kCases)
+        for (int strength : { 4, 12, 48 }) {
+            const float mosaic = Recovered(h, BLUR_MOSAIC, strength), blur = Recovered(h, BLUR_GAUSSIAN, strength);
+            CHECK(fabsf(mosaic - 1.0f) < 0.01f);
+            CHECK(blur > (strength > 12 ? 2.0f : 9.9f));   // the attack itself works
+            if (mosaic > 1.01f) wprintf(L"  %s %d, strength %d: %.1f of 10 digits\n", h.face, h.height, strength, mosaic);
+        }
+
+    // Hiding the same place again gives the same blocks, also with a larger box: there is nothing to average.
+    const Page page(L"Segoe UI", 20, FW_NORMAL, 0x1A1A1A, 0xFFFFFF, L"4711 0815");
+    static DWORD first[Page::W * Page::H];
+    const RECT box = { 140, 50, 260, 100 }, larger = { 120, 40, 300, 110 };
+    const DWORD* e = EffectGet(&page, box, POINT{ 0, 0 }, BLUR_MOSAIC, 12);
+    memcpy(first, e, 120 * 50 * sizeof(DWORD));
+    EffectReset();
+    e = EffectGet(&page, larger, POINT{ 0, 0 }, BLUR_MOSAIC, 12);
+    bool same = true;
+    int colors = 0;
+    for (int y = 0; y < 50; y++)
+        for (int x = 0; x < 120; x++) {
+            same = same && e[(y + 10) * 180 + x + 20] == first[y * 120 + x];
+            colors += x && first[y * 120 + x] != first[y * 120 + x - 1];
+        }
+    CHECK(same);
+    CHECK(colors > 100);   // and it is a mosaic, not one flat color
+    EffectReset();
+}
 static void TestCanvas()
 {
     const int W = 40, H = 20;
@@ -606,6 +823,20 @@ static void TestCanvasMasks()
                 }
             check();
         }
+
+    for (const float* q : rects)
+        for (float radius : { 0.0f, 4.0f, 30.0f }) {
+            if (q[0] > q[2]) continue;
+            CanvasRoundRect(&c, q[0], q[1], q[2], q[3], radius);
+            const float hx = (q[2] - q[0]) / 2, hy = (q[3] - q[1]) / 2, rad = fminf(radius, fminf(hx, hy));
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++) {
+                    const float qx = fabsf(x + OX + 0.5f - q[0] - hx) - hx + rad, qy = fabsf(y + OY + 0.5f - q[1] - hy) - hy + rad;
+                    const float sd = hypotf(fmaxf(qx, 0), fmaxf(qy, 0)) + fminf(fmaxf(qx, qy), 0) - rad;
+                    want[y * W + x] = (BYTE)(Unit(0.5f - sd) * 255.0f + 0.5f);
+                }
+            check();
+        }
 }
 
 static void TestSnap()
@@ -620,6 +851,294 @@ static void TestSnap()
     CHECK(is(SnapPoint(o, POINT{ 150, 110 }, true), 150, 150));    // the longer side wins
     CHECK(is(SnapPoint(o, POINT{ 90, 40 }, true), 40, 40));
     CHECK(is(SnapPoint(o, POINT{ 130, 60 }, true), 140, 60));
+}
+
+// Draws s on a plain ground, only inside clip, as the overlay does for a dirty rectangle.
+const int kPadW = 400, kPadH = 240;
+static DWORD g_pad[2][kPadW * kPadH];
+
+static bool Paint(DWORD* px, const Shape* s, DWORD ground, RECT clip = { 0, 0, kPadW, kPadH })
+{
+    static BYTE mask[kPadW * kPadH];
+    for (int y = clip.top; y < clip.bottom; y++)
+        for (int x = clip.left; x < clip.right; x++) px[y * kPadW + x] = ground;
+    Canvas c;
+    CHECK(CanvasInit(&c, px, kPadW, 0, 0, clip, nullptr, mask, kPadW * kPadH));
+    ToolById(s->tool)->Draw(s, &c);
+    return !c.failed;
+}
+
+static Shape MakeText(const wchar_t* t, int x = 40, int y = 40, const wchar_t* face = L"Segoe UI")
+{
+    Shape s = {};
+    s.tool = TOOL_TEXT;
+    s.color = 0xFF3B30;
+    s.fontPx = 24;
+    lstrcpynW(s.face, face, LF_FACESIZE);
+    ShapeAddPoint(&s, POINT{ x, y });
+    ShapeAppendText(&s, t, lstrlenW(t));
+    ShapeUpdate(&s);
+    return s;
+}
+
+// The bounds of a shape hold every pixel it changes, its shadow too, and a picture drawn in parts is the picture drawn
+// at once. The overlay repaints parts, the file is drawn in bands: both must show the same.
+static void TestMarks()
+{
+    Shape shapes[6] = {};
+    const int ids[] = { TOOL_ARROW, TOOL_ARROW, TOOL_RECTANGLE, TOOL_RECTANGLE, TOOL_PEN };
+    for (int i = 0; i < 5; i++) {
+        Shape& s = shapes[i];
+        s.tool = ids[i];
+        s.color = i == 1 ? 0x101010 : 0x0078D4;
+        s.width = i == 1 ? 24 : 5;
+        s.filled = i == 3;
+        const ITool* t = ToolById(s.tool);
+        t->Begin(&s, POINT{ 60, 180 });
+        t->Drag(&s, POINT{ 130, 90 });
+        t->Drag(&s, POINT{ 300, 70 });
+        t->End(&s);
+        ShapeUpdate(&s);
+    }
+    shapes[5] = MakeText(L"Wf \x01F0gj\n\u00C5\U0001F600");
+    shapes[5].italic = shapes[5].underline = true;
+    shapes[5].fontPx = 60;
+    ShapeUpdate(&shapes[5]);
+    for (Shape& s : shapes) {
+        const DWORD ground = 0x808080;
+        CHECK(Paint(g_pad[0], &s, ground));
+        bool inside = true, drawn = false;
+        for (int y = 0; y < kPadH; y++)
+            for (int x = 0; x < kPadW; x++) {
+                const bool hit = (g_pad[0][y * kPadW + x] & 0xFFFFFF) != ground;
+                drawn = drawn || hit;
+                if (const POINT p = { x, y }; hit && !PtInRect(&s.bounds, p)) inside = false;
+            }
+        CHECK(drawn && inside);
+        for (int y = 0; y < kPadH; y += 37)
+            for (int x = 0; x < kPadW; x += 53)
+                Paint(g_pad[1], &s, ground, RECT{ x, y, x + 53 < kPadW ? x + 53 : kPadW, y + 37 < kPadH ? y + 37 : kPadH });
+        CHECK(!memcmp(g_pad[0], g_pad[1], sizeof(g_pad[0])));
+        ShapeFree(&s);
+    }
+    // A dark shadow shows light colors on a light ground, a light one dark colors on a dark ground.
+    CHECK(ShadowColor(0xFFFFFF) == 0 && ShadowColor(0xFF3B30) == 0 && ShadowColor(0) == 0xFFFFFF);
+}
+
+// A notch stays empty, corners are rounded, and the winding does not matter.
+static void TestPolygon()
+{
+    static BYTE mask[40 * 40], first[40 * 40];
+    static DWORD px[40 * 40];
+    Canvas c;
+    CHECK(CanvasInit(&c, px, 40, 0, 0, RECT{ 0, 0, 40, 40 }, nullptr, mask, 40 * 40));
+    const float v[8] = { 5, 5, 35, 5, 20, 20, 5, 35 }, back[8] = { 5, 35, 20, 20, 35, 5, 5, 5 };   // a square without its lower right half
+    CanvasPolygon(&c, v, 4);
+    CHECK(mask[10 * 40 + 10] == 255 && mask[30 * 40 + 30] == 0 && mask[5 * 40 + 5] > 200);
+    CopyMemory(first, mask, sizeof(mask));
+    CanvasFill(&c, 0);
+    CanvasPolygon(&c, back, 4);
+    CHECK(!memcmp(first, mask, sizeof(mask)));
+    CanvasFill(&c, 0);
+    CanvasPolygon(&c, v, 4, 4);
+    CHECK(mask[10 * 40 + 10] == 255 && mask[5 * 40 + 5] == 0 && mask[5 * 40 + 14] > 200);   // the corner is gone, the edge is not
+    CanvasFill(&c, 0);
+    CanvasTaper(&c, 5, 20, 35, 20, 1, 6);
+    CHECK(mask[16 * 40 + 8] == 0 && mask[16 * 40 + 32] == 255 && mask[20 * 40 + 8] > 0);
+    CanvasFill(&c, 0);
+}
+
+// While a stroke is drawn, only PenTail is painted again. What it leaves out must not have changed.
+static void TestPenTail()
+{
+    for (int width : { 1, 4, 16 }) {
+        Shape s = {};
+        s.tool = TOOL_PEN;
+        s.color = 0xFF3B30;
+        s.width = width;
+        const ITool* t = ToolById(TOOL_PEN);
+        srand(5);
+        POINT p = { 200, 120 };
+        t->Begin(&s, p);
+        Paint(g_pad[0], &s, 0xFFFFFF);
+        int wrong = 0;
+        for (int i = 0; i < 120; i++) {
+            const int far_ = i % 7 ? 8 : 90;
+            p.x = std::clamp<LONG>(p.x + rand() % (2 * far_) - far_, 30, kPadW - 30);
+            p.y = std::clamp<LONG>(p.y + rand() % (2 * far_) - far_, 30, kPadH - 30);
+            t->Drag(&s, p);
+            RECT tail = PenTail(&s), all = { 0, 0, kPadW, kPadH };
+            IntersectRect(&tail, &tail, &all);
+            Paint(g_pad[0], &s, 0xFFFFFF, tail);
+            Paint(g_pad[1], &s, 0xFFFFFF);
+            if (memcmp(g_pad[0], g_pad[1], sizeof(g_pad[0]))) wrong++;
+            CHECK(s.pts[s.count - 1].x == p.x && s.pts[s.count - 1].y == p.y);   // always up to the pointer
+        }
+        CHECK(!wrong);
+        const int n = s.count;
+        CHECK(t->End(&s) && s.count == n);   // nothing jumps at the release
+        ShapeFree(&s);
+    }
+}
+
+static void TestText()
+{
+    // Places go around what a person sees as one character: a family emoji, a skin tone, an accent.
+    Shape s = MakeText(L"a\U0001F468\u200D\U0001F469\u200D\U0001F467b\U0001F44D\U0001F3FDe\u0301");
+    const int places[] = { 0, 1, 9, 10, 14, 16 };
+    int left = -1;
+    for (int i = 0; i < 6; i++) {
+        CHECK(TextStep(&s, places[i], 1) == places[i < 5 ? i + 1 : 5]);
+        CHECK(TextStep(&s, places[i], -1) == places[i ? i - 1 : 0]);
+        const RECT r = TextCaretRect(&s, places[i]);
+        CHECK(r.left > left && TextHit(&s, POINT{ r.left, (r.top + r.bottom) / 2 }) == places[i]);
+        left = r.left;
+    }
+    CHECK(TextCaretRect(&s).left == left);
+    ShapeFree(&s);
+
+    // Calibri joins "tti" to one glyph, the caret still goes between them.
+    s = MakeText(L"attic", 40, 40, L"Calibri");
+    for (int i = 0; i < 5; i++) CHECK(TextStep(&s, i, 1) == i + 1 && TextCaretRect(&s, i).left < TextCaretRect(&s, i + 1).left);
+    ShapeFree(&s);
+
+    s = MakeText(L"ab\n\ncd\n");
+    const RECT one = TextCaretRect(&s, 2), two = TextCaretRect(&s, 3), last = TextCaretRect(&s);
+    CHECK(one.left > 40 && one.top == 40 && two.left == 40 && two.top >= one.bottom - 1 && last.left == 40 && last.top > two.bottom);
+    CHECK(TextHit(&s, POINT{ 900, one.top + 5 }) == 2);    // behind the line: before its line break
+    CHECK(TextHit(&s, POINT{ 900, two.top + 5 }) == 3);
+    CHECK(TextHit(&s, POINT{ -900, -900 }) == 0);
+    CHECK(TextHit(&s, POINT{ 900, 900 }) == s.len);
+    CHECK(s.bounds.bottom >= last.bottom);
+    ShapeFree(&s);
+
+    // A font that is not there any more still gives text, and an empty text has a caret of one line.
+    s = MakeText(L"x", 40, 40, L"No such font");
+    CHECK(Paint(g_pad[0], &s, 0xFFFFFF) && TextCaretRect(&s).left > 40);
+    s.len = 0;
+    const RECT empty = TextCaretRect(&s);
+    CHECK(empty.left == 40 && empty.bottom - empty.top >= 24);
+    ShapeFree(&s);
+
+    // Text that cannot be drawn stops the export.
+    Image img;
+    CHECK(ImageAlloc(&img, 100, 100));
+    s = MakeText(L"secret", 10, 10);
+    CHECK(RenderShapes(&s, 1, &img, POINT{ 0, 0 }));
+    s.fontPx = 0;
+    ShapeUpdate(&s);
+    CHECK(!RenderShapes(&s, 1, &img, POINT{ 0, 0 }));
+    ShapeFree(&s);
+    ImageFree(&img);
+}
+
+static void TestTextEdit()
+{
+    Shape s = MakeText(L"");
+    static TextEdit e;
+    e.open(&s);
+    auto is = [&](const wchar_t* want, int caret) { return !lstrcmpW(s.text ? s.text : L"", want) && e.caret == caret && !e.selected(); };
+    auto put = [&](const wchar_t* t) { CHECK(e.insert(t, lstrlenW(t))); };
+    auto type = [&](const wchar_t* t) { for (; *t; t++) CHECK(e.insert(t, 1)); };
+    CHECK(!e.undo(false) && !e.undo(true));
+    e.erase(-1, false);
+    e.erase(1, true);
+    e.move(TEXT_UP, false);
+    CHECK(s.len == 0 && e.caret == 0);
+
+    // Every word is one step back.
+    type(L"one two");
+    CHECK(is(L"one two", 7));
+    CHECK(e.undo(false) && is(L"one", 3));
+    CHECK(e.undo(false) && is(L"", 0) && !e.undo(false));
+    CHECK(e.undo(true) && e.undo(true) && is(L"one two", 7) && !e.undo(true));
+    CHECK(e.undo(false));
+    type(L"!");
+    CHECK(is(L"one!", 4) && !e.undo(true));   // a change ends the steps forward
+
+    // Selection: typing replaces it, delete removes it, left and right leave at its ends.
+    e.select(0, 3);
+    put(L"1\n2");
+    CHECK(is(L"1\n2!", 3));
+    e.select(3, 1);
+    CHECK(e.from() == 1 && e.to() == 3);
+    e.move(TEXT_RIGHT, false);
+    CHECK(e.caret == 3 && !e.selected());
+    e.select(1, 3);
+    e.move(TEXT_LEFT, false);
+    CHECK(e.caret == 1);
+    e.move(TEXT_RIGHT, true);
+    e.move(TEXT_RIGHT, true);
+    CHECK(e.from() == 1 && e.to() == 3);
+    e.erase(-1, false);
+    CHECK(is(L"1!", 1));
+    CHECK(e.undo(false) && e.from() == 1 && e.to() == 3);   // and undo selects it again
+
+    // Whole characters and whole words.
+    e.select(0, s.len);
+    put(L"go, \U0001F468\u200D\U0001F469 e\u0301te\u0301 now");
+    e.move(TEXT_HOME, false);
+    const int stops[] = { 2, 4, 10, 16, 19 };
+    for (int at : stops) {
+        e.move(TEXT_WORD_RIGHT, false);
+        CHECK(e.caret == at);
+    }
+    for (int at : { 16, 10, 4, 2, 0 }) {
+        e.move(TEXT_WORD_LEFT, false);
+        CHECK(e.caret == at);
+    }
+    e.selectWord(12);
+    CHECK(e.from() == 10 && e.to() == 15);
+    e.select(9, 9);
+    e.erase(-1, false);
+    CHECK(is(L"go,  e\u0301te\u0301 now", 4));
+    e.erase(1, true);
+    CHECK(is(L"go, e\u0301te\u0301 now", 4));
+    e.erase(1, false);
+    CHECK(is(L"go, te\u0301 now", 4));
+    e.erase(-1, true);
+    CHECK(is(L"gote\u0301 now", 2));
+
+    // Lines. Up and down come back to where they started, over short lines too.
+    e.select(0, s.len);
+    put(L"mmmmmm\ni\n\nmmmmmm");
+    e.select(4, 4);
+    const int x = e.caretRect(4).left;
+    for (int at : { 8, 9, 14, 16 }) {
+        e.move(TEXT_DOWN, false);
+        CHECK(e.caret == at);
+    }
+    e.select(14, 14);
+    CHECK(e.caretRect(14).left == x);
+    for (int at : { 9, 8, 4, 0 }) {
+        e.move(TEXT_UP, false);
+        CHECK(e.caret == at);
+    }
+    e.move(TEXT_BOTTOM, false);
+    e.move(TEXT_HOME, true);
+    CHECK(e.from() == 10 && e.to() == 16);
+    e.move(TEXT_TOP, true);
+    CHECK(e.from() == 0 && e.to() == 16);
+    RECT r[8];
+    CHECK(e.selectionRects(r, 8) == 4 && r[0].left == 40 && r[1].top > r[0].top && r[2].right > r[2].left);
+    CHECK(e.selectionRects(r, 2) == 2);
+    e.select(0, 0);
+    CHECK(e.selectionRects(r, 8) == 0);
+    e.move(TEXT_END, false);
+    CHECK(e.caret == 6 && e.hit(POINT{ r[1].left, r[1].top + 4 }) == 7);
+
+    // More steps than it keeps: the oldest go, the rest still works.
+    e.select(0, s.len);
+    put(L"x");
+    for (int i = 0; i < 250; i++) put(L"ab");
+    int steps = 0;
+    while (e.undo(false)) steps++;
+    CHECK(steps == 99 && s.len == 1 + 2 * (250 - 99));
+    while (e.undo(true)) steps--;
+    CHECK(steps == 0 && s.len == 501);
+    e.close();
+    CHECK(!e.text);
+    ShapeFree(&s);
 }
 
 static Shape MakeRect(int x0, int y0, int x1, int y1, DWORD color)
@@ -675,13 +1194,16 @@ static void TestRenderShapes()
 {
     Image img;
     CHECK(ImageAlloc(&img, 50, 300));   // taller than one render band
+    for (int i = 0; i < 50 * 300; i++) img.px[i] = 0xFF000000;
     Shape s = MakeRect(110, 200, 130, 620, 0xFF3B30);   // runs past the image bottom (549)
     POINT origin = { 100, 250 };
     CHECK(RenderShapes(&s, 1, &img, origin));
     CHECK((img.px[(260 - 250) * 50 + 10] & 0xFFFFFF) == 0xFF3B30);   // left edge, x 110
     CHECK((img.px[(260 - 250) * 50 + 20] & 0xFFFFFF) == 0);          // inside the outline
     CHECK((img.px[(540 - 250 - 1) * 50 + 10] & 0xFFFFFF) == 0xFF3B30);   // last row, band 2
-    CHECK((img.px[0] >> 24) == 0xFF);   // opaque after rendering
+    bool opaque = true;
+    for (int i = 0; i < 50 * 300; i++) opaque = opaque && img.px[i] >> 24 == 0xFF;
+    CHECK(opaque);   // the clipboard's bitmap carries alpha
     ShapeFree(&s);
     ImageFree(&img);
 }
@@ -696,7 +1218,7 @@ static void TestBlurOverShapes()
     sh[0].filled = true;
     ShapeUpdate(&sh[0]);
     sh[1].tool = TOOL_BLUR;
-    sh[1].effect = BLUR_PIXELATE;
+    sh[1].effect = BLUR_MOSAIC;
     sh[1].width = 8;
     const ITool* blur = ToolById(TOOL_BLUR);
     blur->Begin(&sh[1], POINT{ 0, 0 });
@@ -707,20 +1229,326 @@ static void TestBlurOverShapes()
     sh[2].filled = true;
     ShapeUpdate(&sh[2]);
     CHECK(RenderShapes(sh, 3, &img, POINT{ 0, 0 }));
-    CHECK((img.px[10 * 40 + 10] & 0xFFFFFF) == 0xFF0000);   // red under the blur, still red
+    const DWORD red = img.px[10 * 40 + 10];   // red under the mosaic, still reddish
+    CHECK((red >> 16 & 255) > (red >> 8 & 255) + 100 && (red >> 16 & 255) > (red & 255) + 100);
     CHECK((img.px[30 * 40 + 30] & 0xFFFFFF) == 0x00FF00);   // green after the blur, sharp
     for (Shape& x : sh) ShapeFree(&x);
     ImageFree(&img);
     EffectReset();
 }
 
+// A mosaic over another one shows what the lower one shows now: also after the selection, or a shape that only touches the
+// lower one, has changed.
+static void TestBlurOverBlur()
+{
+    struct : PixelSource {
+        RECT sel = { 0, 0, kPadW, kPadH };
+        void Read(const RECT& r, DWORD* out) const override
+        {
+            for (int y = r.top; y < r.bottom; y++)
+                for (int x = r.left; x < r.right; x++) *out++ = x * 255 / kPadW << 16 | y * 255 / kPadH << 8;
+        }
+        RECT Bounds() const override { return sel; }
+    } screen;
+    Shape sh[3] = { MakeRect(100, 10, 175, 230, 0xFF0000), MakeRect(20, 10, 260, 230, 0), MakeRect(190, 10, 330, 230, 0) };
+    sh[0].filled = true;
+    for (int i = 1; i < 3; i++) {
+        sh[i].tool = TOOL_BLUR;
+        sh[i].width = 24;
+        ShapeUpdate(&sh[i]);
+    }
+    auto draw = [&](DWORD* px) {
+        static BYTE mask[kPadW * kPadH];
+        ZeroMemory(px, sizeof(g_pad[0]));
+        Canvas c;
+        CHECK(CanvasInit(&c, px, kPadW, 0, 0, screen.sel, nullptr, mask, kPadW * kPadH));
+        c.source = &screen;
+        DrawShapes(sh, 3, &c);
+        CHECK(!c.failed);
+    };
+    EffectReset();
+    draw(g_pad[0]);
+    for (int change = 0; change < 2; change++) {
+        if (change) ShapeOffset(&sh[0], -60, 0);
+        else screen.sel.left = 110;
+        ShapeUpdate(&sh[0]);
+        draw(g_pad[0]);
+        EffectReset();
+        draw(g_pad[1]);
+        CHECK(!memcmp(g_pad[0], g_pad[1], sizeof(g_pad[0])));
+        screen.sel.left = 0;
+        draw(g_pad[0]);
+    }
+    for (Shape& x : sh) ShapeFree(&x);
+    EffectReset();
+}
+
+// A shape that cannot be drawn stops the export: the picture could show what a mosaic was meant to hide.
+static void TestRenderStops()
+{
+    Image img;
+    CHECK(ImageAlloc(&img, 60, 40));
+    Shape s = MakeRect(5, 5, 50, 30, 0xFF0000);
+    CHECK(RenderShapes(&s, 1, &img, POINT{ 0, 0 }));
+    s.tool = 99;   // no such tool
+    CHECK(!RenderShapes(&s, 1, &img, POINT{ 0, 0 }));
+    CHECK(RenderShapes(&s, 1, &img, POINT{ 500, 500 }));   // it is not in this picture
+    // Under a mosaic, too: the mosaic would not have hidden it.
+    Shape two[2] = { s, MakeRect(0, 0, 55, 35, 0) };
+    two[1].tool = TOOL_BLUR;
+    two[1].width = 12;
+    ShapeUpdate(&two[1]);
+    CHECK(!RenderShapes(two, 2, &img, POINT{ 0, 0 }));
+    // The effect fails when its source does.
+    struct Broken : TestSource {
+        bool Failed() const override { return true; }
+    } broken;
+    CHECK(!EffectGet(&broken, RECT{ 100, 50, 108, 54 }, POINT{ 0, 0 }, BLUR_MOSAIC, 4));
+    ShapeFree(&s);
+    ShapeFree(&two[1]);
+    ImageFree(&img);
+    EffectReset();
+}
+
+static wchar_t g_dir[MAX_PATH];   // an empty folder in the temp folder, for one test
+
+static void MakeDir(const wchar_t* sddl)
+{
+    wchar_t temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    wsprintfW(g_dir, L"%slitesnip_unit_%lu", temp, GetCurrentProcessId());
+    SECURITY_ATTRIBUTES sa = { sizeof(sa) };
+    if (sddl) CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr));
+    CHECK(CreateDirectoryW(g_dir, sddl ? &sa : nullptr));
+    LocalFree(sa.lpSecurityDescriptor);
+}
+
+// Deletes the folder and returns how many files were in it.
+static int DropDir()
+{
+    wchar_t p[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    int n = 0;
+    wsprintfW(p, L"%s\\*", g_dir);
+    HANDLE f = FindFirstFileW(p, &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            wsprintfW(p, L"%s\\%s", g_dir, fd.cFileName);
+            CHECK(DeleteFileW(p));
+            n++;
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    CHECK(RemoveDirectoryW(g_dir));
+    return n;
+}
+
+static bool FileIs(const wchar_t* path, const char* want)
+{
+    char got[16] = {};
+    DWORD n = 0;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    const bool ok = f != INVALID_HANDLE_VALUE && ReadFile(f, got, sizeof(got) - 1, &n, nullptr);
+    CloseHandle(f);
+    return ok && !strcmp(got, want);
+}
+
+static const wchar_t kNoNewFiles[] = L"D:(D;;0x2;;;WD)(A;;GA;;;WD)";   // a folder that only takes no new file
+
+static void TestFiles()
+{
+    NameTokens t = {};
+    wchar_t path[MAX_PATH], out[MAX_PATH];
+    // The second page cannot be read, so the write fails halfway: what a full disk does.
+    char* half = (char*)VirtualAlloc(nullptr, 0x20000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD old;
+    CHECK(half && VirtualProtect(half + 0x10000, 0x10000, PAGE_NOACCESS, &old));
+
+    MakeDir(nullptr);
+    wsprintfW(path, L"%s\\a.png", g_dir);
+    CHECK(SaveReplace(path, "one", 3) == ERROR_SUCCESS && FileIs(path, "one"));
+    CHECK(SaveReplace(path, "two", 3) == ERROR_SUCCESS && FileIs(path, "two"));
+    CHECK(SaveReplace(path, half, 0x20000) != ERROR_SUCCESS && FileIs(path, "two"));   // the old file is untouched
+    SetFileAttributesW(path, FILE_ATTRIBUTE_READONLY);
+    CHECK(SaveReplace(path, "six", 3) == ERROR_ACCESS_DENIED && FileIs(path, "two"));
+    SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+    CHECK(SaveUnique(g_dir, L"b", &t, L"png", half, 0x20000, out, MAX_PATH) != ERROR_SUCCESS);
+    CHECK(DropDir() == 1);   // no half-written or temporary file is left
+
+    // Many files: still a free name, the next number, and a gap is as good.
+    MakeDir(nullptr);
+    for (int i = 1; i <= 300; i++) {
+        wsprintfW(path, L"%s\\s%d.png", g_dir, i);
+        CHECK(SaveReplace(path, "x", 1) == ERROR_SUCCESS);
+    }
+    CHECK(SaveUnique(g_dir, L"s{n}", &t, L"png", "x", 1, out, MAX_PATH) == ERROR_SUCCESS && wcsstr(out, L"\\s301.png"));
+    wsprintfW(path, L"%s\\s4.png", g_dir);
+    DeleteFileW(path);
+    CHECK(SaveUnique(g_dir, L"s{n}", &t, L"png", "x", 1, out, MAX_PATH) == ERROR_SUCCESS && wcsstr(out, L"\\s4.png"));
+    CHECK(DropDir() == 301);
+
+    MakeDir(kNoNewFiles);
+    CHECK(SaveUnique(g_dir, L"s", &t, L"png", "x", 1, out, MAX_PATH) == ERROR_ACCESS_DENIED);
+    wsprintfW(path, L"%s\\a.png", g_dir);
+    CHECK(SaveReplace(path, "x", 1) == ERROR_ACCESS_DENIED);
+    CHECK(DropDir() == 0);
+    VirtualFree(half, 0, MEM_RELEASE);
+}
+
+static FinishResult g_result;
+static int g_finished;
+
+static void OnFinished(const FinishResult& r)
+{
+    g_result = r;
+    g_finished++;
+}
+
+static HANDLE g_held, g_letGo;
+
+static DWORD WINAPI HoldClipboard(void*)
+{
+    CHECK(OpenClipboard(nullptr));
+    SetEvent(g_held);
+    WaitForSingleObject(g_letGo, INFINITE);
+    CloseClipboard();
+    return 0;
+}
+
+// The end of a capture, on the clipboard of a window station of our own (main).
+static void TestFinish()
+{
+    static Settings s;
+    SettingsDefaults(&s);
+    s.showToast = false;
+    NameTokens t = {};
+    t.time.wYear = 2026;
+    auto finish = [&](bool save) {
+        Image img;
+        CHECK(ImageAlloc(&img, 64, 32));
+        for (int i = 0; i < 64 * 32; i++) img.px[i] = 0xFF123456;
+        g_finished = 0;
+        FinishStart(&img, &s, save, nullptr, t, OnFinished);
+    };
+    const UINT png = RegisterClipboardFormatW(L"PNG");
+    auto pasted = [&] {   // the PNG on the clipboard is the picture
+        UINT w = 0, h = 0;
+        DWORD px = 0;
+        CHECK(OpenClipboard(nullptr));
+        HANDLE mem = GetClipboardData(png);
+        EncodedImage e = { mem, mem ? GlobalSize(mem) : 0 };
+        const bool ok = mem && DecodeSize(&e, &w, &h, &px) && w == 64 && h == 32 && (px & 0xFFFFFF) == 0x123456;
+        CloseClipboard();
+        return ok;
+    };
+
+    MakeDir(nullptr);
+    lstrcpyW(s.folder, g_dir);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    finish(false);
+    CHECK(IsClipboardFormatAvailable(CF_DIBV5) && IsClipboardFormatAvailable(png) && !g_finished);
+    CHECK(pasted());   // somebody who pastes at once gets the PNG as well
+    FinishWait();
+    CHECK(g_finished == 1 && g_result.clip == CLIP_OK && !g_result.saved && g_result.error == S_OK && !g_result.path[0]);
+    finish(true);
+    FinishWait();
+    CHECK(g_result.clip == CLIP_OK && g_result.saved && !g_result.rescued && wcsstr(g_result.path, L"LiteSnip_2026"));
+    CHECK(pasted());   // after its owner window is gone
+    finish(false);
+    CHECK(OpenClipboard(nullptr) && EmptyClipboard() && CloseClipboard());   // something else was copied meanwhile
+    FinishWait();
+    CHECK(g_result.clip == CLIP_OK && !IsClipboardFormatAvailable(png));
+    CHECK(DropDir() == 1);
+
+    // Another program holds the clipboard: the picture goes to the folder instead.
+    MakeDir(nullptr);
+    g_held = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_letGo = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE thread = CreateThread(nullptr, 0, HoldClipboard, nullptr, 0, nullptr);
+    WaitForSingleObject(g_held, INFINITE);
+    finish(false);
+    SetEvent(g_letGo);
+    FinishWait();
+    CHECK(g_result.clip == CLIP_BUSY && g_result.saved && g_result.rescued);
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    CHECK(DropDir() == 1);
+
+    // A folder that takes no files: copied, and the result says that it was not saved.
+    MakeDir(kNoNewFiles);
+    finish(true);
+    FinishWait();
+    CHECK(g_result.clip == CLIP_OK && !g_result.saved && g_result.error == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED));
+    CHECK(!lstrcmpW(g_result.path, g_dir));
+    CHECK(DropDir() == 0);
+    CoUninitialize();
+}
+
+// The hotkey pressed twice: the second capture process gets no lock and leaves.
+static void TestCaptureLock()
+{
+    HANDLE a = CaptureLock();
+    if (!a) {
+        printf("a capture is open: lock not tested\n");
+        return;
+    }
+    CHECK(!CaptureLock());
+    CHECK(!CaptureLock());
+    CaptureUnlock(a);
+    a = CaptureLock();   // at once, although the first process may still be saving
+    CHECK(a);
+    CaptureUnlock(a);
+}
+
+static WORD ToHalf(float f)
+{
+    unsigned u;
+    f *= 0x1p-112f;
+    memcpy(&u, &f, 4);
+    return (WORD)((u + 0x1000) >> 13);
+}
+
+static void TestHdr()
+{
+    // Everything an SDR program shows keeps its exact color, however bright the monitor shows SDR white.
+    for (float white : { 1.0f, 2.5f, 6.0f }) {
+        WORD in[256 * 4];
+        DWORD out[256];
+        for (int v = 0; v < 256; v++) {
+            const float s = v / 255.0f, linear = s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+            for (int k = 0; k < 3; k++) in[4 * v + k] = ToHalf(linear * white);
+            in[4 * v + 3] = ToHalf(1);
+        }
+        HdrToSdr(in, 256, white, out);
+        bool exact = true;
+        for (int v = 0; v < 256; v++) exact = exact && (out[v] & 0xFFFFFF) == (DWORD)(v * 0x010101);
+        CHECK(exact);
+    }
+    // A bright film: the lights stay apart, white makes room for them, dark parts do not change.
+    WORD film[100 * 4];
+    DWORD out[100];
+    for (int i = 0; i < 100; i++)
+        for (int k = 0; k < 3; k++) film[4 * i + k] = ToHalf(i < 50 ? 0.2f : i < 60 ? 1.0f : i < 80 ? 2.0f : 8.0f);
+    HdrToSdr(film, 100, 1.0f, out);
+    const DWORD dark = out[0] & 255, paper = out[55] & 255, light = out[70] & 255, sun = out[90] & 255;
+    CHECK(dark == 124 && paper > 224 && paper < light && light < sun && sun == 255);
+}
+
 int main()
 {
+    // The clipboard tests must not touch the clipboard of the person who builds: every window station has its own.
+    HWINSTA station = CreateWindowStationW(nullptr, 0, WINSTA_ALL_ACCESS, nullptr);
+    CHECK(station && SetProcessWindowStation(station));
+    HDESK desk = station ? CreateDesktopW(L"litesnip_tests", nullptr, nullptr, 0, GENERIC_ALL, nullptr) : nullptr;
+    CHECK(desk && SetThreadDesktop(desk));
+    if (g_failures) return g_failures;
     TestIniRead();
     TestIniUtf8();
     TestIniWrite();
     TestIniFileRoundTrip();
-    TestSettingsDefaultFile();
+    TestSettingsAgree();
+    TestLook();
     TestSettingsEmpty();
     TestSettingsInvalid();
     TestHotkeys();
@@ -730,12 +1558,24 @@ int main()
     TestColors();
     TestPrefix();
     TestEffects();
+    TestMosaicHides();
     TestCanvas();
     TestCanvasMasks();
     TestSnap();
+    TestPolygon();
+    TestMarks();
+    TestPenTail();
+    TestText();
+    TestTextEdit();
     TestDocUndo();
     TestRenderShapes();
     TestBlurOverShapes();
+    TestBlurOverBlur();
+    TestRenderStops();
+    TestFiles();
+    TestFinish();
+    TestCaptureLock();
+    TestHdr();
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures;
 }

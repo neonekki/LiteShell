@@ -2,7 +2,6 @@
 #include <shobjidl.h>
 #include "common/log.h"
 #include "common/paths.h"
-#include "common/protocol.h"
 #include "core/export.h"
 
 static const COMDLG_FILTERSPEC kTypes[] = {
@@ -36,17 +35,6 @@ static int FormatForPath(const wchar_t* path)
     return -1;
 }
 
-static DWORD WriteWhole(const wchar_t* path, const void* p, DWORD size)
-{
-    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return GetLastError();
-    DWORD written = 0, err = ERROR_SUCCESS;
-    if (!WriteFile(f, p, size, &written, nullptr) || written != size) err = GetLastError() ? GetLastError() : ERROR_WRITE_FAULT;
-    if (!CloseHandle(f) && err == ERROR_SUCCESS) err = GetLastError();
-    if (err != ERROR_SUCCESS) DeleteFileW(path);   // no half-written image left behind
-    return err;
-}
-
 static void SetStartFolder(IFileSaveDialog* d, const wchar_t* folder)
 {
     if (!folder[0]) return;
@@ -58,13 +46,13 @@ static void SetStartFolder(IFileSaveDialog* d, const wchar_t* folder)
 }
 
 SaveAsResult SaveAsDialog(HWND owner, const Settings& s, const Image& img, const NameTokens& tokens,
-                          wchar_t folder[MAX_PATH], wchar_t outPath[MAX_PATH], EncodedImage* png)
+                          wchar_t folder[MAX_PATH], wchar_t outPath[MAX_PATH])
 {
     outPath[0] = 0;
     IFileSaveDialog* d = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d));
     if (FAILED(hr)) {
-        NotifyUser(LITESNIP_NOTIFY_ERROR, L"Save As could not open the file dialog (0x%08lX).", (unsigned long)hr);
+        NotifyUser(L"Could not open Save as", L"Windows' file dialog did not start (0x%08lX).", (unsigned long)hr);
         return SAVEAS_FAILED;
     }
     wchar_t name[MAX_PATH];
@@ -77,7 +65,7 @@ SaveAsResult SaveAsDialog(HWND owner, const Settings& s, const Image& img, const
     DWORD opts = 0;
     d->GetOptions(&opts);
     d->SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOREADONLYRETURN);
-    d->SetTitle(L"Save screenshot as");
+    d->SetTitle(L"Save as");
     d->SetFileTypes(ARRAYSIZE(kTypes), kTypes);
     d->SetFileTypeIndex(TypeForFormat(s.format));
     d->SetDefaultExtension(s.format == FORMAT_JPG ? L"jpg" : s.format == FORMAT_BMP ? L"bmp" : L"png");
@@ -93,12 +81,13 @@ SaveAsResult SaveAsDialog(HWND owner, const Settings& s, const Image& img, const
     PWSTR path = nullptr;
     if (SUCCEEDED(hr)) hr = d->GetResult(&item);
     if (SUCCEEDED(hr)) hr = item->GetDisplayName(SIGDN_FILESYSPATH, &path);
+    if (SUCCEEDED(hr) && lstrlenW(path) >= MAX_PATH) hr = HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
     UINT type = 1;
     d->GetFileTypeIndex(&type);
     if (item) item->Release();
     d->Release();
     if (FAILED(hr) || !path) {
-        NotifyUser(LITESNIP_NOTIFY_ERROR, L"Screenshot not saved: the file dialog failed (0x%08lX).", (unsigned long)hr);
+        NotifyUser(L"Screenshot not saved", L"Windows' file dialog failed (0x%08lX).", (unsigned long)hr);
         if (path) CoTaskMemFree(path);
         return SAVEAS_FAILED;
     }
@@ -110,16 +99,15 @@ SaveAsResult SaveAsDialog(HWND owner, const Settings& s, const Image& img, const
     EncodedImage bytes = {};
     hr = EncodeImage(&img, format, s.jpegQuality, &bytes);
     if (FAILED(hr)) {
-        NotifyUser(LITESNIP_NOTIFY_ERROR, L"Screenshot not saved: encoding failed (0x%08lX).", (unsigned long)hr);
+        NotifyUser(L"Screenshot not saved", L"The picture could not be made (0x%08lX).", (unsigned long)hr);
         return SAVEAS_FAILED;
     }
     const void* p = GlobalLock(bytes.mem);
-    DWORD err = p ? WriteWhole(outPath, p, (DWORD)bytes.size) : ERROR_NOT_ENOUGH_MEMORY;
+    DWORD err = p ? SaveReplace(outPath, p, bytes.size) : ERROR_NOT_ENOUGH_MEMORY;
     if (p) GlobalUnlock(bytes.mem);
-    if (err == ERROR_SUCCESS && format == FORMAT_PNG) *png = bytes;
-    else EncodedFree(&bytes);
+    EncodedFree(&bytes);
     if (err != ERROR_SUCCESS) {
-        NotifyUser(LITESNIP_NOTIFY_ERROR, L"Screenshot not saved to %s (error %lu).", outPath, err);
+        NotifyUser(L"Screenshot not saved", L"%s\n%s", outPath, ErrorText(err));
         return SAVEAS_FAILED;
     }
     // The folder part, for save_as_remember_last_folder.

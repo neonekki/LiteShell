@@ -1,6 +1,6 @@
 # Building LiteSnip
 
-The root `build.cmd` builds the whole suite and is the normal way. This page is for LiteSnip and Lited alone.
+The root `build.cmd` builds and tests the whole suite and is the normal way. This page is for LiteSnip and Lited alone.
 
 ```powershell
 apps\litesnip\build.cmd C:\b\litesnip
@@ -28,4 +28,6 @@ Run the suite from `out\LiteShell`: Lited starts `LiteSnip\LiteShell.exe` beside
 | `/W4 /permissive- /utf-8` | Warnings, standard conformance, UTF-8 sources |
 | `/GS` (default, kept) | Stack buffer checks, a few bytes per function |
 
-The manifests set per-monitor DPI awareness v2, `asInvoker`, and Windows 10 and 11 compatibility. The version is `project(LiteSnip VERSION ...)` in `CMakeLists.txt`.
+The manifests set per-monitor DPI awareness v2 and `asInvoker`. The version is the suite's, from `installer/version.h`.
+
+WIC, Direct3D, DXGI and DirectWrite are delay-loaded into `LiteSnip.exe`: each costs time and memory that most of a capture does not need.

@@ -1,6 +1,7 @@
 #include "core/export.h"
 #include <wincodec.h>
 #include <ocidl.h>
+#include <math.h>
 #include "common/settings.h"
 #include "core/filename.h"
 
@@ -22,7 +23,7 @@ static HRESULT SetJpegQuality(IPropertyBag2* props, int quality)
     return props->Write(1, &opt, &v);
 }
 
-HRESULT EncodeImage(const Image* img, int format, int jpegQuality, EncodedImage* out)
+static HRESULT Encode(const Image* img, int format, int jpegQuality, bool alpha, EncodedImage* out)
 {
     out->mem = nullptr;
     out->size = 0;
@@ -36,12 +37,12 @@ HRESULT EncodeImage(const Image* img, int format, int jpegQuality, EncodedImage*
     const GUID& container = format == FORMAT_JPG ? GUID_ContainerFormatJpeg
                           : format == FORMAT_BMP ? GUID_ContainerFormatBmp : GUID_ContainerFormatPng;
     // 24-bit output for every format: the screen has no alpha, and all three encoders take it.
-    WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
+    WICPixelFormatGUID pf = alpha ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR;
     STATSTG st = {};
 
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f));
     if (SUCCEEDED(hr))
-        hr = f->CreateBitmapFromMemory((UINT)img->w, (UINT)img->h, GUID_WICPixelFormat32bppBGR, (UINT)img->w * 4,
+        hr = f->CreateBitmapFromMemory((UINT)img->w, (UINT)img->h, alpha ? pf : GUID_WICPixelFormat32bppBGR, (UINT)img->w * 4,
                                        (UINT)img->w * 4 * (UINT)img->h, (BYTE*)img->px, &bmp);
     if (SUCCEEDED(hr)) hr = CreateStreamOnHGlobal(nullptr, FALSE, &stream);
     if (SUCCEEDED(hr)) hr = f->CreateEncoder(container, nullptr, &enc);
@@ -71,6 +72,41 @@ HRESULT EncodeImage(const Image* img, int format, int jpegQuality, EncodedImage*
     Release(enc);
     Release(stream);   // fDeleteOnRelease is FALSE: the HGLOBAL survives
     Release(conv);
+    Release(bmp);
+    Release(f);
+    return hr;
+}
+
+HRESULT EncodeImage(const Image* img, int format, int jpegQuality, EncodedImage* out)
+{
+    return Encode(img, format, jpegQuality, false, out);
+}
+
+HRESULT EncodeThumb(const Image* img, int w, int h, EncodedImage* out)
+{
+    const double scale = fmin(fmin((double)w / img->w, (double)h / img->h), 2.0);
+    const int tw = (int)fmax(img->w * scale, 1.0), th = (int)fmax(img->h * scale, 1.0);
+    IWICImagingFactory* f = nullptr;
+    IWICBitmap* bmp = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    Image thumb = {};
+    HRESULT hr = ImageAlloc(&thumb, w, h) ? S_OK : E_OUTOFMEMORY;
+    if (SUCCEEDED(hr)) hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f));
+    if (SUCCEEDED(hr))
+        hr = f->CreateBitmapFromMemory((UINT)img->w, (UINT)img->h, GUID_WICPixelFormat32bppBGR, (UINT)img->w * 4,
+                                       (UINT)img->w * 4 * (UINT)img->h, (BYTE*)img->px, &bmp);
+    if (SUCCEEDED(hr)) hr = f->CreateBitmapScaler(&scaler);
+    if (SUCCEEDED(hr)) hr = scaler->Initialize(bmp, (UINT)tw, (UINT)th, WICBitmapInterpolationModeFant);
+    if (SUCCEEDED(hr)) {
+        const int left = (w - tw) / 2, top = (h - th) / 2;
+        DWORD* at = thumb.px + (SIZE_T)top * w + left;
+        hr = scaler->CopyPixels(nullptr, (UINT)w * 4, (UINT)((SIZE_T)w * (h - top) - left) * 4, (BYTE*)at);
+        for (int y = 0; y < th; y++)
+            for (int x = 0; x < tw; x++) at[(SIZE_T)y * w + x] |= 0xFF000000;
+    }
+    if (SUCCEEDED(hr)) hr = Encode(&thumb, FORMAT_PNG, 0, true, out);
+    ImageFree(&thumb);
+    Release(scaler);
     Release(bmp);
     Release(f);
     return hr;
@@ -128,83 +164,109 @@ static HGLOBAL MakeDibV5(const Image* img)
     return h;
 }
 
-ClipResult ClipboardPutImage(HWND owner, const Image* img, int formats, const EncodedImage* png)
+// Another program can hold the clipboard open for a moment. Tries for about half a second.
+bool ClipboardOpen(HWND owner)
 {
-    HGLOBAL hPng = nullptr, hDib = nullptr;
-    if (formats & CLIP_PNG) {
-        EncodedImage own = {};
-        if (png && png->mem) {
-            hPng = CopyGlobal(png);
-        } else if (SUCCEEDED(EncodeImage(img, FORMAT_PNG, 0, &own))) {
-            hPng = own.mem;
-        }
+    for (int i = 0; i < 25; i++) {
+        if (OpenClipboard(owner)) return true;
+        Sleep(20);
     }
-    if (formats & CLIP_DIB) hDib = MakeDibV5(img);
-    if (!hPng && !hDib) return CLIP_FAILED;   // one format is enough to paste
+    return false;
+}
 
-    // Another program can hold the clipboard open for a moment. Retry for about half a second.
-    bool open = false;
-    for (int i = 0; i < 25 && !(open = OpenClipboard(owner) != FALSE); i++) Sleep(20);
-    if (!open) {
-        if (hPng) GlobalFree(hPng);
-        if (hDib) GlobalFree(hDib);
+ClipResult ClipboardPutImage(HWND owner, const Image* img, int formats)
+{
+    HGLOBAL dib = formats & CLIP_DIB ? MakeDibV5(img) : nullptr;
+    if ((formats & CLIP_DIB) && !dib) return CLIP_FAILED;
+    if (!ClipboardOpen(owner)) {
+        if (dib) GlobalFree(dib);
         return CLIP_BUSY;
     }
-    EmptyClipboard();
-    bool ok = false;
-    if (hPng) {
-        UINT cf = RegisterClipboardFormatW(L"PNG");
-        if (cf && SetClipboardData(cf, hPng)) {
-            hPng = nullptr;   // the clipboard owns it now
-            ok = true;
-        }
+    bool ok = EmptyClipboard() != FALSE;
+    if (ok && (formats & CLIP_PNG)) {
+        SetLastError(ERROR_SUCCESS);
+        SetClipboardData(RegisterClipboardFormatW(L"PNG"), nullptr);   // returns null for a promise, so the error tells
+        ok = GetLastError() == ERROR_SUCCESS;
     }
-    if (hDib && SetClipboardData(CF_DIBV5, hDib)) {
-        hDib = nullptr;
-        ok = true;
+    if (ok && dib) {
+        ok = SetClipboardData(CF_DIBV5, dib) != nullptr;
+        if (ok) dib = nullptr;   // the clipboard owns it now
     }
     CloseClipboard();
-    if (hPng) GlobalFree(hPng);
-    if (hDib) GlobalFree(hDib);
+    if (dib) GlobalFree(dib);
     return ok ? CLIP_OK : CLIP_FAILED;
+}
+
+bool ClipboardGivePng(const EncodedImage* png)
+{
+    HGLOBAL h = png->mem ? CopyGlobal(png) : nullptr;
+    if (h && SetClipboardData(RegisterClipboardFormatW(L"PNG"), h)) return true;
+    if (h) GlobalFree(h);
+    return false;
 }
 
 // ---- files ----
 
-static bool BuildPath(wchar_t* out, int cch, const wchar_t* dir, const wchar_t* name, int suffix, const wchar_t* ext)
+static DWORD WriteAll(HANDLE f, const void* bytes, SIZE_T size)
 {
-    wchar_t sfx[16] = L"";
-    if (suffix > 1) wsprintfW(sfx, L"_%d", suffix);
-    if (lstrlenW(dir) + 1 + lstrlenW(name) + lstrlenW(sfx) + 1 + lstrlenW(ext) >= cch) return false;
-    wsprintfW(out, L"%s\\%s%s.%s", dir, name, sfx, ext);
-    return true;
+    DWORD written = 0;
+    if (WriteFile(f, bytes, (DWORD)size, &written, nullptr)) return written == size ? ERROR_SUCCESS : ERROR_DISK_FULL;
+    return GetLastError();
+}
+
+DWORD SaveReplace(const wchar_t* path, const void* bytes, SIZE_T size)
+{
+    wchar_t dir[MAX_PATH], temp[MAX_PATH];
+    lstrcpynW(dir, path, MAX_PATH);
+    wchar_t* slash = nullptr;
+    for (wchar_t* p = dir; *p; p++)
+        if (*p == L'\\' || *p == L'/') slash = p;
+    if (!slash) return ERROR_BAD_PATHNAME;
+    slash[1] = 0;
+    if (!GetTempFileNameW(dir, L"snp", 0, temp)) return GetLastError();
+    HANDLE f = CreateFileW(temp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD err = f == INVALID_HANDLE_VALUE ? GetLastError() : WriteAll(f, bytes, size);
+    if (f != INVALID_HANDLE_VALUE && !CloseHandle(f) && !err) err = GetLastError();
+    if (!err && !MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING)) err = GetLastError();
+    if (err) DeleteFileW(temp);
+    return err;
 }
 
 DWORD SaveUnique(const wchar_t* dir, const wchar_t* pattern, const NameTokens* tokens,
                  const wchar_t* ext, const void* bytes, SIZE_T size, wchar_t* outPath, int cch)
 {
-    bool counter = PatternHasCounter(pattern);
+    const bool counter = PatternHasCounter(pattern);
     wchar_t name[MAX_PATH];
-    DWORD err = ERROR_FILE_EXISTS;
-    for (int k = 1; k <= 9999; k++) {
+    auto build = [&](int k) {
         // With {n} the counter lives in the name; without it, _k is appended.
-        if (!ExpandPattern(pattern, tokens, counter ? k : 1, name, MAX_PATH)) return ERROR_FILENAME_EXCED_RANGE;
-        if (!BuildPath(outPath, cch, dir, name, counter ? 1 : k, ext)) return ERROR_FILENAME_EXCED_RANGE;
-        HANDLE h = CreateFileW(outPath, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            err = GetLastError();
-            if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) continue;
+        wchar_t sfx[16] = L"";
+        if (!counter && k > 1) wsprintfW(sfx, L"_%d", k);
+        if (!ExpandPattern(pattern, tokens, counter ? k : 1, name, MAX_PATH)) return false;
+        if (lstrlenW(dir) + 1 + lstrlenW(name) + lstrlenW(sfx) + 1 + lstrlenW(ext) >= cch) return false;
+        wsprintfW(outPath, L"%s\\%s%s.%s", dir, name, sfx, ext);
+        return true;
+    };
+    auto taken = [&](int k) { return build(k) && GetFileAttributesW(outPath) != INVALID_FILE_ATTRIBUTES; };
+    // Doubling finds a free number and halving a free one right after a taken one: 30 looks for 10,000 files.
+    int free = 1;
+    while (free < 1 << 29 && taken(free)) free *= 2;
+    for (int below = free / 2; free - below > 1;) {
+        const int k = below + (free - below) / 2;
+        if (taken(k)) below = k;
+        else free = k;
+    }
+    for (int k = free; k < free + 100; k++) {
+        if (!build(k)) return ERROR_FILENAME_EXCED_RANGE;
+        HANDLE f = CreateFileW(outPath, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) continue;   // another program was faster
             return err;
         }
-        DWORD written = 0;
-        BOOL ok = WriteFile(h, bytes, (DWORD)size, &written, nullptr) && written == size;
-        err = ok ? ERROR_SUCCESS : GetLastError();
-        CloseHandle(h);
-        if (!ok) {
-            DeleteFileW(outPath);
-            if (err == ERROR_SUCCESS) err = ERROR_WRITE_FAULT;
-        }
+        DWORD err = WriteAll(f, bytes, size);
+        if (!CloseHandle(f) && !err) err = GetLastError();
+        if (err) DeleteFileW(outPath);
         return err;
     }
-    return err;
+    return ERROR_FILE_EXISTS;
 }

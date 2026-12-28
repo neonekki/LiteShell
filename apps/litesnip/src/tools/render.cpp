@@ -17,20 +17,29 @@ public:
     const PixelSource* base;
     const Shape* shapes;
     int count;
+    RECT area;
     unsigned long long rev;
+    mutable bool failed = false;
 
-    // area: the blur's bounds. The revision covers the shapes that touch it.
-    LayeredSource(const PixelSource* b, const Shape* s, int n, const RECT& area) : base(b), shapes(s), count(n)
+    // a: the blur's bounds. The shapes are drawn only there. The revision covers those that touch it, and through a
+    // blur below also those that touch that one, and how the selection cuts it.
+    LayeredSource(const PixelSource* b, const Shape* s, int n, const RECT& a) : base(b), shapes(s), count(n), area(a)
     {
         unsigned long long h = 14695981039346656037ULL;
         unsigned long long br = base->Revision();
         h = Mix(h, &base, sizeof(base));
         h = Mix(h, &br, sizeof(br));
         h = Mix(h, &count, sizeof(count));
-        for (int i = 0; i < count; i++) {
+        RECT reach = area;
+        for (int i = count - 1; i >= 0; i--) {
             const Shape& sh = shapes[i];
             RECT t;
-            if (!IntersectRect(&t, &sh.bounds, &area)) continue;
+            if (!IntersectRect(&t, &sh.bounds, &reach)) continue;
+            if (sh.tool == TOOL_BLUR) {
+                UnionRect(&reach, &reach, &sh.bounds);
+                t = base->Bounds();
+                h = Mix(h, &t, sizeof(t));
+            }
             h = Mix(h, &i, sizeof(i));
             h = Mix(h, &sh.tool, sizeof(sh.tool));
             h = Mix(h, &sh.color, sizeof(sh.color));
@@ -54,46 +63,28 @@ public:
     {
         base->Read(r, out);
         bool any = false;
-        RECT t;
-        for (int i = 0; i < count && !any; i++) any = IntersectRect(&t, &shapes[i].bounds, &r) != FALSE;
+        RECT t, in;
+        if (!IntersectRect(&in, &r, &area)) return;
+        for (int i = 0; i < count && !any; i++) any = IntersectRect(&t, &shapes[i].bounds, &in) != FALSE;
         if (!any) return;
-        int w = r.right - r.left, h = r.bottom - r.top;
-        SIZE_T n = (SIZE_T)w * h;
-        HDC dc = CreateCompatibleDC(nullptr);
-        BITMAPINFO bi = {};
-        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-        bi.bmiHeader.biWidth = w;
-        bi.bmiHeader.biHeight = -h;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        void* bits = nullptr;
-        HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+        const int w = r.right - r.left;
+        const SIZE_T n = (SIZE_T)w * (r.bottom - r.top);
         BYTE* mask = n <= 0x7FFFFFFF ? (BYTE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, n) : nullptr;
-        bool drawn = false;
-        if (bmp && mask) {
-            HGDIOBJ old = SelectObject(dc, bmp);
-            CopyMemory(bits, out, n * sizeof(DWORD));
-            SetViewportOrgEx(dc, -r.left, -r.top, nullptr);
-            Canvas c;
-            if (CanvasInit(&c, (DWORD*)bits, w, r.left, r.top, r, dc, mask, (int)n)) {
-                c.source = base;
-                DrawShapes(shapes, count, &c);
-                GdiFlush();
-                CopyMemory(out, bits, n * sizeof(DWORD));
-                drawn = true;
-            }
-            SelectObject(dc, old);
+        Canvas c;
+        bool drawn = mask && CanvasInit(&c, out, w, r.left, r.top, r, nullptr, mask, (int)n) && CanvasClip(&c, in);
+        if (drawn) {
+            c.source = base;
+            DrawShapes(shapes, count, &c);
+            drawn = !c.failed;
         }
-        // Out of memory: grey, so what the blur should hide does not show sharp.
-        if (!drawn)
-            for (SIZE_T i = 0; i < n; i++) out[i] = 0x808080;
-        if (bmp) DeleteObject(bmp);
-        if (dc) DeleteDC(dc);
+        failed = failed || !drawn;
         if (mask) HeapFree(GetProcessHeap(), 0, mask);
     }
 
     RECT Bounds() const override { return base->Bounds(); }
     unsigned long long Revision() const override { return rev; }
+    const void* Identity() const override { return base->Identity(); }
+    bool Failed() const override { return failed || base->Failed(); }
 };
 
 }   // namespace
@@ -101,7 +92,10 @@ public:
 void DrawShapeOver(const Shape* s, const Shape* below, int count, Canvas* c)
 {
     const ITool* tool = ToolById(s->tool);
-    if (!tool) return;
+    if (!tool) {
+        c->failed = true;
+        return;
+    }
     if (s->tool != TOOL_BLUR || !c->source || count <= 0) {
         tool->Draw(s, c);
         return;
@@ -149,33 +143,18 @@ bool RenderShapes(const Shape* shapes, int count, Image* img, POINT origin)
 {
     if (count <= 0) return true;
     int w = img->w;
-    HDC dc = CreateCompatibleDC(nullptr);
-    if (!dc) return false;
-    BITMAPINFO bi = {};
-    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -kRows;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    void* bits = nullptr;
-    HBITMAP band = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    int maskCap = w * kRows;
+    const int maskCap = w * kRows;
     BYTE* mask = (BYTE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, maskCap);
-    if (!band || !mask) {
-        if (band) DeleteObject(band);
-        if (mask) HeapFree(GetProcessHeap(), 0, mask);
-        DeleteDC(dc);
-        return false;
-    }
-    HGDIOBJ old = SelectObject(dc, band);
-    DWORD* px = (DWORD*)bits;
+    if (!mask) return false;
 
     CopySource src = {};
     SetRect(&src.image, origin.x, origin.y, origin.x + w, origin.y + img->h);
     for (int i = 0; i < count; i++) {
         RECT t;
-        if (shapes[i].tool == TOOL_BLUR && IntersectRect(&t, &shapes[i].bounds, &src.image))
-            UnionRect(&src.rc, &src.rc, &t);
+        if (shapes[i].tool != TOOL_BLUR || !IntersectRect(&t, &shapes[i].bounds, &src.image)) continue;
+        InflateRect(&t, kMosaicMargin, kMosaicMargin);
+        IntersectRect(&t, &t, &src.image);
+        UnionRect(&src.rc, &src.rc, &t);
     }
     bool ok = true;
     if (!IsRectEmpty(&src.rc)) {
@@ -187,10 +166,10 @@ bool RenderShapes(const Shape* shapes, int count, Image* img, POINT origin)
                            img->px + (SIZE_T)(src.rc.top - origin.y + y) * w + (src.rc.left - origin.x),
                            (SIZE_T)cw * sizeof(DWORD));
         } else {
-            ok = false;   // blur shapes are drawn as grey boxes; nothing under them shows
+            ok = false;
         }
     }
-    for (int top = 0; top < img->h; top += kRows) {
+    for (int top = 0; ok && top < img->h; top += kRows) {
         int rows = img->h - top < kRows ? img->h - top : kRows;
         RECT clip = { origin.x, origin.y + top, origin.x + w, origin.y + top + rows };
         bool any = false;
@@ -199,20 +178,13 @@ bool RenderShapes(const Shape* shapes, int count, Image* img, POINT origin)
             any = IntersectRect(&t, &shapes[i].bounds, &clip) != FALSE;
         }
         if (!any) continue;
-        GdiFlush();
-        CopyMemory(px, img->px + (SIZE_T)top * w, (SIZE_T)rows * w * 4);
-        SetViewportOrgEx(dc, -clip.left, -clip.top, nullptr);
         Canvas c;
-        CanvasInit(&c, px, w, clip.left, clip.top, clip, dc, mask, maskCap);
+        ok = CanvasInit(&c, img->px + (SIZE_T)top * w, w, clip.left, clip.top, clip, nullptr, mask, maskCap);
+        if (!ok) break;
         c.source = src.px ? &src : nullptr;
         DrawShapes(shapes, count, &c);
-        GdiFlush();
-        DWORD* dst = img->px + (SIZE_T)top * w;
-        for (int i = 0; i < rows * w; i++) dst[i] = px[i] | 0xFF000000;   // GDI text clears alpha
+        ok = !c.failed;
     }
-    SelectObject(dc, old);
-    DeleteObject(band);
-    DeleteDC(dc);
     HeapFree(GetProcessHeap(), 0, mask);
     if (src.px) HeapFree(GetProcessHeap(), 0, src.px);
     EffectReset();

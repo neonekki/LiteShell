@@ -45,9 +45,10 @@ add_library(litesnip_common STATIC
     src/common/hotkey_spec.cpp
     src/common/paths.cpp
     src/common/log.cpp
+    src/common/notify.cpp
 )
 target_include_directories(litesnip_common PUBLIC src ${GEN_DIR} ${LITELIB_DIR})
-target_link_libraries(litesnip_common PUBLIC shell32 ole32 advapi32)
+target_link_libraries(litesnip_common PUBLIC shell32 ole32 advapi32 shlwapi runtimeobject)
 
 # Lited.exe, the LiteShell supervisor: one tray icon, the capture hotkey, LiteStart as a child,
 # LiteBar re-applied after Explorer restarts.
@@ -76,9 +77,11 @@ add_library(litesnip_core STATIC
     src/core/capture.cpp
     src/core/export.cpp
     src/core/filename.cpp
+    src/core/finish.cpp
+    src/core/hdr.cpp
     src/core/winlist.cpp
 )
-target_link_libraries(litesnip_core PUBLIC litesnip_common gdi32 user32 ole32 oleaut32 windowscodecs shcore dwmapi)
+target_link_libraries(litesnip_core PUBLIC litesnip_common gdi32 user32 ole32 oleaut32 windowscodecs shcore dwmapi d3d11 dxgi)
 
 # Annotation: the canvas, the shapes, the tools and their registry, the document with undo.
 add_library(litesnip_tools STATIC
@@ -91,24 +94,24 @@ add_library(litesnip_tools STATIC
     src/tools/rect.cpp
     src/tools/arrow.cpp
     src/tools/text.cpp
+    src/tools/textedit.cpp
     src/tools/blur.cpp
     src/tools/effect.cpp
 )
-target_link_libraries(litesnip_tools PUBLIC litesnip_core)
+target_link_libraries(litesnip_tools PUBLIC litesnip_core dwrite)
 
 # Speed over size for the per-pixel loops only.
-set_source_files_properties(src/core/capture.cpp src/core/export.cpp src/tools/canvas.cpp src/tools/effect.cpp
+set_source_files_properties(src/core/capture.cpp src/core/export.cpp src/core/hdr.cpp src/tools/canvas.cpp src/tools/effect.cpp
     src/tools/render.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/O2>")
 
-# Capture process. The overlay draws with GDI. WIC is delay-loaded: it maps only when a
-# capture is encoded.
+# Capture process. Delay-loaded: WIC maps only when a capture is encoded, Direct3D only when an HDR
+# monitor is grabbed, DirectWrite with the first text.
 add_executable(LiteSnip WIN32
     src/app/main.cpp
     src/app/theme.cpp
     src/app/overlay.cpp
     src/app/modebar.cpp
     src/app/toolbar.cpp
-    src/app/toast.cpp
     src/app/saveas.cpp
     res/app.rc
     ${GEN_DIR}/LiteSnip.manifest
@@ -117,7 +120,7 @@ target_include_directories(LiteSnip PRIVATE res)
 set_source_files_properties(res/app.rc PROPERTIES OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/res/LiteShell-small.ico")
 target_link_libraries(LiteSnip PRIVATE litesnip_tools dwmapi delayimp)
-target_link_options(LiteSnip PRIVATE /DELAYLOAD:windowscodecs.dll)
+target_link_options(LiteSnip PRIVATE /DELAYLOAD:windowscodecs.dll /DELAYLOAD:d3d11.dll /DELAYLOAD:dxgi.dll /DELAYLOAD:dwrite.dll)
 
 # Unit tests (console).
 add_executable(litesnip_tests tests/unit_tests.cpp)

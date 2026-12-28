@@ -23,7 +23,7 @@ struct Shape {
     wchar_t face[LF_FACESIZE];   // text font family, empty for [annotation] font
     bool bold, italic, underline;   // text only
     bool filled;
-    int effect;         // blur tool: BLUR_PIXELATE or BLUR_GAUSSIAN; width holds the strength
+    int effect;         // blur tool: BLUR_MOSAIC or BLUR_GAUSSIAN; width holds the strength
     POINT* pts;         // meaning depends on the tool: pen path, two corners, tail and head, text anchor
     int count, cap;
     wchar_t* text;      // text tool only, zero-terminated
@@ -76,8 +76,14 @@ const ITool* ToolAt(int i);   // toolbar order
 void ToolsInit(const Settings* s);
 void ToolsShutdown();
 
-// Where the text caret goes: after the last character of a text shape.
-RECT TextCaretRect(const Shape* s);
+// Places in a text shape, as indexes into its characters. DirectWrite answers them, so they fit what is drawn.
+RECT TextCaretRect(const Shape* s, int at = -1);        // the caret before character at, -1: behind the last one
+int TextHit(const Shape* s, POINT p);                   // the place closest to p
+int TextStep(const Shape* s, int at, int dir);          // the next (1) or previous (-1) place between two characters,
+                                                        // never inside an emoji or between a letter and its accent
+
+// What a pen stroke's last Drag changed, for repainting only that.
+RECT PenTail(const Shape* s);
 
 // Shared geometry helpers for tools.
 float DistToSegment(float px, float py, float x0, float y0, float x1, float y1);
