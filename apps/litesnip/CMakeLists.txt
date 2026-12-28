@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
-project(LiteSnip VERSION 0.10.3 LANGUAGES CXX RC)
+# The suite's version without its suffix (1.0.0-beta.1 is 1.0.0 here): the manifests take only numbers.
+file(STRINGS ../../installer/version.h SUITE_VERSION REGEX "VERSION_STR")
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" SUITE_VERSION "${SUITE_VERSION}")
+project(LiteSnip VERSION ${SUITE_VERSION} LANGUAGES CXX RC)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "LiteSnip builds for x64 only.")

@@ -6,8 +6,10 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <wchar.h>
+#include "../../../../../installer/version.h"
 
-#define LITESTART_VERSION L"0.11.1"  // keep in step with LiteStart.rc
+#define LITESTART_VERSION L"" LITESHELL_VERSION_STR
+#define LITEHOOK_VERSION L"1"  // raise it only when litehook.cpp changes: setup leaves an unchanged LiteHook.dll alone
 
 inline void LiteLog(wchar_t const* who, _Printf_format_string_ wchar_t const* fmt, ...) {
   const DWORD keep = GetLastError();  // callers log GetLastError() after this
