@@ -286,6 +286,10 @@ static void Enter() {
   if (HANDLE other = GetPropW(tray, kProp)) {  // another copy already runs in this explorer
     wchar_t otherPath[MAX_PATH] = L"?";
     GetModuleFileNameW(static_cast<HMODULE>(other), otherPath, MAX_PATH);
+    if (GetPropW(tray, kSnipProp)) {
+      if (!g_snipMsg) g_snipMsg = RegisterWindowMessageW(L"LiteShell.SnipKey");
+      TellLited();
+    }
     return LOG(L"%s %s not started: explorer already runs %s%s", LITEHOOK_VERSION, path, otherPath,
                other == g_self ? L"" : L" (an older copy: restart the PC to drop it)");
   }

@@ -1,8 +1,7 @@
-// Arms the capture hotkey in the cheapest way that works:
-//   1. RegisterHotKey. Nothing runs until the keys are pressed.
-//   2. Win+Shift+S belongs to Explorer. While LiteStart has LiteHook.dll in there, the DLL hands the press over.
-//   3. Without that DLL, a WH_KEYBOARD_LL hook that swallows Win+Shift+S before Windows sees it.
-// 1 delivers WM_HOTKEY (id 1), 2 LITED_SNIP_MESSAGE, 3 WM_LITESNIP_TRIGGER, all to Lited's window.
+// Arms the capture hotkey with zero global keyboard hooks:
+//   1. RegisterHotKey. Nothing runs until the exact shortcut is pressed.
+//   2. Win+Shift+S belongs to Explorer. While LiteStart has LiteHook.dll in Explorer, the DLL forwards only Explorer's WM_HOTKEY.
+// 1 delivers WM_HOTKEY (id 1), 2 delivers LITED_SNIP_MESSAGE, both to Lited's window.
 #pragma once
 #include <windows.h>
 #include "common/hotkey_spec.h"

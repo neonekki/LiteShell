@@ -16,7 +16,7 @@ using ms = std::chrono::milliseconds;
 
 constexpr UINT WM_APP_LOADED = WM_APP + 1, WM_APP_FILES = WM_APP + 2, WM_APP_PREVIEW = WM_APP + 3, WM_APP_APPS = WM_APP + 4, WM_APP_CALL = WM_APP + 5,
                WM_APP_DONE = WM_APP + 6, WM_APP_WINDOWS = WM_APP + 7;
-enum Timer : UINT_PTR { kTimerLoad = 1, kTimerRelease, kTimerFocus, kTimerCaret, kTimerBoost, kTimerStatus, kTimerBar, kTimerTip };
+enum Timer : UINT_PTR { kTimerLoad = 1, kTimerRelease, kTimerFocus, kTimerCaret, kTimerBoost, kTimerStatus, kTimerBar, kTimerTip, kTimerTrim, kTimerTrimCheck };
 
 enum Page { Home, Find };                                             // Home: the layout's first page. Find: the search view
 constexpr unsigned kHome = 1u << Home, kFind = 1u << Find, kEvery = ~0u;  // the pages a control is on
@@ -25,6 +25,7 @@ enum class View { Root, Files, Processes };                           // what th
 // ---- drawing: gfx.cpp. Sizes in DIPs, colors 0xAARRGGBB
 enum class Align { Left, Center, Right };
 void GfxInit();     // the factories, once
+void GfxTrim();     // trims DXGI/WARP scratch buffers while keeping the device warm
 void GfxRelease();  // drops the drawing device; the next Paint makes a new one
 wuc::SpriteVisual Paint(float w, float h, Draw const& draw);  // a new w × h visual with its own surface
 void Repaint(wuc::SpriteVisual const& sprite, Draw const& draw);
@@ -337,6 +338,7 @@ void TurnPage();                         // after a change of the query or the v
 void Show(HMONITOR mon = nullptr);       // null: the cursor's
 void Hide();
 void Reset();                            // an empty search box, the first page
+void ScheduleTrim();                     // trims cold working-set pages 1 s after hidden work settles
 LRESULT CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 void LogError(wchar_t const* where);     // in a catch block: the exception goes to the log

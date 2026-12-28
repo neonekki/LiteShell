@@ -14,6 +14,7 @@ float textScale = 1;
 static com_ptr<ID2D1Factory1> g_d2d;
 static com_ptr<IDWriteFactory> g_dw;
 static com_ptr<IWICImagingFactory> g_wic;
+static com_ptr<IDXGIDevice3> g_dxgi;
 static wuc::CompositionGraphicsDevice g_device{nullptr};
 static std::map<std::tuple<int, int, bool>, com_ptr<IDWriteTextFormat>> g_formats;
 
@@ -36,7 +37,16 @@ void GfxInit() {
   g_wic = create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);
 }
 
-void GfxRelease() { g_device = nullptr; }
+void GfxTrim() {
+  if (g_dxgi) g_dxgi->Trim();
+}
+
+void GfxRelease() {
+  if (g_dxgi) g_dxgi->Trim();
+  g_dxgi = nullptr;
+  g_device = nullptr;
+  g_formats.clear();
+}
 
 static wuc::CompositionGraphicsDevice const& Device() {
   if (g_device) return g_device;
@@ -46,6 +56,7 @@ static wuc::CompositionGraphicsDevice const& Device() {
   for (auto type : {D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE})
     if (SUCCEEDED(D3D11CreateDevice(nullptr, type, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, d3d.put(), nullptr, nullptr))) break;
   if (!d3d) throw_hresult(DXGI_ERROR_UNSUPPORTED);
+  g_dxgi = d3d.try_as<IDXGIDevice3>();
   com_ptr<ID2D1Device> dev;
   check_hresult(g_d2d->CreateDevice(d3d.as<IDXGIDevice>().get(), dev.put()));
   check_hresult(g.comp.as<abi::ICompositorInterop>()->CreateGraphicsDevice(dev.get(), reinterpret_cast<abi::ICompositionGraphicsDevice**>(put_abi(g_device))));

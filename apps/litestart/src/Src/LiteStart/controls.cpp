@@ -539,6 +539,7 @@ void HideTooltip() {
   KillTimer(g.hwnd, kTimerTip);
   s_tip.pendingText.clear();
   s_tip.shownText.clear();
+  if (s_tip.target) s_tip.target.Root(nullptr);
   if (s_tip.hwnd) ShowWindow(s_tip.hwnd, SW_HIDE);
 }
 

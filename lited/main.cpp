@@ -171,9 +171,14 @@ static void ArmHotkey()
         Notify(NIIF_ERROR, LITE_PAGE_SCREENSHOTS, L"%s could not be taken from Windows (error %lu). Choose Restart in the LiteShell menu to try again.",
                g.settings.hotkeyText, err);
     } else {
+        // When LiteStart is enabled, LiteHook.dll will post LITED_SNIP_MESSAGE as soon as it hooks Explorer; don't alarm on startup.
+        if (snip && g.settings.takeoverWindowsHandler && AppsStartEnabled()) {
+            LogDebug(L"waiting for LiteHook.dll in Explorer to forward %s", g.settings.hotkeyText);
+            return;
+        }
         g.lastError = LITESNIP_ERR_HOTKEY_TAKEN;
         if (snip)
-            Notify(NIIF_WARNING, LITE_PAGE_SCREENSHOTS, L"Windows uses Win+Shift+S. Turn on \"Take Win+Shift+S from Windows\", or choose another shortcut.");
+            Notify(NIIF_WARNING, LITE_PAGE_SCREENSHOTS, L"Windows uses Win+Shift+S. Enable Start (no global key hook), or choose another shortcut.");
         else
             Notify(NIIF_WARNING, LITE_PAGE_SCREENSHOTS, L"Another program uses %s. Close it, or choose another shortcut.", g.settings.hotkeyText);
     }
@@ -827,10 +832,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     // First run for this user: the apps chosen in setup start out on (AppsSeedDefaults, defaults.ini).
     const bool firstShot = GetFileAttributesW(PathSettingsFile()) == INVALID_FILE_ATTRIBUTES;
     AppsSeedDefaults();
+    if (AppsStartEnabled() && !AppsStartLaunch(L"")) Notify(NIIF_ERROR, LITE_PAGE_SYSTEM, L"Start could not open. Installing LiteShell again repairs it.");
     LoadAndApply();
     bool shotDefault;
     if (firstShot && AppsDefault(L"litesnip", &shotDefault) && !shotDefault && g.settings.enabled) SetEnabled(false);
-    if (AppsStartEnabled() && !AppsStartLaunch(L"")) Notify(NIIF_ERROR, LITE_PAGE_SYSTEM, L"Start could not open. Installing LiteShell again repairs it.");
     if (AppsTaskbarEnabled()) AppsTaskbarRun(L"--apply");
     g.explorer = ExplorerPid();
     StatusChanged();

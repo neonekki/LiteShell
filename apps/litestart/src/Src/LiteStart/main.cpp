@@ -78,11 +78,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
   if (wcsstr(cmd, L"-stock off")) return Stock(false);  // run elevated by SetEnabled
   if (wcsstr(cmd, L"-stock defer")) return Stock(false, false);  // run by setup
   if (wcsstr(cmd, L"-stock on")) return Stock(true);
-  // Instant open: Windows slows windowless background processes (EcoQoS). The menu must answer the Win key at full speed.
+  // Instant open without preempting games: disable EcoQoS throttling while staying at NORMAL_PRIORITY_CLASS.
   PROCESS_POWER_THROTTLING_STATE eco{PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                                      PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, 0};
   SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &eco, sizeof eco);
-  SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
   const bool quit = wcsstr(cmd, L"-quit") != nullptr, hooked = wcsstr(cmd, L"-hooked") != nullptr;
   g.showOnLoad = wcsstr(cmd, L"-show") != nullptr;
   CreateMutexW(nullptr, FALSE, L"LiteStart.Instance");

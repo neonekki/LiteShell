@@ -112,7 +112,8 @@ void StartLoad() {
   g.loading = true;
   const bool full = std::exchange(g.stale, false) || g.apps.empty();  // else only run counts and recent files
   s_recentAt = RecentAt();
-  std::thread([full, old = g.apps, tasks = g.tasks, oldPlaces = g.places, oldTree = Classic() ? g.tree : std::vector<Node>{}, classic = Classic(), px = g.iconPx, hwnd = g.hwnd,
+  const bool needTree = Classic() && Lite();
+  std::thread([full, old = g.apps, tasks = g.tasks, oldPlaces = g.places, oldTree = needTree ? g.tree : std::vector<Node>{}, needTree, px = g.iconPx, hwnd = g.hwnd,
                since = g.set.since, recent = g.set.recent]() mutable {
     if (!old.empty()) {  // a reload while closed runs slowly on an efficient core; idle priority could starve it while it holds the heap's lock
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
@@ -128,7 +129,7 @@ void StartLoad() {
       loaded.reset(new Loaded{LoadApps(prev, px, since, full), recent ? LoadRecent(8, px) : std::vector<Entry>{}});
       loaded->full = full;
       loaded->usage = LoadUsage();
-      if (classic) loaded->tree = full || prevTree.empty() ? LoadPrograms(prevTree, loaded->apps, px) : std::move(prevTree);
+      if (needTree) loaded->tree = full || prevTree.empty() ? LoadPrograms(prevTree, loaded->apps, px) : std::move(prevTree);
       loaded->tasks = tasks.empty() ? LoadTasks() : std::move(tasks);  // Windows' list does not change
       loaded->places = prevPlaces.empty() ? LoadPlaces(px) : std::move(prevPlaces);
     } catch (...) {
@@ -169,6 +170,7 @@ void TakeLoaded(std::unique_ptr<Loaded> loaded) {
   if (std::exchange(g.showOnLoad, false)) Show();
   else if (placesNew && g.shown && !g.pressed) Rebuild();
   else if (g.outdated && g.shown && !g.pressed) Refresh();
+  if (!g.shown && !g.closing) ScheduleTrim();
 }
 
 // ---- off the UI thread

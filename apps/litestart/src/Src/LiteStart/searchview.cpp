@@ -87,9 +87,21 @@ wchar_t const* KindName(Kind k) {
   }
 }
 
-bool AppHasOpenWindow(std::wstring_view appName) {
+OpenWindow const* FindOpenWindowForApp(std::wstring_view appName) {
   for (auto const& w : g.windows)
-    if (!_wcsicmp(w.app.c_str(), std::wstring(appName).c_str())) return true;
+    if (w.hwnd && IsWindow(w.hwnd) && !_wcsicmp(w.app.c_str(), std::wstring(appName).c_str())) return &w;
+  return nullptr;
+}
+
+Entry const* FindAppForWindow(std::wstring_view appName) {
+  for (auto const& a : g.apps)
+    if (!_wcsicmp(a.name.c_str(), std::wstring(appName).c_str())) return &a;
+  return nullptr;
+}
+
+bool HasOpenAnother(Result const& r) {
+  if (r.kind == Kind::App) return FindOpenWindowForApp(r.name) != nullptr;
+  if (r.kind == Kind::Window) return FindAppForWindow(r.sub) != nullptr;
   return false;
 }
 
@@ -351,7 +363,7 @@ Row LiteBestRow(Result const& r) {
   row.value = KindName(r.kind);
   row.role = ROLE_SYSTEM_LISTITEM;
   row.h = std::round((g.set.compact ? 44.f : 50.f) * textScale);
-  const bool openWin = r.kind == Kind::Window || (r.kind == Kind::App && AppHasOpenWindow(r.name));
+  const bool openWin = HasOpenAnother(r);
   const std::wstring rightTag = !r.badge.empty() ? r.badge
                                 : r.kind == Kind::Setting && !r.sub.empty() ? r.sub
                                 : r.kind == Kind::App ? L""
@@ -360,7 +372,7 @@ Row LiteBestRow(Result const& r) {
                            : r.kind == Kind::File ? ShortFolder(r.target)
                            : r.kind == Kind::Run ? L"Run command"
                            : r.kind == Kind::Window ? r.sub
-                           : r.kind == Kind::App && !openWin ? L"App"
+                           : r.kind == Kind::App ? (openWin ? L"Running" : L"App")
                            : L"";
   row.key = std::format(L"lbest\n{}\n{}\n{}\n{} {} {}", int(r.kind), r.name, r.target, r.hit, r.hitLen, openWin);
   row.paint = [r, sub, rightTag, openWin, h = row.h](DC* dc, float w) {
@@ -370,14 +382,15 @@ Row LiteBestRow(Result const& r) {
 
     float right = w - 14.f;
     if (openWin) {
-      DrawKeycap(dc, L"Shift", right, mid);
-      right -= std::max(24.f, std::ceil(TextWidth(L"Shift", Type::Caption)) + 12.f) + 8.f;
+      constexpr wchar_t const* kCap = L"Shift+\x21B5";
+      DrawKeycap(dc, kCap, right, mid);
+      right -= std::max(24.f, std::ceil(TextWidth(kCap, Type::Caption)) + 12.f) + 8.f;
       const float hw = std::ceil(TextWidth(L"Open another", Type::Caption)) + 2.f;
       if (right - tx > hw + 60.f) {
         Text(dc, L"Open another", Type::Caption, {right - hw, 0, right, h}, look.c.text2, Align::Right);
         right -= hw + 10.f;
       }
-    } else {
+    } else if (!HasDetailsPane()) {
       DrawKeycap(dc, L"\x21B5", right, mid);
       right -= 32.f;
       if (!rightTag.empty()) {
@@ -386,6 +399,12 @@ Row LiteBestRow(Result const& r) {
           Text(dc, rightTag, Type::Caption, {right - tw, 0, right, h}, look.c.text2, Align::Right);
           right -= tw + 10.f;
         }
+      }
+    } else if (!rightTag.empty()) {
+      const float tw = std::min(TextWidth(rightTag, Type::Caption) + 2.f, (right - tx) * .4f);
+      if (right - tx > tw + 60.f) {
+        Text(dc, rightTag, Type::Caption, {right - tw, 0, right, h}, look.c.text2, Align::Right);
+        right -= tw + 10.f;
       }
     }
     if (r.kind == Kind::Calc) {
@@ -492,7 +511,14 @@ std::vector<MenuItem> ResultActions(Result const& r) {
   };
   switch (r.kind) {
     case Kind::App: {
-      std::vector<MenuItem> out{run(L"\xE8A7", L"Open", Act::Open, enter)};
+      std::vector<MenuItem> out;
+      if (OpenWindow const* ow = FindOpenWindowForApp(r.name)) {
+        Result winRes{Kind::Window, ow->title, ow->app, std::to_wstring(uintptr_t(ow->hwnd))};
+        out.push_back({L"\xE737", {}, L"Switch to window", [winRes] { Do(winRes, Act::Open); }, nullptr, enter});
+        out.push_back(run(L"\xE8A7", L"Open another window", Act::Open, {VK_RETURN, false, true}));
+      } else {
+        out.push_back(run(L"\xE8A7", L"Open", Act::Open, enter));
+      }
       if (!IsPackaged(t)) out.push_back(run(L"\xEA18", L"Run as administrator", Act::Admin, {VK_RETURN, true, true}));
       out.push_back(run(L"\xE838", L"Open file location", Act::Location, locate));
       const bool pinned = Pinned(t);
@@ -528,9 +554,13 @@ std::vector<MenuItem> ResultActions(Result const& r) {
     }
     case Kind::Command:
       return {run(L"\xE756", L"Run", Act::Open, enter)};
-    case Kind::Window:
-      return {run(L"\xE737", L"Switch to it", Act::Open, enter),
-              run(L"\xE711", L"Close window", Act::Close, {}, true, true)};
+    case Kind::Window: {
+      std::vector<MenuItem> out{run(L"\xE737", L"Switch to window", Act::Open, enter)};
+      if (Entry const* a = FindAppForWindow(r.sub))
+        out.push_back({L"\xE8A7", {}, L"Open another window", [n = a->name, t = a->target] { Open(n, t); }, nullptr, {VK_RETURN, false, true}});
+      out.push_back(run(L"\xE711", L"Close window", Act::Close, {}, true, true));
+      return out;
+    }
     case Kind::Prefix:
       return {{L"\xE721", {}, L"Use", [t] {
                  SetWindowTextW(g.edit, t.c_str());
@@ -587,14 +617,6 @@ bool SearchKey(UINT vk, bool ctrl, bool shift) {
   }
   Result const* r = Selected();
   if (!r) return false;
-  if (vk == VK_RETURN && shift && !ctrl) {
-    if (r->kind == Kind::App) return Do(*r, Act::Open), true;
-    if (r->kind == Kind::Window) {
-      for (auto const& a : g.apps)
-        if (!_wcsicmp(a.name.c_str(), r->sub.c_str())) return Open(a.name, a.target), true;
-      return Do(*r, Act::Open), true;
-    }
-  }
   if (vk == 'K' && ctrl) return SetOver({}), SelectedMenu(), true;
   g.anchor = RectOf({&list, list.sel});
   if (vk == 'C' && ctrl && !shift) {
@@ -652,7 +674,11 @@ void UpdateResults() {
         row.act = [r, idx] {
           v.list.Select(idx, false);
           UpdatePreview();
-          ResultActions(r).front().act();
+          auto acts = ResultActions(r);
+          if (GetKeyState(VK_SHIFT) < 0)
+            for (auto& a : acts)
+              if (a.key.vk == VK_RETURN && a.key.shift && !a.key.ctrl) return a.act();
+          acts.front().act();
         };
         row.menu = [r] { OpenMenu(ResultActions(r)); };
         rows.push_back(std::move(row));

@@ -1,5 +1,7 @@
 // The menu window: its messages, keys and mouse, building what it shows, opening and closing.
 #include "ui.h"
+#include <psapi.h>
+#include <shellapi.h>
 #include <shellscalingapi.h>
 #include <shlobj.h>
 #include <dwmapi.h>
@@ -10,9 +12,43 @@
 State g;
 float W, H;
 
-static float2 s_built{};         // the size the layout was built for
-static LONGLONG s_asked = 0;     // performance counter when the open request came
-constexpr UINT kKeepDrawn = 30'000;  // ms after closing until everything drawn is released
+static float2 s_built{};             // the size the layout was built for
+constexpr UINT kTrimAfter = 1'000;   // ms closed before cold pages go back to Windows (keeps open path warm)
+constexpr UINT kKeepDrawn = 15'000;  // ms after closing until visuals & WARP device are released completely
+constexpr SIZE_T kWarmFloor = 6 << 20;  // private working set floor while warm
+constexpr SIZE_T kColdFloor = 4 << 20;  // private working set floor once visuals are dropped
+
+static SIZE_T PrivateMemory(SIZE_T* total = nullptr) {
+  PROCESS_MEMORY_COUNTERS_EX2 m{sizeof m};
+  if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m), sizeof m)) return 0;
+  if (total) *total = m.WorkingSetSize;
+  return m.PrivateWorkingSetSize;
+}
+
+static void CompactHeaps() {
+  HEAP_OPTIMIZE_RESOURCES_INFORMATION all{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0};
+  HeapSetInformation(nullptr, HeapOptimizeResources, &all, sizeof all);
+  HeapCompact(GetProcessHeap(), 0);
+}
+
+// Trims private working set down to `floor` while keeping recently-touched open-path pages resident.
+static void TrimWorkingSet(SIZE_T floor) {
+  const HANDLE self = GetCurrentProcess();
+  SIZE_T total = 0, mine = PrivateMemory(&total), keep = mine ? total : (16 << 20);
+  for (int pass = 0; pass < 6 && (!mine || mine > floor + (512 << 10)); ++pass) {
+    if (mine) keep = total > (mine - floor) ? total - (mine - floor) : (2 << 20);
+    SetProcessWorkingSetSizeEx(self, 1 << 20, std::max<SIZE_T>(2 << 20, keep), QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
+    if (!mine) break;
+    mine = PrivateMemory(&total);
+    keep = total;
+  }
+  if (!SetProcessWorkingSetSizeEx(self, keep, 512 << 20, QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE))
+    SetProcessWorkingSetSizeEx(self, 1 << 20, keep, QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
+}
+
+void ScheduleTrim() {
+  if (!g.shown && !g.closing && g.hwnd) SetTimer(g.hwnd, kTimerTrim, kTrimAfter, nullptr);
+}
 
 // ---- building
 
@@ -142,36 +178,19 @@ static void CheckFocus() {
   if (!TakeFocus()) LOG(L"focus: still on another window (class %s)", cls);
 }
 
-static double Since(LONGLONG start) {
-  LARGE_INTEGER now, second;
-  QueryPerformanceCounter(&now), QueryPerformanceFrequency(&second);
-  return (now.QuadPart - start) * 1000. / second.QuadPart;
-}
-
-static LONGLONG Now() {
-  LARGE_INTEGER now;
-  return QueryPerformanceCounter(&now), now.QuadPart;
-}
-
-static void LogFirstFrame(wchar_t const* how) {
-  const double ready = Since(s_asked);
-  g.comp.RequestCommitAsync().Completed([start = s_asked, ready, how](auto&&, auto&&) {
-    std::thread([=] {  // waits for the frame, and the disk
-      DwmFlush();
-      LOG(L"open: first frame after %.1f ms, %.1f of them here (%s)", Since(start), ready, how);
-    }).detach();
-  });
+static bool GameOrFullscreenActive() {
+  QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
+  return SUCCEEDED(SHQueryUserNotificationState(&state)) &&
+         (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE);
 }
 
 void Show(HMONITOR mon) {  // the Start button's monitor
-  if (!s_asked) s_asked = Now();
-  KillTimer(g.hwnd, kTimerRelease), KillTimer(g.hwnd, kTimerLoad);
+  KillTimer(g.hwnd, kTimerRelease), KillTimer(g.hwnd, kTimerLoad), KillTimer(g.hwnd, kTimerTrim), KillTimer(g.hwnd, kTimerTrimCheck);
   const bool reopening = std::exchange(g.closing, false);  // back from where the closing panel is
   if (reopening) Reset();
   POINT pt;
   GetCursorPos(&pt);
   const bool other = SetMonitor(mon ? mon : MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY));
-  wchar_t const* how = !g.root ? L"built, nothing was drawn" : other || g.dirty ? L"built again" : g.outdated ? L"warm, new lists" : L"warm";
   g.shown = true;
   if (other || g.dirty || !g.root) {
     Build();
@@ -186,8 +205,6 @@ void Show(HMONITOR mon) {  // the Start button's monitor
   SetPropW(g.hwnd, L"LiteStart.Open", HANDLE(1));  // read by LiteHook
   SetTimer(g.hwnd, kTimerFocus, 250, nullptr);
   g.openTime = GetTickCount64();
-  LogFirstFrame(how);
-  s_asked = 0;
   if (g.set.windows) Async(g.hwnd, WM_APP_WINDOWS, 0, [apps = g.apps, px = g.iconPx] { return ListWindows(apps, px); });
 }
 
@@ -196,8 +213,11 @@ void Reset() {  // the menu opens with an empty search box and everything folded
   if (!g.status.empty()) Say({});
   if (g.chip != ChipAll) SetChip(ChipAll);
   SetView(View::Root);
-  g.results.clear();
-  g.windows.clear();
+  g.results.clear(), g.results.shrink_to_fit();
+  g.files.clear(), g.files.shrink_to_fit();
+  g.recentFiles.clear(), g.recentFiles.shrink_to_fit();
+  g.procs.clear(), g.procs.shrink_to_fit();
+  g.windows.clear(), g.windows.shrink_to_fit();
   if (FoldClassic()) g.outdated = true;
 }
 
@@ -206,6 +226,7 @@ static void Closed() {
   EndBoost();
   Reset();
   if (std::exchange(g.saveUsed, false)) SaveState(g.set);
+  SetTimer(g.hwnd, kTimerTrim, kTrimAfter, nullptr);
   SetTimer(g.hwnd, kTimerLoad, 3000, nullptr);  // Windows has counted what was started by then
   SetTimer(g.hwnd, kTimerRelease, kKeepDrawn, nullptr);
 }
@@ -231,24 +252,28 @@ void Hide() {
   });
 }
 
+static void TrimNow() {
+  if (g.shown || g.closing) return;
+  GfxTrim();
+  CompactHeaps();
+  TrimWorkingSet(g.root ? kWarmFloor : kColdFloor);
+  SetTimer(g.hwnd, kTimerTrimCheck, 3000, nullptr);  // one follow-up after DComp finishes committing
+}
+
 static void Release() {
   if (g.shown || g.closing) return;
   Drop();
   GfxRelease();
-  HEAP_OPTIMIZE_RESOURCES_INFORMATION all{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0};  // every heap gives its unused pages back
-  HeapSetInformation(nullptr, HeapOptimizeResources, &all, sizeof all);
-  HeapCompact(GetProcessHeap(), 0);
+  CompactHeaps();
+  TrimWorkingSet(kColdFloor);
 }
 
 // From LiteHook.dll. wParam bit 1: the menu was open when the Start button was pressed. That press took focus and closed
 // it, so the click must not open it again.
 static void Toggle(HMONITOR mon, WPARAM how) {
   const bool open = g.shown;
-  s_asked = Now();
   if (open || (how & 2)) Hide();
   else Show(mon);
-  s_asked = 0;
-  LOG(L"toggle %llu from the hook, menu was %s", static_cast<unsigned long long>(how), open ? L"open" : L"closed");  // after: the disk never delays the menu
 }
 
 // ---- when something fails
@@ -515,9 +540,14 @@ static LRESULT Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       switch (wp) {
         case kTimerLoad:
           KillTimer(hwnd, wp);
-          if (!g.shown && !g.closing && ListsOutdated()) StartLoad();
+          if (!g.shown && !g.closing && !GameOrFullscreenActive() && ListsOutdated()) StartLoad();
           return 0;
         case kTimerRelease: return KillTimer(hwnd, wp), Release(), 0;
+        case kTimerTrim: return KillTimer(hwnd, wp), TrimNow(), 0;
+        case kTimerTrimCheck:
+          KillTimer(hwnd, wp);
+          if (!g.shown && !g.closing && PrivateMemory() > (g.root ? kWarmFloor : kColdFloor) + (1 << 20)) TrimWorkingSet(g.root ? kWarmFloor : kColdFloor);
+          return 0;
         case kTimerFocus: return KillTimer(hwnd, wp), CheckFocus(), 0;
         case kTimerStatus: return KillTimer(hwnd, wp), Say({}), 0;
         case kTimerCaret: return BlinkCaret(), 0;
