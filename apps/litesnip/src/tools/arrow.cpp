@@ -38,15 +38,6 @@ public:
     const wchar_t* Name() const override { return L"Arrow"; }
     wchar_t Key() const override { return L'A'; }
 
-    void DrawIcon(Canvas* c, float x, float y, float size, DWORD rgb) const override
-    {
-        CanvasSegment(c, x + size * 0.24f, y + size * 0.76f, x + size * 0.62f, y + size * 0.38f, size * 0.06f);
-        float head[6] = { x + size * 0.78f, y + size * 0.22f, x + size * 0.46f, y + size * 0.32f,
-                          x + size * 0.68f, y + size * 0.54f };
-        CanvasPolygon(c, head, 3);
-        CanvasFill(c, rgb);
-    }
-
     void Begin(Shape* s, POINT p) const override
     {
         ShapeAddPoint(s, p);

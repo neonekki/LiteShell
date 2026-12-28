@@ -108,9 +108,9 @@ set_source_files_properties(src/core/capture.cpp src/core/export.cpp src/core/hd
 # monitor is grabbed, DirectWrite with the first text.
 add_executable(LiteSnip WIN32
     src/app/main.cpp
-    src/app/theme.cpp
+    src/app/access.cpp
     src/app/overlay.cpp
-    src/app/modebar.cpp
+    src/app/panel.cpp
     src/app/toolbar.cpp
     src/app/saveas.cpp
     res/app.rc
@@ -127,6 +127,16 @@ add_executable(litesnip_tests tests/unit_tests.cpp)
 target_link_libraries(litesnip_tests PRIVATE litesnip_tools)
 target_compile_definitions(litesnip_tests PRIVATE LITESNIP_SOURCE_DIR=L"${CMAKE_SOURCE_DIR}")
 
+# The overlay on made-up screens, without a visible window. Includes overlay.cpp itself.
+add_executable(litesnip_overlay_tests
+    tests/overlay_tests.cpp
+    src/app/access.cpp
+    src/app/panel.cpp
+    src/app/toolbar.cpp
+)
+target_link_libraries(litesnip_overlay_tests PRIVATE litesnip_tools dwmapi)
+
 enable_testing()
 add_test(NAME unit COMMAND litesnip_tests)
+add_test(NAME overlay COMMAND litesnip_overlay_tests)
 add_test(NAME lited COMMAND lited_tests)

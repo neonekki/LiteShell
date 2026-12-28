@@ -1,10 +1,7 @@
 #include "app/toolbar.h"
 #include <math.h>
-#include "app/modebar.h"
-#include "tools/effect.h"
-#include "tools/tool.h"
 
-// ---- the font family list: the fonts installed on this PC, read once per capture process ----
+// ---- the fonts on this PC, read when their list first opens ----
 
 struct FontName {
     wchar_t name[LF_FACESIZE];
@@ -13,21 +10,20 @@ struct FontName {
 static const int kMaxFonts = 4096;   // raw entries; a face repeats once per character set
 static FontName* g_names;
 static int g_nameCount;
-static bool g_namesRead;
 
-static int CALLBACK OnFont(const LOGFONTW* lf, const TEXTMETRICW*, DWORD, LPARAM)
+static int CALLBACK OnFont(const LOGFONTW* lf, const TEXTMETRICW* tm, DWORD type, LPARAM)
 {
     if (lf->lfFaceName[0] == L'@' || g_nameCount >= kMaxFonts) return 1;   // @: vertical variants
     FontName& f = g_names[g_nameCount++];
     lstrcpynW(f.name, lf->lfFaceName, LF_FACESIZE);
-    f.symbol = lf->lfCharSet == SYMBOL_CHARSET;
+    // No Latin letters inside: Segoe Fluent Icons says so only in its Unicode ranges, not in its character set.
+    f.symbol = !(type & TRUETYPE_FONTTYPE) || !(((const NEWTEXTMETRICEXW*)tm)->ntmFontSig.fsUsb[0] & 1);
     return 1;
 }
 
 static void ReadFonts()
 {
-    if (g_namesRead) return;
-    g_namesRead = true;
+    if (g_names) return;
     g_names = (FontName*)HeapAlloc(GetProcessHeap(), 0, kMaxFonts * sizeof(FontName));
     if (!g_names) return;
     HDC dc = GetDC(nullptr);
@@ -54,24 +50,24 @@ static void ReadFonts()
     g_nameCount = n;
 }
 
+void ToolbarFree()
+{
+    if (g_names) HeapFree(GetProcessHeap(), 0, g_names);
+    g_names = nullptr;
+    g_nameCount = 0;
+}
+
 static const int kSizes[] = { 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 96, 128, 200 };
 static const int kSizeCount = ARRAYSIZE(kSizes);
 
-const wchar_t* TbFontAt(int row)
-{
-    return row >= 0 && row < g_nameCount ? g_names[row].name : L"";
-}
+const wchar_t* FontAt(int row) { return row >= 0 && row < g_nameCount ? g_names[row].name : L""; }
+int SizeAt(int row) { return row >= 0 && row < kSizeCount ? kSizes[row] : 0; }
 
-int TbSizeAt(int row)
-{
-    return row >= 0 && row < kSizeCount ? kSizes[row] : 0;
-}
-
-int TbSizeStep(int size, int dir)
+int SizeStep(int size, int dir)
 {
     if (dir > 0) {
-        for (int i = 0; i < kSizeCount; i++)
-            if (kSizes[i] > size) return kSizes[i];
+        for (int s : kSizes)
+            if (s > size) return s;
         return kSizes[kSizeCount - 1];
     }
     for (int i = kSizeCount - 1; i >= 0; i--)
@@ -79,1005 +75,805 @@ int TbSizeStep(int size, int dir)
     return kSizes[0];
 }
 
-// Fonts for the list rows, each family drawn in itself. Kept for the rows on screen.
-struct RowFont {
-    int row;
-    UINT dpi;
-    HFONT font;
+// ---- layout ----
+
+static int S(const Panel* p, int px) { return MulDiv(px, (int)p->dpi, 96); }
+
+static Item g_old[kMaxItems];   // a panel's items before it was built again, for their fades
+static int g_oldCount;
+
+static void Begin(Panel* p)
+{
+    g_oldCount = p->count;
+    CopyMemory(g_old, p->items, p->count * sizeof(Item));
+    ZeroMemory(p->items, sizeof(p->items));
+    p->count = 0;
+}
+
+static Item* Add(Panel* p, int id, int look, int x, int y, int w, int h, wchar_t glyph = 0, const wchar_t* text = L"",
+                 const wchar_t* keys = L"")
+{
+    Item* it = &p->items[p->count < kMaxItems - 1 ? p->count++ : p->count];
+    it->id = id;
+    it->look = look;
+    it->glyph = glyph;
+    SetRect(&it->r, x, y, x + w, y + h);
+    const bool shown = look == LOOK_LABEL || look == LOOK_ACCENT || look == LOOK_COMBO || look == LOOK_ROW;
+    if (shown) lstrcpynW(it->text, text, ARRAYSIZE(it->text));
+    else lstrcpynW(it->name, text, ARRAYSIZE(it->name));
+    lstrcpynW(it->keys, keys, ARRAYSIZE(it->keys));
+    for (int i = 0; id && i < g_oldCount; i++)
+        if (g_old[i].id == id) {
+            it->hot = g_old[i].hot;
+            it->down = g_old[i].down;
+        }
+    return it;
+}
+
+static void Finish(Panel* p, int w, int h)
+{
+    SetRect(&p->box, 0, 0, w, h);
+    p->stale = true;
+}
+
+void PanelMove(Panel* p, int x, int y)
+{
+    const int dx = x - p->box.left, dy = y - p->box.top;
+    OffsetRect(&p->box, dx, dy);
+    for (int i = 0; i < p->count; i++) OffsetRect(&p->items[i].r, dx, dy);
+    p->stale = p->stalePlate = true;
+}
+
+static const wchar_t kRegion = 0xF407, kWindow = 0xF7ED, kFull = 0xE9A6, kMonitor = 0xE7F4, kClose = 0xE711, kDown = 0xE70D;
+
+void CaptureBarBuild(Panel* p, const UiState& st, int maxWidth)
+{
+    Begin(p);
+    static const struct { int id, mode; wchar_t glyph; const wchar_t *text, *key; } kModes[3] = {
+        { UI_REGION, MODE_REGION, kRegion, L"Region", L"R" },
+        { UI_WINDOW, MODE_WINDOW, kWindow, L"Window", L"W" },
+        { UI_FULL, MODE_FULLSCREEN, kFull, L"Full screen", L"F" },
+    };
+    const int pad = S(p, 4), h = S(p, 40);
+    int w[3], total = 2 * pad + S(p, 32) + S(p, 9) + h;
+    for (int i = 0; i < 3; i++) total += w[i] = S(p, 48) + UiWidth(kModes[i].text, 14, UI_TEXT, p->dpi);
+    const bool labels = total <= maxWidth;   // large text on a narrow monitor: icons with tooltips
+    int x = pad;
+    for (int i = 0; i < 3; i++) {
+        const int iw = labels ? w[i] : h;
+        Add(p, kModes[i].id, labels ? LOOK_LABEL : LOOK_BUTTON, x, pad, iw, h, kModes[i].glyph, kModes[i].text, kModes[i].key)
+            ->on = st.mode == kModes[i].mode;
+        x += iw;
+    }
+    Add(p, UI_FULL_MENU, LOOK_CHEVRON, x, pad, S(p, 32), h, kDown, L"Choose a monitor")->opens = true;
+    x += S(p, 32);
+    Add(p, UI_NONE, LOOK_LINE, x, pad, S(p, 9), h);
+    x += S(p, 9);
+    Add(p, UI_CLOSE, LOOK_CLOSE, x, pad, h, h, kClose, L"Close", L"Esc");
+    Finish(p, x + h + pad, h + 2 * pad);
+}
+
+static wchar_t ToolGlyph(int tool)
+{
+    return tool == TOOL_SELECT ? 0xE8B0 : tool == TOOL_PEN ? 0xE70F : tool == TOOL_RECTANGLE ? 0xE739 :
+           tool == TOOL_ARROW ? 0xE8AD : tool == TOOL_TEXT ? 0xE8D2 : 0xE727;
+}
+
+static Item* AddTool(Panel* p, int tool, const wchar_t* name, wchar_t key, int x, int y, int w, int now)
+{
+    const wchar_t keys[2] = { key, 0 };
+    Item* it = Add(p, UI_TOOL + tool, LOOK_BUTTON, x, y, w, w, ToolGlyph(tool), name, keys);
+    it->on = tool == now;
+    return it;
+}
+
+// The options of the current tool, from x on. Returns their width.
+static int Options(Panel* p, const UiState& st, int x, int y)
+{
+    const int h = S(p, 40), from = x, tool = st.inkFor;
+    if (tool == TOOL_TEXT) {
+        wchar_t size[8];
+        wsprintfW(size, L"%d", st.text.size);
+        Item* it = Add(p, UI_FONT, LOOK_COMBO, x, y, S(p, 144), h, kDown, st.text.face);
+        lstrcpyW(it->name, L"Font");
+        it->opens = true;
+        x += S(p, 144) + S(p, 4);
+        it = Add(p, UI_FONT_SIZE, LOOK_COMBO, x, y, S(p, 68), h, kDown, size);
+        lstrcpyW(it->name, L"Text size");
+        it->opens = true;
+        x += S(p, 68) + S(p, 4);
+        Add(p, UI_BOLD, LOOK_BUTTON, x, y, h, h, 0xE8DD, L"Bold", L"Ctrl+B")->on = st.text.bold;
+        Add(p, UI_ITALIC, LOOK_BUTTON, x + h, y, h, h, 0xE8DB, L"Italic", L"Ctrl+I")->on = st.text.italic;
+        Add(p, UI_UNDERLINE, LOOK_BUTTON, x + 2 * h, y, h, h, 0xE8DC, L"Underline", L"Ctrl+U")->on = st.text.underline;
+        x += 3 * h;
+    }
+    if (tool != TOOL_BLUR && tool != TOOL_SELECT) {
+        Item* it = Add(p, UI_INK, LOOK_INK, x, y, S(p, 60), h, kDown, tool == TOOL_TEXT ? L"Color" : L"Color and thickness");
+        it->opens = true;
+        x += S(p, 60);
+    }
+    return x - from;
+}
+
+void EditBarBuild(Panel* p, const UiState& st, const Settings& s, int maxWidth)
+{
+    // What gives way when the monitor is too narrow: the Copy label, then Mode, Undo and Redo go into More, then the
+    // options get a row of their own.
+    for (int level = 0; level < 4; level++) {
+        if (!level) Begin(p);
+        ZeroMemory(p->items, sizeof(p->items));
+        p->count = 0;
+        const int pad = S(p, 4), h = S(p, 40), line = S(p, 9);
+        int x = pad;
+        auto divide = [&] {
+            Add(p, UI_NONE, LOOK_LINE, x, pad, line, h);
+            x += line;
+        };
+        if (level < 2) {
+            const wchar_t glyph = st.mode == MODE_WINDOW ? kWindow : st.mode == MODE_FULLSCREEN ? kFull : kRegion;
+            Item* it = Add(p, UI_MODE_MENU, LOOK_BUTTON, x, pad, S(p, 52), h, glyph, L"New capture");
+            it->opens = true;
+            x += S(p, 52);
+            divide();
+        }
+        AddTool(p, TOOL_SELECT, L"Select", L'V', x, pad, h, st.tool);
+        x += h;
+        for (int i = 0; i < ToolCount(); i++, x += h) {
+            const ITool* t = ToolAt(i);
+            AddTool(p, t->Id(), t->Id() == TOOL_BLUR ? L"Hide" : t->Name(), t->Key(), x, pad, h, st.tool);
+        }
+        divide();
+        const int options = level < 3 ? Options(p, st, x, pad) : 0;
+        if (options) {
+            x += options;
+            divide();
+        }
+        if (level < 2) {
+            Add(p, UI_UNDO, LOOK_BUTTON, x, pad, h, h, 0xE7A7, L"Undo", L"Ctrl+Z")->off = !st.canUndo;
+            Add(p, UI_REDO, LOOK_BUTTON, x + h, pad, h, h, 0xE7A6, L"Redo", L"Ctrl+Y")->off = !st.canRedo;
+            x += 2 * h;
+        } else {
+            Add(p, UI_MORE, LOOK_BUTTON, x, pad, h, h, 0xE712, L"More")->opens = true;
+            x += h;
+        }
+        divide();
+        Add(p, UI_SAVE, LOOK_BUTTON, x, pad, h, h, 0xE74E, L"Save", L"Ctrl+S");
+        Add(p, UI_SAVE_MENU, LOOK_CHEVRON, x + h, pad, S(p, 24), h, kDown, L"More ways to save")->opens = true;
+        x += h + S(p, 24) + S(p, 4);
+        const wchar_t* copy = st.copied ? L"Copied" : L"Copy";
+        const int wide = S(p, 44) + (level ? 0 : UiWidth(L"Copied", 14, UI_TEXT, p->dpi));   // as wide for both words
+        Item* it = Add(p, UI_COPY, LOOK_ACCENT, x, pad, level ? S(p, 44) : wide, h, st.copied ? 0xE73E : 0xE8C8,
+                       level ? L"" : copy, L"Ctrl+C");
+        const bool saves = s.autoSave || (s.onConfirm & ACTION_SAVE);
+        lstrcpyW(it->name, st.copied ? L"Copied" : saves ? L"Copy and save" : L"Copy");
+        x += (level ? S(p, 44) : wide) + S(p, 4);
+        Add(p, UI_CLOSE, LOOK_CLOSE, x, pad, h, h, kClose, L"Close", L"Esc");
+        x += h + pad;
+        int rows = 1;
+        if (level == 3) {
+            const int from = p->count, w = Options(p, st, 0, pad + h + S(p, 4));
+            for (int i = from; i < p->count; i++) OffsetRect(&p->items[i].r, (x - w) / 2, 0);
+            rows = w ? 2 : 1;
+        }
+        Finish(p, x, rows * h + (rows - 1) * S(p, 4) + 2 * pad);
+        if (x <= maxWidth) return;
+    }
+}
+
+// ---- flyouts ----
+
+// The menus' rows, wide enough for the widest text. glyph 0 with id 0 is a dividing line.
+struct MenuRow {
+    int id;
+    wchar_t glyph;
+    const wchar_t *text, *detail;
+    bool on, off;
 };
-static RowFont g_rowFonts[24];
 
-static HFONT RowFontFor(int row, int px, UINT dpi)
+static void Menu(Panel* p, const MenuRow* rows, int n)
 {
-    RowFont* slot = &g_rowFonts[row % ARRAYSIZE(g_rowFonts)];
-    if (slot->font && slot->row == row && slot->dpi == dpi) return slot->font;
-    if (slot->font) DeleteObject(slot->font);
-    slot->font = CreateFontW(-px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, g_names[row].name);
-    slot->row = row;
-    slot->dpi = dpi;
-    return slot->font;
-}
-
-void TbInit(Toolbar* tb, const Settings* s)
-{
-    ZeroMemory(tb, sizeof(*tb));
-    tb->s = s;
-    tb->monitor = -1;
-    tb->hover = TB_NONE;
-    tb->frost = s->barStyle == BAR_BLUR;
-    LiteThemeLoad(s->theme, &tb->pal);
-    tb->dark = tb->pal.dark;
-    tb->colors = { tb->pal.solidBack, tb->pal.stroke, tb->pal.text, tb->pal.hover, tb->pal.accent, tb->pal.onAccent };
-}
-
-static HFONT g_styleFonts[3];   // the B, I and U labels
-
-void TbFree(Toolbar* tb)
-{
-    if (tb->tipFont) DeleteObject(tb->tipFont);
-    tb->tipFont = nullptr;
-    for (HFONT& f : g_styleFonts) {
-        if (f) DeleteObject(f);
-        f = nullptr;
+    const int pad = S(p, 4), h = S(p, 36);
+    int tw = 0, dw = 0, y = pad;
+    for (int i = 0; i < n; i++) {
+        const int t = UiWidth(rows[i].text, 14, UI_TEXT, p->dpi), d = UiWidth(rows[i].detail, 12, UI_TEXT, p->dpi);
+        tw = t > tw ? t : tw;
+        dw = d > dw ? d : dw;
     }
-    for (RowFont& r : g_rowFonts) {
-        if (r.font) DeleteObject(r.font);
-        r.font = nullptr;
+    const int w = S(p, 40) + tw + (dw ? S(p, 32) + dw : 0) + S(p, 16);
+    for (int i = 0; i < n; i++) {
+        const MenuRow& m = rows[i];
+        const int rh = m.id ? h : S(p, 9);
+        Item* it = Add(p, m.id, m.id ? LOOK_ROW : LOOK_LINE, pad, y, w, rh, m.glyph, m.text, m.detail);
+        it->on = m.on;
+        it->off = m.off;
+        y += rh;
     }
+    Finish(p, w + 2 * pad, y + pad);
 }
 
-static int S(const Toolbar* tb, int px)
+static int Screens(MenuRow* out, wchar_t (*text)[24], const UiState& st, const MonitorFrame* frames, int count)
 {
-    return MulDiv(px, (int)tb->dpi, 96);
-}
-
-int FrostAlpha(bool dark)
-{
-    return dark ? 165 : 200;
-}
-
-bool DrawFrost(Canvas* c, RECT box, float r, int blurPx, DWORD tint, int tintAlpha, DWORD edge)
-{
-    RECT test;
-    if (!c->source) return false;
-    if (!IntersectRect(&test, &box, &c->clip)) return true;
-    // Read a margin around the panel so its edges blur with what is next to it. The
-    // result is cached, so repaints of a still panel cost only the blend.
-    RECT src = box;
-    InflateRect(&src, blurPx, blurPx);
-    const DWORD* img = EffectGet(c->source, src, POINT{ src.left, src.top }, BLUR_GAUSSIAN, blurPx);
-    if (!img) return false;
-    CanvasRoundRect(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r);
-    CanvasFillImage(c, img, src);
-    CanvasRoundRect(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r);
-    CanvasFill(c, tint, tintAlpha);
-    CanvasRoundRectStroke(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r, 1.0f);
-    CanvasFill(c, edge, 90);
-    return true;
-}
-
-void DrawGlassPanel(Canvas* c, RECT box, float r, bool frost, const LitePalette& p, UINT dpi)
-{
-    float sc = (float)(dpi ? dpi : 96) / 96.0f;
-    float spread = 12.0f * sc, offY = 3.0f * sc;
-    RECT test, shadowBounds = box;
-    InflateRect(&shadowBounds, (int)spread + 2, (int)spread + (int)offY + 2);
-    if (!IntersectRect(&test, &shadowBounds, &c->clip)) return;
-
-    // 1. Soft ambient drop shadow strictly outside the panel.
-    CanvasDropShadow(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r, spread, offY);
-    CanvasFill(c, 0x000000, p.shadowAlpha);
-
-    if (!IntersectRect(&test, &box, &c->clip)) return;
-
-    // 2. Frosted blur backdrop or solid fallback matching LiteStart.
-    bool didFrost = false;
-    if (frost && c->source) {
-        int blurPx = MulDiv(44, (int)(dpi ? dpi : 96), 96);
-        RECT src = box;
-        InflateRect(&src, blurPx, blurPx);
-        const DWORD* img = EffectGet(c->source, src, POINT{ src.left, src.top }, BLUR_GAUSSIAN, blurPx);
-        if (img) {
-            CanvasRoundRect(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r);
-            CanvasFillImage(c, img, src);
-            CanvasRoundRect(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r);
-            CanvasFill(c, p.surface, p.frostAlpha);
-            didFrost = true;
-        }
-    }
-    if (!didFrost) {
-        CanvasRoundRect(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r);
-        CanvasFill(c, p.solidBack, 245);
-    }
-
-    // 3. Subtle inner top-edge glass sheen (gives Windows 11 acrylic elevation).
-    float pad = r > 4.0f ? r * 0.72f : 4.0f;
-    if (box.right - box.left > 2.0f * pad) {
-        CanvasSegment(c, box.left + pad, box.top + 1.5f, box.right - pad, box.top + 1.5f, 0.5f);
-        CanvasFill(c, p.sheen, p.sheenAlpha);
-    }
-
-    // 4. Crisp anti-aliased translucent hairline rim (matches LiteStart's Outline()).
-    CanvasRoundRectStroke(c, (float)box.left, (float)box.top, (float)box.right, (float)box.bottom, r, 1.0f);
-    CanvasFill(c, p.stroke, p.strokeAlpha);
-}
-
-void DrawGlassTooltip(Canvas* c, RECT tip, const wchar_t* text, HFONT font, const LitePalette& p, UINT dpi)
-{
-    if (IsRectEmpty(&tip) || !text || !text[0]) return;
-    float sc = (float)(dpi ? dpi : 96) / 96.0f;
-    float r = 7.0f * sc, spread = 8.0f * sc, offY = 2.0f * sc;
-    RECT test, bounds = tip;
-    InflateRect(&bounds, (int)spread + 2, (int)spread + (int)offY + 2);
-    if (!IntersectRect(&test, &bounds, &c->clip)) return;
-
-    CanvasDropShadow(c, (float)tip.left, (float)tip.top, (float)tip.right, (float)tip.bottom, r, spread, offY);
-    CanvasFill(c, 0x000000, p.shadowAlpha * 4 / 5);
-    if (!IntersectRect(&test, &tip, &c->clip)) return;
-
-    bool didFrost = false;
-    if (c->source) {
-        int blurPx = MulDiv(24, (int)(dpi ? dpi : 96), 96);
-        RECT src = tip;
-        InflateRect(&src, blurPx, blurPx);
-        const DWORD* img = EffectGet(c->source, src, POINT{ src.left, src.top }, BLUR_GAUSSIAN, blurPx);
-        if (img) {
-            CanvasRoundRect(c, (float)tip.left, (float)tip.top, (float)tip.right, (float)tip.bottom, r);
-            CanvasFillImage(c, img, src);
-            didFrost = true;
-        }
-    }
-    CanvasRoundRect(c, (float)tip.left, (float)tip.top, (float)tip.right, (float)tip.bottom, r);
-    CanvasFill(c, p.tipBack, didFrost ? (p.dark ? 195 : 225) : p.tipAlpha);
-    CanvasRoundRectStroke(c, (float)tip.left, (float)tip.top, (float)tip.right, (float)tip.bottom, r, 1.0f);
-    CanvasFill(c, p.stroke, p.strokeAlpha);
-
-    if (c->dc && font) {
-        GdiFlush();
-        int saved = SaveDC(c->dc);
-        IntersectClipRect(c->dc, c->clip.left, c->clip.top, c->clip.right, c->clip.bottom);
-        SelectObject(c->dc, font);
-        SetBkMode(c->dc, TRANSPARENT);
-        SetTextColor(c->dc, RgbToColorref(p.text));
-        RECT tr = tip;
-        DrawTextW(c->dc, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        RestoreDC(c->dc, saved);
-        GdiFlush();
-    }
-}
-
-// Toolbar and popover background: LiteStart frosted glass panel (or solid fallback).
-static void Panel(const Toolbar* tb, Canvas* c, const RECT& b, float r)
-{
-    DrawGlassPanel(c, b, r, tb->frost, tb->pal, tb->dpi);
-}
-
-static void EnsureFont(Toolbar* tb)
-{
-    if (tb->tipFont && tb->tipDpi == tb->dpi) return;
-    if (tb->tipFont) DeleteObject(tb->tipFont);
-    tb->tipDpi = tb->dpi;
-    tb->tipFont = LiteUiFont(tb->dpi, 12, FW_NORMAL);
-    for (HFONT& f : g_styleFonts) {
-        if (f) DeleteObject(f);
-        f = nullptr;
-    }
-    for (int i = 0; i < 3; i++)
-        g_styleFonts[i] = CreateFontW(-S(tb, 15), 0, 0, 0, i == 0 ? FW_BOLD : FW_NORMAL, i == 1, i == 2, FALSE,
-                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                      DEFAULT_PITCH, i == 1 ? L"Georgia" : LiteUiFontName());
-}
-
-// The frame holding p, else the nearest one.
-static int MonitorFor(POINT p, const MonitorFrame* frames, int count)
-{
-    int best = 0;
-    long long bestD = -1;
+    int n = 0;
+    out[n++] = { UI_SCREEN, kFull, count > 1 ? L"This monitor" : L"Full screen", L"F", count == 1 && st.mode == MODE_FULLSCREEN };
+    if (count == 1) return n;
     for (int i = 0; i < count; i++) {
         const RECT& r = frames[i].rc;
-        if (PtInRect(&r, p)) return i;
-        long long dx = p.x < r.left ? r.left - p.x : p.x >= r.right ? p.x - r.right + 1 : 0;
-        long long dy = p.y < r.top ? r.top - p.y : p.y >= r.bottom ? p.y - r.bottom + 1 : 0;
-        long long d = dx * dx + dy * dy;
-        if (bestD < 0 || d < bestD) { bestD = d; best = i; }
+        wsprintfW(text[2 * i], L"Monitor %d", i + 1);
+        wsprintfW(text[2 * i + 1], L"%d \x00D7 %d", r.right - r.left, r.bottom - r.top);
+        out[n++] = { UI_SCREEN + 1 + i, kMonitor, text[2 * i], text[2 * i + 1] };
+    }
+    out[n++] = { UI_SCREEN + 1 + count, 0xE8A9, L"All monitors", L"" };
+    return n;
+}
+
+static void List(Flyout* f, const UiState& st)
+{
+    Panel* p = &f->p;
+    const bool fonts = f->kind == FLY_FONTS;
+    if (fonts) ReadFonts();
+    f->total = fonts ? g_nameCount : kSizeCount;
+    const int pad = S(p, 4), h = S(p, 36), w = fonts ? S(p, 280) : S(p, 100), fit = (f->room - 2 * pad) / h;
+    f->rows = fit < 1 ? 1 : fit < 10 ? fit : 10;
+    if (f->rows > f->total) f->rows = f->total;
+    if (f->first > f->total - f->rows) f->first = f->total - f->rows;
+    if (f->first < 0) f->first = 0;
+    for (int i = 0; i < f->rows; i++) {
+        const int row = f->first + i;
+        wchar_t size[8];
+        wsprintfW(size, L"%d", fonts ? 0 : kSizes[row]);
+        Add(p, UI_ROW + row, LOOK_ROW, pad, pad + i * h, w - 2 * pad - S(p, 10), h, 0, fonts ? g_names[row].name : size)->on =
+            fonts ? !lstrcmpiW(g_names[row].name, st.text.face) : kSizes[row] == st.text.size;
+    }
+    Finish(p, w, f->rows * h + 2 * pad);
+}
+
+void FlyoutBuild(Flyout* f, const UiState& st, const Settings& s, const MonitorFrame* frames, int count)
+{
+    Panel* p = &f->p;
+    Begin(p);
+    MenuRow rows[kMaxMonitors + 8];
+    wchar_t text[2 * kMaxMonitors][24];
+    int n = 0;
+    if (f->kind == FLY_MODES || f->kind == FLY_MORE) {
+        if (f->kind == FLY_MORE) {
+            rows[n++] = { UI_UNDO, 0xE7A7, L"Undo", L"Ctrl+Z", false, !st.canUndo };
+            rows[n++] = { UI_REDO, 0xE7A6, L"Redo", L"Ctrl+Y", false, !st.canRedo };
+            rows[n++] = { UI_NONE, 0, L"", L"" };
+        }
+        rows[n++] = { UI_REGION, kRegion, L"Region", L"R", st.mode == MODE_REGION };
+        rows[n++] = { UI_WINDOW, kWindow, L"Window", L"W", st.mode == MODE_WINDOW };
+        if (count > 1) rows[n++] = { UI_NONE, 0, L"", L"" };
+        n += Screens(rows + n, text, st, frames, count);
+        Menu(p, rows, n);
+    } else if (f->kind == FLY_SCREENS) {
+        Menu(p, rows, Screens(rows, text, st, frames, count));
+    } else if (f->kind == FLY_SAVE) {
+        rows[n++] = { UI_SAVE, 0xE74E, L"Save", L"Ctrl+S" };
+        rows[n++] = { UI_SAVE_AS, 0xE792, L"Save as", L"Ctrl+Shift+S" };
+        Menu(p, rows, n);
+    } else if (f->kind == FLY_INK) {
+        const int pad = S(p, 12), cell = S(p, 32), w = S(p, 240);
+        int x = pad - S(p, 4), y = pad - S(p, 4);
+        for (int i = 0; i <= s.paletteCount; i++, x += cell) {
+            wchar_t name[24], key[2] = { (wchar_t)(L'1' + i), 0 };
+            if (i < s.paletteCount) wsprintfW(name, L"Color %d", i + 1);
+            else lstrcpyW(name, L"Custom color");
+            Add(p, UI_COLOR + i, LOOK_COLOR, x, y, cell, cell, 0, name, key)->on = i == st.colorIndex;
+        }
+        y += cell + S(p, 4);
+        if (st.colorIndex == s.paletteCount) {
+            Add(p, UI_SPECTRUM, LOOK_SPECTRUM, pad, y + S(p, 4), w, S(p, 128), 0, L"Saturation and brightness");
+            Add(p, UI_HUE, LOOK_HUE, pad, y + S(p, 140), w, S(p, 20), 0, L"Hue");
+            y += S(p, 168);
+        }
+        if (st.inkFor != TOOL_TEXT) {
+            wchar_t value[12];
+            wsprintfW(value, L"%d px", st.width);
+            Add(p, UI_WIDTH, LOOK_SLIDER, pad, y, w, S(p, 56), 0, L"Thickness", value);
+            y += S(p, 56);
+        }
+        Finish(p, w + 2 * pad, y + S(p, 8));
+    } else if (f->kind == FLY_FONTS || f->kind == FLY_SIZES) {
+        List(f, st);
+    }
+}
+
+int ListFind(const Flyout* f, const wchar_t* prefix)
+{
+    const int len = lstrlenW(prefix);
+    for (int i = 0; len && i < f->total; i++) {
+        wchar_t label[LF_FACESIZE];
+        if (f->kind == FLY_FONTS) lstrcpynW(label, g_names[i].name, LF_FACESIZE);
+        else wsprintfW(label, L"%d", kSizes[i]);
+        if (lstrlenW(label) >= len && CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE, label, len, prefix, len) == CSTR_EQUAL)
+            return i;
+    }
+    return -1;
+}
+
+void ListReveal(Flyout* f, int row)
+{
+    if (row < f->first) f->first = row;
+    if (row >= f->first + f->rows) f->first = row - f->rows + 1;
+}
+
+RECT ListThumb(const Flyout* f)
+{
+    RECT r = {};
+    const Panel* p = &f->p;
+    if ((f->kind != FLY_FONTS && f->kind != FLY_SIZES) || f->total <= f->rows) return r;
+    const int top = p->box.top + S(p, 8), track = p->box.bottom - S(p, 8) - top;
+    int h = track * f->rows / f->total;
+    if (h < S(p, 32)) h = S(p, 32);
+    const int y = top + (track - h) * f->first / (f->total - f->rows);
+    SetRect(&r, p->box.right - S(p, 10), y, p->box.right - S(p, 4), y + h);
+    return r;
+}
+
+void TipBuild(Panel* p, const Item& it)
+{
+    p->count = 0;
+    ZeroMemory(p->items, sizeof(Item));
+    Item& t = p->items[p->count++];
+    lstrcpynW(t.text, ItemName(it), ARRAYSIZE(t.text));
+    if (it.look != LOOK_SLIDER) lstrcpynW(t.keys, it.keys, ARRAYSIZE(t.keys));
+    const int keys = t.keys[0] ? S(p, 12) + UiWidth(t.keys, 12, UI_TEXT, p->dpi) : 0;
+    SetRect(&t.r, S(p, 10), 0, S(p, 10) + UiWidth(t.text, 12, UI_TEXT, p->dpi) + keys, S(p, 30));
+    Finish(p, t.r.right + S(p, 10), S(p, 30));
+}
+
+void SizeBuild(Panel* p, int w, int h)
+{
+    p->count = 0;
+    ZeroMemory(p->items, sizeof(Item));
+    Item& t = p->items[p->count++];
+    wsprintfW(t.text, L"%d \x00D7 %d", w, h);
+    // Digits are all as wide as 0, so the label keeps its width while the numbers run.
+    SetRect(&t.r, 0, 0, UiWidth(t.text, 12, UI_TEXT, p->dpi) + S(p, 16), S(p, 24));
+    Finish(p, t.r.right, t.r.bottom);
+}
+
+// ---- drawing ----
+
+static void Round(Canvas* c, const RECT& r, float radius)
+{
+    CanvasRoundRect(c, (float)r.left, (float)r.top, (float)r.right, (float)r.bottom, radius);
+}
+
+static void Ring(Canvas* c, const RECT& r, float radius, int width)
+{
+    CanvasRoundRectStroke(c, (float)r.left, (float)r.top, (float)r.right, (float)r.bottom, radius, (float)width);
+}
+
+static RECT Inset(const RECT& r, int x, int y)
+{
+    return RECT{ r.left + x, r.top + y, r.right - x, r.bottom - y };
+}
+
+// The ink of an item's icon and text for its state.
+static unsigned Ink(const Item& it)
+{
+    const LiteColors& k = g_look.c;
+    if (it.off) return k.textDisabled;
+    if (g_look.highContrast && (it.hot > .5f || it.on)) return 0xFF000000 | g_look.onAccent;
+    return it.down > .5f ? k.text2 : k.text;
+}
+
+// The tile behind an item: hover and pressed fade in, a chosen one keeps the hover fill.
+static void Tile(Canvas* c, const Item& it, const RECT& r, float radius)
+{
+    const LiteColors& k = g_look.c;
+    if (g_look.highContrast) {
+        const float a = it.on || it.hot > .5f ? 1.f : 0.f;
+        if (a > 0 && !it.off) {
+            Round(c, r, radius);
+            CanvasFill(c, g_look.accent);
+        }
+        return;
+    }
+    const float hover = (float)(k.hover >> 24), pressed = (float)(k.pressed >> 24);
+    float a = it.off ? 0 : hover * it.hot + (pressed - hover * it.hot) * it.down;
+    if (it.on) a = hover + a * .5f;
+    if (a < .5f) return;
+    Round(c, r, radius);
+    CanvasFill(c, k.hover & 0xFFFFFF, (int)(a + .5f));
+}
+
+static void Glyph(const Panel* p, Canvas* c, const RECT& r, wchar_t glyph, float size, unsigned argb)
+{
+    const wchar_t s[2] = { glyph, 0 };
+    UiText(c, s, r, size, UI_ICON, p->dpi, argb, UI_CENTER);
+}
+
+// The short accent bar that marks the chosen item, centered on x.
+static void Pill(const Panel* p, Canvas* c, float x, int bottom)
+{
+    if (g_look.highContrast) return;   // the whole tile has the accent color there
+    const float w = (float)S(p, 16), h = (float)S(p, 3);
+    CanvasRoundRect(c, x - w / 2, bottom - h, x + w / 2, (float)bottom, h / 2);
+    CanvasFill(c, g_look.accent);
+}
+
+// A control's frame: fill, outline, and the slightly stronger edge that WinUI gives it below (light) or above (dark).
+static void Control(const Panel* p, Canvas* c, const Item& it, const RECT& r)
+{
+    const LiteColors& k = g_look.c;
+    const float rad = (float)S(p, 4);
+    const int line = S(p, 1);
+    Round(c, r, rad);
+    FillArgb(c, it.down > .5f ? k.controlPressed : it.hot > .5f ? k.controlHover : k.control);
+    Ring(c, r, rad, line);
+    FillArgb(c, k.controlStroke);
+    const int y = g_look.light ? r.bottom - line : r.top;
+    CanvasRoundRect(c, r.left + rad, (float)y, r.right - rad, (float)(y + line), 0);
+    FillArgb(c, k.controlEdge, .6f);
+}
+
+static void DrawInk(const Panel* p, Canvas* c, const Item& it, const UiState& st)
+{
+    const float cy = (it.r.top + it.r.bottom) * .5f, x = (float)it.r.left + S(p, 20), len = (float)S(p, 12);
+    if (st.inkFor == TOOL_TEXT) {
+        CanvasDisc(c, x, cy, S(p, 16) * .5f);
+        FillArgb(c, g_look.c.controlStrong);
+        CanvasDisc(c, x, cy, S(p, 16) * .5f - S(p, 1));
+        CanvasFill(c, st.color);
+        return;
+    }
+    float half = st.width * p->dpi / 96.f * .5f;
+    const float most = S(p, 20) * .5f;
+    half = half > most ? most : half;
+    const float reach = len - half > 0 ? len - half : 0;
+    // A color close to the panel's own gets an outline.
+    if (LiteContrast(st.color, g_look.c.flyout.solid) < 2.f) {
+        CanvasSegment(c, x - reach, cy, x + reach, cy, half + S(p, 1));
+        FillArgb(c, g_look.c.controlStrong);
+    }
+    CanvasSegment(c, x - reach, cy, x + reach, cy, half);
+    CanvasFill(c, st.color);
+}
+
+// Fills the coverage on c with a color per pixel of r.
+template <class F> static void Shade(Canvas* c, const RECT& r, F rgb)
+{
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    DWORD* px = (DWORD*)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)w * h * sizeof(DWORD));
+    if (!px) {
+        CanvasFill(c, 0x808080);
+        return;
+    }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) px[(SIZE_T)y * w + x] = rgb(x, y);
+    CanvasFillImage(c, px, r);
+    HeapFree(GetProcessHeap(), 0, px);
+}
+
+static void DrawSpectrum(const Panel* p, Canvas* c, const Item& it, const Flyout& f, DWORD custom)
+{
+    const RECT& r = it.r;
+    const float w = (float)(r.right - r.left - 1), h = (float)(r.bottom - r.top - 1);
+    const DWORD pure = HsvToRgb(f.hue, 1, 1);
+    const float hr = (float)((pure >> 16) & 255), hg = (float)((pure >> 8) & 255), hb = (float)(pure & 255);
+    Round(c, r, (float)S(p, 4));
+    Shade(c, r, [&](int x, int y) {
+        const float s = x / w, v = 1 - y / h;
+        auto ch = [&](float k) { return (DWORD)(v * (255 + (k - 255) * s) + .5f); };
+        return ch(hr) << 16 | ch(hg) << 8 | ch(hb);
+    });
+    const float x = r.left + .5f + f.sat * w, y = r.top + .5f + (1 - f.val) * h, d = (float)S(p, 8);
+    CanvasDisc(c, x, y, d + S(p, 1));
+    CanvasFill(c, 0x000000, 120);
+    CanvasDisc(c, x, y, d);
+    CanvasFill(c, 0xFFFFFF);
+    CanvasDisc(c, x, y, d - S(p, 2));
+    CanvasFill(c, custom);
+}
+
+// The round knob of WinUI's slider. dot: the color inside.
+static void Knob(const Panel* p, Canvas* c, const Item& it, float x, float y, DWORD dot)
+{
+    const float out = S(p, 20) * .5f, in = S(p, 12) * .5f + S(p, 1) * it.hot - S(p, 2) * it.down;
+    CanvasDisc(c, x, y, out);
+    FillArgb(c, g_look.c.controlEdge);
+    CanvasDisc(c, x, y, out - S(p, 1));
+    CanvasFill(c, g_look.light ? 0xFFFFFF : LiteMix(g_look.c.flyout.solid, 0xFFFFFF, .12f));
+    CanvasDisc(c, x, y, in);
+    CanvasFill(c, dot);
+}
+
+float Unit(float v, float lo, float hi)
+{
+    v = (v - lo) / (hi - lo);
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+static void DrawSlider(const Panel* p, Canvas* c, const Item& it, const UiState& st, const Flyout& f)
+{
+    const LiteColors& k = g_look.c;
+    const RECT& r = it.r;
+    const float knob = S(p, 20) * .5f, x0 = r.left + knob, x1 = r.right - knob;
+    if (it.look == LOOK_HUE) {
+        const float cy = (r.top + r.bottom) * .5f, half = S(p, 12) * .5f;
+        const RECT bar = { r.left, (LONG)(cy - half), r.right, (LONG)(cy + half) };
+        Round(c, bar, half);
+        Shade(c, bar, [&](int x, int) { return HsvToRgb(359.9f * Unit(r.left + x + .5f, x0, x1), 1, 1); });
+        Knob(p, c, it, x0 + (x1 - x0) * f.hue / 360.f, cy, HsvToRgb(f.hue, 1, 1));
+        return;
+    }
+    RECT label = { r.left, r.top, r.right, r.top + S(p, 24) };
+    UiText(c, it.name, label, 12, UI_TEXT, p->dpi, k.text2, UI_LEFT);
+    UiText(c, it.keys, label, 12, UI_TEXT, p->dpi, k.text2, UI_RIGHT);
+    const float cy = (float)r.top + S(p, 40), half = S(p, 4) * .5f, x = x0 + (x1 - x0) * SliderPos(st.width);
+    CanvasRoundRect(c, (float)r.left, cy - half, (float)r.right, cy + half, half);
+    FillArgb(c, k.controlStrong);
+    CanvasRoundRect(c, (float)r.left, cy - half, x, cy + half, half);
+    CanvasFill(c, g_look.accent);
+    Knob(p, c, it, x, cy, g_look.accent);
+}
+
+static void DrawColor(const Panel* p, Canvas* c, const Item& it, const UiState& st, const Settings& s)
+{
+    const float cx = (it.r.left + it.r.right) * .5f, cy = (it.r.top + it.r.bottom) * .5f, rad = S(p, 24) * .5f;
+    const int i = it.id - UI_COLOR;
+    const float shrink = it.on ? (float)S(p, 4) : it.down * S(p, 2);
+    if (it.on) {   // a ring around the color, with a gap
+        CanvasDisc(c, cx, cy, rad + S(p, 1));
+        CanvasFill(c, g_look.accent);
+        CanvasDisc(c, cx, cy, rad - S(p, 1));
+        CanvasFill(c, g_look.c.flyout.solid);
+    }
+    const float in = rad - shrink;
+    if (i == s.paletteCount) {   // the custom color sits in a ring of all hues
+        const RECT box = { (LONG)(cx - rad), (LONG)(cy - rad), (LONG)(cx + rad), (LONG)(cy + rad) };
+        CanvasDisc(c, cx, cy, in);
+        Shade(c, box, [&](int x, int y) {
+            return HsvToRgb(atan2f(box.top + y + .5f - cy, box.left + x + .5f - cx) * 57.29578f + 180.f, .85f, 1);
+        });
+        CanvasDisc(c, cx, cy, in * .55f);
+        CanvasFill(c, st.custom);
+        return;
+    }
+    CanvasDisc(c, cx, cy, in);
+    FillArgb(c, g_look.c.controlStrong, .6f);
+    CanvasDisc(c, cx, cy, in - S(p, 1));
+    CanvasFill(c, s.palette[i]);
+    if (it.hot > 0 && !it.on) {
+        CanvasDisc(c, cx, cy, in - S(p, 1));
+        CanvasFill(c, 0xFFFFFF, (int)(38 * it.hot));
+    }
+}
+
+static void DrawItem(const Panel* p, Canvas* c, const Item& it, const UiState& st, const Settings& s, const Flyout* f)
+{
+    const LiteColors& k = g_look.c;
+    const float rad = (float)S(p, 4);
+    const int two = S(p, 2);
+    RECT r = it.r;
+    unsigned ink = Ink(it);
+    switch (it.look) {
+    case LOOK_LINE:
+        if (r.right - r.left > r.bottom - r.top) {   // between menu rows
+            const int y = (r.top + r.bottom) / 2;
+            CanvasRoundRect(c, (float)p->box.left + S(p, 1), (float)y, (float)p->box.right - S(p, 1), (float)y + S(p, 1), 0);
+        } else {
+            const int x = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2, half = S(p, 12);
+            CanvasRoundRect(c, (float)x, (float)cy - half, (float)x + S(p, 1), (float)cy + half, 0);
+        }
+        FillArgb(c, k.divider);
+        break;
+    case LOOK_BUTTON:
+        Tile(c, it, Inset(r, two, two), rad);
+        if (it.on && p->items[0].id != UI_REGION) Pill(p, c, (r.left + r.right) * .5f, r.bottom - S(p, 4));
+        if (it.opens && r.right - r.left > r.bottom - r.top) {
+            RECT a = { r.right - S(p, 22), r.top + S(p, 1), r.right - S(p, 6), r.bottom + S(p, 1) };
+            Glyph(p, c, a, kDown, 8, it.off ? ink : k.text2);
+            r.right -= S(p, 12);
+        }
+        Glyph(p, c, r, it.glyph, 16, ink);
+        break;
+    case LOOK_LABEL: {
+        Tile(c, it, Inset(r, two, two), rad);
+        RECT g = { r.left + S(p, 12), r.top, r.left + S(p, 28), r.bottom }, t = { r.left + S(p, 36), r.top, r.right, r.bottom };
+        Glyph(p, c, g, it.glyph, 16, ink);
+        UiText(c, it.text, t, 14, UI_TEXT, p->dpi, ink, UI_LEFT);
+        break;
+    }
+    case LOOK_CHEVRON: {
+        Tile(c, it, Inset(r, two, two), rad);
+        OffsetRect(&r, 0, S(p, 1));
+        Glyph(p, c, r, it.glyph, 8, ink);
+        break;
+    }
+    case LOOK_ACCENT: {
+        const RECT b = Inset(r, 0, S(p, 4));
+        Round(c, b, rad);
+        CanvasFill(c, g_look.accent, (int)(255 * (1 - .1f * it.hot - .1f * it.down)));
+        ink = 0xFF000000 | g_look.onAccent;
+        RECT g = { r.left + S(p, 12), r.top, r.left + S(p, 28), r.bottom };
+        if (!it.text[0]) g = r;
+        Glyph(p, c, g, it.glyph, 16, ink);
+        RECT t = { r.left + S(p, 34), r.top, r.right, r.bottom };
+        UiText(c, it.text, t, 14, UI_TEXT, p->dpi, ink, UI_LEFT);
+        break;
+    }
+    case LOOK_COMBO: {
+        const RECT b = Inset(r, 0, S(p, 4));
+        Control(p, c, it, b);
+        RECT t = { r.left + S(p, 11), r.top, r.right - S(p, 28), r.bottom }, a = { r.right - S(p, 26), r.top, r.right - S(p, 6), r.bottom };
+        UiText(c, it.text, t, 14, UI_TEXT, p->dpi, ink, UI_LEFT);
+        Glyph(p, c, a, it.glyph, 10, g_look.highContrast ? ink : k.text2);
+        break;
+    }
+    case LOOK_INK: {
+        Tile(c, it, Inset(r, two, two), rad);
+        DrawInk(p, c, it, st);
+        RECT a = { r.right - S(p, 22), r.top + S(p, 1), r.right - S(p, 6), r.bottom + S(p, 1) };
+        Glyph(p, c, a, it.glyph, 8, g_look.highContrast ? ink : k.text2);
+        break;
+    }
+    case LOOK_CLOSE:
+        if (g_look.highContrast) {
+            Tile(c, it, Inset(r, two, two), rad);
+        } else if (it.hot > 0) {   // red, as on every title bar
+            Round(c, Inset(r, two, two), rad);
+            CanvasFill(c, 0xC42B1C, (int)(255 * it.hot * (1 - .1f * it.down)));
+            if (it.hot > .5f) ink = 0xFFFFFFFF;
+        }
+        Glyph(p, c, r, it.glyph, 12, ink);
+        break;
+    case LOOK_ROW: {
+        const RECT b = Inset(r, 0, two);
+        Tile(c, it, b, rad);
+        const bool list = it.id >= UI_ROW;
+        if (it.on && !g_look.highContrast) {
+            const float cy = (r.top + r.bottom) * .5f, half = S(p, 16) * .5f;
+            CanvasRoundRect(c, (float)r.left, cy - half, (float)r.left + S(p, 3), cy + half, S(p, 3) * .5f);
+            CanvasFill(c, g_look.accent);
+        }
+        RECT t = { r.left + S(p, list ? 12 : 40), r.top, r.right - S(p, 12), r.bottom };
+        if (it.glyph) {
+            RECT g = { r.left + S(p, 12), r.top, r.left + S(p, 28), r.bottom };
+            Glyph(p, c, g, it.glyph, 16, ink);
+        }
+        if (it.keys[0]) UiText(c, it.keys, t, 12, UI_TEXT, p->dpi, it.off || ink != k.text ? ink : k.text2, UI_RIGHT);
+        const int row = it.id - UI_ROW;
+        const bool own = list && f && f->kind == FLY_FONTS && row < g_nameCount && !g_names[row].symbol;
+        UiText(c, it.text, t, 14, UI_TEXT, p->dpi, ink, UI_LEFT, own ? it.text : nullptr);
+        break;
+    }
+    case LOOK_COLOR: DrawColor(p, c, it, st, s); break;
+    case LOOK_SPECTRUM: DrawSpectrum(p, c, it, *f, st.custom); break;
+    case LOOK_HUE:
+    case LOOK_SLIDER: DrawSlider(p, c, it, st, *f); break;
+    }
+}
+
+// Windows' focus rectangle: a 2 px line with a 1 px line inside.
+static void FocusRing(const Panel* p, Canvas* c, const Item& it)
+{
+    const bool slim = it.look == LOOK_ACCENT || it.look == LOOK_COMBO;
+    RECT r = it.look == LOOK_ROW ? Inset(it.r, 0, S(p, 2)) : slim ? Inset(it.r, 0, S(p, 4)) : Inset(it.r, S(p, 2), S(p, 2));
+    if (it.look == LOOK_COLOR || it.look == LOOK_SPECTRUM || it.look == LOOK_HUE) r = Inset(it.r, -S(p, 2), -S(p, 2));
+    if (it.look == LOOK_SLIDER) r = RECT{ it.r.left - S(p, 4), it.r.top + S(p, 26), it.r.right + S(p, 4), it.r.bottom - S(p, 2) };
+    Ring(c, Inset(r, S(p, 2), S(p, 2)), (float)S(p, 3), S(p, 1));
+    FillArgb(c, g_look.c.focusInner);
+    Ring(c, r, (float)S(p, 5), S(p, 2));
+    FillArgb(c, g_look.c.focusOuter);
+}
+
+void PanelDraw(Panel* p, const UiState* st, const Settings& s, const Flyout* f, int focus, bool acrylic, const RECT& monitor,
+               SceneFn scene)
+{
+    if (!p->stale && !p->stalePlate) return;
+    if (p->stalePlate && !LayerPlate(&p->layer, p->box, monitor, p->dpi, acrylic && st, scene)) return;
+    p->stale = p->stalePlate = false;
+    Canvas c;
+    if (!LayerBegin(&p->layer, &c)) return;
+    if (st) {
+        for (int i = 0; i < p->count; i++) DrawItem(p, &c, p->items[i], *st, s, f);
+        if (p->count && p->items[0].id == UI_REGION && p->items[0].look != LOOK_ROW)
+            Pill(p, &c, p->box.left + p->pill, p->items[0].r.bottom - S(p, 4));
+        if (f) {
+            const RECT t = ListThumb(f);
+            if (!IsRectEmpty(&t)) {
+                Round(&c, t, (t.right - t.left) * .5f);
+                FillArgb(&c, g_look.c.controlStrong);
+            }
+        }
+        const Item* it = focus ? PanelFind(p, focus) : nullptr;
+        if (it) FocusRing(p, &c, *it);
+    } else {
+        const Item& t = p->items[0];
+        UiText(&c, t.text, t.r, 12, UI_TEXT, p->dpi, g_look.c.text, t.keys[0] ? UI_LEFT : UI_CENTER);
+        UiText(&c, t.keys, t.r, 12, UI_TEXT, p->dpi, g_look.c.text2, UI_RIGHT);
+    }
+    LayerEnd(&p->layer, p->dpi, st ? 8 : 4, st ? 16 : 8);
+}
+
+// ---- finding ----
+
+const wchar_t* ItemName(const Item& it) { return it.name[0] ? it.name : it.text; }
+bool ItemFocusable(const Item& it) { return it.id != UI_NONE && !it.off; }
+
+const Item* PanelHit(const Panel* p, POINT at)
+{
+    for (int i = 0; p->up && i < p->count; i++)
+        if (p->items[i].id && PtInRect(&p->items[i].r, at)) return &p->items[i];
+    return nullptr;
+}
+
+const Item* PanelFind(const Panel* p, int id)
+{
+    for (int i = 0; i < p->count; i++)
+        if (p->items[i].id == id) return &p->items[i];
+    return nullptr;
+}
+
+// ---- placement ----
+
+int BarMonitor(const RECT& sel, const MonitorFrame* frames, int count, POINT pointer)
+{
+    int best = 0;
+    long long most = -1;
+    for (int i = 0; i < count; i++) {
+        RECT part;
+        if (!IntersectRect(&part, &sel, &frames[i].rc)) continue;
+        if (PtInRect(&frames[i].rc, pointer)) return i;
+        const long long area = (long long)(part.right - part.left) * (part.bottom - part.top);
+        if (area > most) {
+            most = area;
+            best = i;
+        }
     }
     return best;
 }
 
-// Item widths and the total width for one layout.
-static int Layout(Toolbar* tb, bool withRedo, int* widths)
-{
-    int btn = S(tb, 32), sep = S(tb, 12), n = 0, total = 2 * S(tb, 6);
-    auto add = [&](int id, int w) {
-        tb->ids[n] = id;
-        widths[n++] = w;
-        total += w;
-    };
-    add(TB_TOOL + (int)TOOL_SELECT, btn);
-    for (int i = 0; i < ToolCount(); i++) add(TB_TOOL + ToolAt(i)->Id(), btn);
-    total += sep;
-    for (int i = 0; i < tb->s->paletteCount; i++) add(TB_COLOR + i, S(tb, 26));
-    add(TB_CUSTOM, S(tb, 26));
-    add(TB_WIDTH, btn);
-    total += sep;
-    add(TB_UNDO, btn);
-    if (withRedo) add(TB_REDO, btn);
-    total += sep;
-    add(TB_SAVE, btn);
-    add(TB_CONFIRM, btn);
-    add(TB_CANCEL, btn);
-    tb->count = tb->mainCount = n;
-    return total;
-}
+static int Clamp(int v, int lo, int hi) { return v > hi ? (hi > lo ? hi : lo) : v < lo ? lo : v; }
 
-static bool IsGroupStart(int id)
+RECT BarBox(const RECT& sel, SIZE size, const RECT& monitor, UINT dpi, int position, int* side)
 {
-    return id == TB_COLOR || id == TB_UNDO || id == TB_SAVE || id == TB_BOLD;
-}
-
-// The format bar on the far side of the toolbar from the selection, or the near side when
-// the far side has no room. Its items follow the main ones.
-static void PlaceText(Toolbar* tb)
-{
-    tb->count = tb->mainCount;
-    SetRectEmpty(&tb->fbox);
-    if (!tb->visible || !tb->textBar) return;
-    EnsureFont(tb);
-    int pad = S(tb, 6), sep = S(tb, 12), btn = S(tb, 32), h = S(tb, 44), gap = S(tb, 6);
-    static const int ids[5] = { TB_FONT, TB_FONT_SIZE, TB_BOLD, TB_ITALIC, TB_UNDERLINE };
-    int widths[5] = { S(tb, 180), S(tb, 60), btn, btn, btn };
-    int total = 2 * pad + sep;
-    for (int w : widths) total += w;
-    const RECT& m = tb->monRect;
-    const RECT& b = tb->box;
-    int below = b.bottom + gap, above = b.top - gap - h;
-    int y = tb->popBelow ? (below + h <= m.bottom ? below : above) : (above >= m.top ? above : below);
-    int x = (b.left + b.right) / 2 - total / 2;
-    if (x + total > m.right - gap) x = m.right - gap - total;
-    if (x < m.left + gap) x = m.left + gap;
-    SetRect(&tb->fbox, x, y, x + total, y + h);
-    int cx = x + pad;
-    for (int i = 0; i < 5; i++) {
-        if (IsGroupStart(ids[i])) cx += sep;
-        tb->ids[tb->count] = ids[i];
-        SetRect(&tb->items[tb->count++], cx, y + pad, cx + widths[i], y + pad + btn);
-        cx += widths[i];
-    }
-}
-
-void TbShowText(Toolbar* tb, bool show)
-{
-    if (tb->textBar == show) return;
-    tb->textBar = show;
-    if (!show && (tb->pop == POP_FONT || tb->pop == POP_SIZE)) TbClosePop(tb);
-    if (!show && tb->hover >= TB_FONT) {
-        tb->hover = TB_NONE;
-        SetRectEmpty(&tb->tip);
-    }
-    PlaceText(tb);
-}
-
-bool TbContains(const Toolbar* tb, POINT p)
-{
-    return tb->visible && (PtInRect(&tb->box, p) || PtInRect(&tb->fbox, p));
-}
-
-void TbPlace(Toolbar* tb, bool show, RECT sel, const MonitorFrame* frames, int count)
-{
-    tb->hover = TB_NONE;
-    SetRectEmpty(&tb->tip);
-    TbClosePop(tb);
-    tb->visible = show && count > 0;
-    if (!tb->visible) return;
-    POINT bottom = { (sel.left + sel.right) / 2, sel.bottom - 1 };
-    POINT top = { (sel.left + sel.right) / 2, sel.top };
-    int mb = MonitorFor(bottom, frames, count), mt = MonitorFor(top, frames, count);
-
-    tb->monitor = mb;
-    tb->dpi = frames[mb].dpi;
-    int h = S(tb, 44), gap = S(tb, 10);
-    const RECT* below = &frames[mb].rc;
-    const RECT* above = &frames[mt].rc;
-    bool fitsBelow = sel.bottom + gap + h <= below->bottom;
-    bool fitsAbove = sel.top - gap - h >= above->top;
-    int pos = tb->s->toolbarPosition, y;
-    tb->popBelow = false;
-    if (pos != TOOLBAR_ABOVE && fitsBelow) {
+    const int gap = MulDiv(12, (int)dpi, 96), edge = MulDiv(8, (int)dpi, 96);
+    RECT v;
+    if (!IntersectRect(&v, &sel, &monitor)) v = monitor;
+    const bool below = sel.bottom + gap + size.cy + edge <= monitor.bottom, above = sel.top - gap - size.cy - edge >= monitor.top;
+    int y;
+    if (below && (position != TOOLBAR_ABOVE || !above)) {
+        *side = 1;
         y = sel.bottom + gap;
-        tb->popBelow = true;
-    } else if (pos != TOOLBAR_BELOW && fitsAbove) {
-        tb->monitor = mt;
-        tb->dpi = frames[mt].dpi;
-        h = S(tb, 44);
-        gap = S(tb, 10);
-        y = sel.top - gap - h;
+    } else if (above) {
+        *side = -1;
+        y = sel.top - gap - size.cy;
     } else {
-        y = sel.bottom - gap - h;   // inside, at the bottom: a full-screen selection
-        if (y < below->top + gap) y = below->top + gap;
+        *side = 0;
+        y = v.bottom - gap - size.cy;
     }
-    const RECT& m = frames[tb->monitor].rc;
-    tb->monRect = m;
-
-    int widths[kTbMaxItems];
-    int total = Layout(tb, true, widths);
-    if (total > (m.right - m.left) - 2 * gap) total = Layout(tb, false, widths);   // redo goes first
-
-    int x = (sel.left + sel.right) / 2 - total / 2;
-    if (x + total > m.right - gap) x = m.right - gap - total;
-    if (x < m.left + gap) x = m.left + gap;
-    SetRect(&tb->box, x, y, x + total, y + S(tb, 44));
-
-    int pad = S(tb, 6), sep = S(tb, 12), cx = x + pad;
-    for (int i = 0; i < tb->count; i++) {
-        if (i > 0 && IsGroupStart(tb->ids[i])) cx += sep;
-        SetRect(&tb->items[i], cx, y + pad, cx + widths[i], y + pad + S(tb, 32));
-        cx += widths[i];
-    }
-    PlaceText(tb);
+    const int x = Clamp((v.left + v.right - size.cx) / 2, monitor.left + edge, monitor.right - edge - size.cx);
+    y = Clamp(y, monitor.top + edge, monitor.bottom - edge - size.cy);
+    return RECT{ x, y, x + size.cx, y + size.cy };
 }
 
-void TbItemName(int id, wchar_t* out, int cch)
+RECT LabelBox(const RECT& sel, SIZE size, const RECT& monitor, UINT dpi, bool below)
 {
-    wchar_t buf[48];
-    if (id == TB_TOOL + (int)TOOL_SELECT) lstrcpyW(buf, L"Select  (V)");
-    else if (id >= TB_TOOL && id < TB_COLOR) {
-        const ITool* t = ToolById(id - TB_TOOL);
-        if (t) wsprintfW(buf, L"%s  (%c)", t->Name(), t->Key());
-        else lstrcpyW(buf, L"Tool");
-    } else if (id == TB_CUSTOM) lstrcpyW(buf, L"Custom color");
-    else if (id >= TB_COLOR && id < TB_WIDTH) wsprintfW(buf, L"Color %d  (%d)", id - TB_COLOR + 1, id - TB_COLOR + 1);
-    else if (id == TB_WIDTH) lstrcpyW(buf, L"Thickness  (mouse wheel)");
-    else if (id == TB_UNDO) lstrcpyW(buf, L"Undo  (Ctrl+Z)");
-    else if (id == TB_REDO) lstrcpyW(buf, L"Redo  (Ctrl+Y)");
-    else if (id == TB_SAVE) lstrcpyW(buf, L"Save  (Ctrl+S)");
-    else if (id == TB_CONFIRM) lstrcpyW(buf, L"Finish  (Ctrl+C)");
-    else if (id == TB_CANCEL) lstrcpyW(buf, L"Cancel  (Esc)");
-    else if (id == TB_FONT) lstrcpyW(buf, L"Font");
-    else if (id == TB_FONT_SIZE) lstrcpyW(buf, L"Font size  (mouse wheel)");
-    else if (id == TB_BOLD) lstrcpyW(buf, L"Bold  (Ctrl+B)");
-    else if (id == TB_ITALIC) lstrcpyW(buf, L"Italic  (Ctrl+I)");
-    else if (id == TB_UNDERLINE) lstrcpyW(buf, L"Underline  (Ctrl+U)");
-    else buf[0] = 0;
-    lstrcpynW(out, buf, cch);
+    const int gap = MulDiv(8, (int)dpi, 96);
+    RECT v;
+    if (!IntersectRect(&v, &sel, &monitor)) v = monitor;
+    int y = below ? sel.bottom + gap : sel.top - gap - size.cy;
+    if (y < monitor.top || y + size.cy > monitor.bottom) y = below ? v.bottom - gap - size.cy : v.top + gap;   // inside
+    const bool inside = y >= v.top && y < v.bottom;
+    const int x = Clamp(v.left + (inside ? gap : 0), monitor.left, monitor.right - size.cx);
+    y = Clamp(y, monitor.top, monitor.bottom - size.cy);
+    return RECT{ x, y, x + size.cx, y + size.cy };
 }
 
-static int IndexOf(const Toolbar* tb, int id)
-{
-    for (int i = 0; i < tb->count; i++)
-        if (tb->ids[i] == id) return i;
-    return -1;
-}
-
-void TbSetHover(Toolbar* tb, int hit, HDC measureDC)
-{
-    tb->hover = hit;
-    SetRectEmpty(&tb->tip);
-    int i = IndexOf(tb, hit);
-    if (!tb->visible || i < 0 || tb->pop != POP_NONE) return;   // an open popover has no tooltips
-    EnsureFont(tb);
-    TbItemName(hit, tb->tipText, 48);
-    if (hit == TB_CUSTOM) wsprintfW(tb->tipText, L"Custom color  (%d)", tb->s->paletteCount + 1);
-    HGDIOBJ old = SelectObject(measureDC, tb->tipFont);
-    SIZE ts = {};
-    GetTextExtentPoint32W(measureDC, tb->tipText, lstrlenW(tb->tipText), &ts);
-    SelectObject(measureDC, old);
-    int pad = S(tb, 6), gap = S(tb, 6);
-    int w = ts.cx + 2 * pad, h = ts.cy + pad;
-    const RECT& it = tb->items[i];
-    int x = (it.left + it.right) / 2 - w / 2;
-    // Above the item's own bar, unless the other bar is there: then below it.
-    bool format = i >= tb->mainCount;
-    const RECT& bar = format ? tb->fbox : tb->box;
-    bool otherAbove = format ? tb->box.top < bar.top : (tb->textBar && tb->fbox.top < bar.top);
-    int y = otherAbove ? bar.bottom + gap : bar.top - gap - h;
-    if (y < tb->monRect.top) y = bar.bottom + gap;   // no room above: below the bar
-    if (y + h > tb->monRect.bottom) y = bar.top - gap - h;
-    if (x < tb->monRect.left) x = tb->monRect.left;
-    if (x + w > tb->monRect.right) x = tb->monRect.right - w;
-    SetRect(&tb->tip, x, y, x + w, y + h);
-}
-
-int TbHitTest(const Toolbar* tb, POINT p)
-{
-    if (!TbContains(tb, p)) return TB_NONE;
-    for (int i = 0; i < tb->count; i++)
-        if (PtInRect(&tb->items[i], p)) return tb->ids[i];
-    return TB_NONE;
-}
-
-RECT TbExtent(const Toolbar* tb)
-{
-    RECT r = {};
-    if (!tb->visible) return r;
-    UnionRect(&r, &tb->box, &tb->tip);
-    UnionRect(&r, &r, &tb->fbox);
-    UnionRect(&r, &r, &tb->popBox);
-    if (!IsRectEmpty(&r)) {
-        int pad = MulDiv(16, (int)(tb->dpi ? tb->dpi : 96), 96);
-        InflateRect(&r, pad, pad);
-    }
-    return r;
-}
-
-// ---- icons, in a box of size sz at (x, y) ----
-
-static void Arc(Canvas* c, float cx, float cy, float r, float a0, float a1, float hw)
-{
-    const int n = 12;
-    float px = cx + r * cosf(a0), py = cy + r * sinf(a0);
-    for (int i = 1; i <= n; i++) {
-        float a = a0 + (a1 - a0) * i / n;
-        float qx = cx + r * cosf(a), qy = cy + r * sinf(a);
-        CanvasSegment(c, px, py, qx, qy, hw);
-        px = qx;
-        py = qy;
-    }
-}
-
-// Undo is a hook bending right with the head pointing left at the top; redo mirrors it.
-static void UndoIcon(Canvas* c, float x, float y, float sz, bool mirror)
-{
-    auto X = [&](float u) { return mirror ? x + (1.0f - u) * sz : x + u * sz; };
-    float hw = sz * 0.06f, r = sz * 0.22f;
-    float cx = X(0.52f), cy = y + sz * 0.54f;
-    const float pi = 3.14159265f;
-    if (mirror) Arc(c, cx, cy, r, -pi * 0.5f, -pi * 1.5f, hw);
-    else Arc(c, cx, cy, r, -pi * 0.5f, pi * 0.5f, hw);
-    CanvasSegment(c, cx, cy + r, X(0.36f), cy + r, hw);
-    float head[6] = { X(0.24f), cy - r, X(0.42f), cy - r - sz * 0.13f, X(0.42f), cy - r + sz * 0.13f };
-    CanvasPolygon(c, head, 3);
-}
-
-static void DrawItemIcon(const Toolbar* tb, Canvas* c, int id, const RECT& it, DWORD ink, const TbState* st)
-{
-    float sz = (float)S(tb, 20);
-    float x = (it.left + it.right) * 0.5f - sz * 0.5f, y = (it.top + it.bottom) * 0.5f - sz * 0.5f;
-    float hw = sz * 0.06f;
-    auto P = [&](float u, float v, float* out) { out[0] = x + u * sz; out[1] = y + v * sz; };
-    if (id == TB_TOOL + (int)TOOL_SELECT) {
-        float head[6];
-        P(0.30f, 0.16f, head);
-        P(0.30f, 0.72f, head + 2);
-        P(0.70f, 0.56f, head + 4);
-        CanvasPolygon(c, head, 3);
-        CanvasSegment(c, x + sz * 0.46f, y + sz * 0.58f, x + sz * 0.60f, y + sz * 0.84f, hw * 1.3f);
-        CanvasFill(c, ink);
-    } else if (id >= TB_TOOL && id < TB_COLOR) {
-        const ITool* t = ToolById(id - TB_TOOL);
-        if (t) t->DrawIcon(c, x, y, sz, ink);
-    } else if (id == TB_CUSTOM) {
-        // A ring of twelve hues around a dot of the custom color.
-        float cx = (it.left + it.right) * 0.5f, cy = (it.top + it.bottom) * 0.5f;
-        if (st->colorIndex == tb->s->paletteCount) {
-            CanvasDisc(c, cx, cy, sz * 0.40f);
-            CanvasFill(c, tb->colors.icon);
-            CanvasDisc(c, cx, cy, sz * 0.33f);
-            CanvasFill(c, tb->colors.back);
-        }
-        const float pi = 3.14159265f;
-        for (int k = 0; k < 12; k++) {
-            Arc(c, cx, cy, sz * 0.225f, k * pi / 6, (k + 1) * pi / 6, sz * 0.05f);
-            CanvasFill(c, HsvToRgb(k * 30.0f, 1.0f, 1.0f));
-        }
-        CanvasDisc(c, cx, cy, sz * 0.14f);
-        CanvasFill(c, st->custom);
-    } else if (id >= TB_COLOR && id < TB_WIDTH) {
-        int i = id - TB_COLOR;
-        float cx = (it.left + it.right) * 0.5f, cy = (it.top + it.bottom) * 0.5f;
-        if (i == st->colorIndex) {
-            CanvasDisc(c, cx, cy, sz * 0.41f);
-            CanvasFill(c, tb->pal.accent);
-            CanvasDisc(c, cx, cy, sz * 0.33f);
-            CanvasFill(c, tb->pal.solidBack);
-        }
-        CanvasDisc(c, cx, cy, sz * 0.26f);
-        CanvasFill(c, tb->pal.stroke, tb->pal.strokeAlpha * 2);
-        CanvasDisc(c, cx, cy, sz * 0.26f - 1.0f);
-        CanvasFill(c, tb->s->palette[i]);
-    } else if (id == TB_WIDTH) {
-        // A line that grows with the thickness, so it never looks like a palette dot.
-        int w = st->widthPx < 24 ? st->widthPx : 24;
-        float hwi = sz * (0.03f + 0.11f * (w - 1) / 23.0f);
-        CanvasSegment(c, x + sz * 0.22f, y + sz * 0.5f, x + sz * 0.78f, y + sz * 0.5f, hwi);
-        CanvasFill(c, ink);
-    } else if (id == TB_UNDO || id == TB_REDO) {
-        UndoIcon(c, x, y, sz, id == TB_REDO);
-        bool on = id == TB_UNDO ? st->canUndo : st->canRedo;
-        CanvasFill(c, ink, on ? 255 : 90);
-    } else if (id == TB_SAVE) {
-        CanvasSegment(c, x + sz * 0.5f, y + sz * 0.16f, x + sz * 0.5f, y + sz * 0.52f, hw);
-        float head[6];
-        P(0.5f, 0.66f, head);
-        P(0.34f, 0.46f, head + 2);
-        P(0.66f, 0.46f, head + 4);
-        CanvasPolygon(c, head, 3);
-        CanvasSegment(c, x + sz * 0.20f, y + sz * 0.62f, x + sz * 0.20f, y + sz * 0.82f, hw);
-        CanvasSegment(c, x + sz * 0.20f, y + sz * 0.82f, x + sz * 0.80f, y + sz * 0.82f, hw);
-        CanvasSegment(c, x + sz * 0.80f, y + sz * 0.82f, x + sz * 0.80f, y + sz * 0.62f, hw);
-        CanvasFill(c, ink);
-    } else if (id == TB_COPY) {
-        CanvasSegment(c, x + sz * 0.22f, y + sz * 0.60f, x + sz * 0.22f, y + sz * 0.20f, hw);
-        CanvasSegment(c, x + sz * 0.22f, y + sz * 0.20f, x + sz * 0.60f, y + sz * 0.20f, hw);
-        CanvasRectStroke(c, x + sz * 0.38f, y + sz * 0.36f, x + sz * 0.78f, y + sz * 0.82f, hw);
-        CanvasFill(c, ink);
-    } else if (id == TB_CONFIRM) {
-        CanvasSegment(c, x + sz * 0.24f, y + sz * 0.52f, x + sz * 0.42f, y + sz * 0.70f, hw * 1.2f);
-        CanvasSegment(c, x + sz * 0.42f, y + sz * 0.70f, x + sz * 0.78f, y + sz * 0.30f, hw * 1.2f);
-        CanvasFill(c, ink);
-    } else if (id == TB_CANCEL) {
-        CanvasSegment(c, x + sz * 0.28f, y + sz * 0.28f, x + sz * 0.72f, y + sz * 0.72f, hw);
-        CanvasSegment(c, x + sz * 0.72f, y + sz * 0.28f, x + sz * 0.28f, y + sz * 0.72f, hw);
-        CanvasFill(c, ink);
-    }
-}
-
-// ---- popovers ----
-
+// The square makes the thin end finer.
 int SliderWidth(float t)
 {
-    if (t < 0) t = 0;
-    if (t > 1) t = 1;
-    return kMinStrokeWidth + (int)((kMaxStrokeWidth - kMinStrokeWidth) * t * t + 0.5f);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    return kMinStrokeWidth + (int)((kMaxStrokeWidth - kMinStrokeWidth) * t * t + .5f);
 }
 
-float SliderPos(int widthPx)
+float SliderPos(int width)
 {
-    if (widthPx <= kMinStrokeWidth) return 0;
-    if (widthPx >= kMaxStrokeWidth) return 1;
-    return sqrtf((float)(widthPx - kMinStrokeWidth) / (kMaxStrokeWidth - kMinStrokeWidth));
-}
-
-void TbClosePop(Toolbar* tb)
-{
-    tb->pop = POP_NONE;
-    SetRectEmpty(&tb->popBox);
-}
-
-// Puts a w x h popover under item it, outside both bars: away from the selection when it fits.
-static void PlacePop(Toolbar* tb, const RECT& it, int w, int h)
-{
-    const RECT& m = tb->monRect;
-    int gap = S(tb, 6);
-    RECT group = tb->box;
-    UnionRect(&group, &group, &tb->fbox);
-    int x = (it.left + it.right) / 2 - w / 2;
-    if (x + w > m.right) x = m.right - w;
-    if (x < m.left) x = m.left;
-    int below = group.bottom + gap, above = group.top - gap - h;
-    int y = tb->popBelow ? (below + h <= m.bottom ? below : above) : (above >= m.top ? above : below);
-    SetRect(&tb->popBox, x, y, x + w, y + h);
-}
-
-int TbListCount(const Toolbar* tb)
-{
-    return tb->pop == POP_FONT ? g_nameCount : tb->pop == POP_SIZE ? kSizeCount : 0;
-}
-
-static void ClampScroll(Toolbar* tb)
-{
-    int maxScroll = TbListCount(tb) - tb->rowsShown;
-    if (tb->listScroll > maxScroll) tb->listScroll = maxScroll;
-    if (tb->listScroll < 0) tb->listScroll = 0;
-}
-
-void TbListScroll(Toolbar* tb, int rows)
-{
-    tb->listScroll += rows;
-    ClampScroll(tb);
-}
-
-void TbListSelect(Toolbar* tb, int row)
-{
-    int n = TbListCount(tb);
-    if (n <= 0) return;
-    if (row < 0) row = 0;
-    if (row >= n) row = n - 1;
-    tb->listSel = row;
-    if (row < tb->listScroll) tb->listScroll = row;
-    if (row >= tb->listScroll + tb->rowsShown) tb->listScroll = row - tb->rowsShown + 1;
-    ClampScroll(tb);
-}
-
-bool TbListFind(Toolbar* tb, const wchar_t* prefix)
-{
-    int len = lstrlenW(prefix);
-    if (len <= 0) return false;
-    for (int i = 0; i < TbListCount(tb); i++) {
-        wchar_t label[LF_FACESIZE];
-        if (tb->pop == POP_FONT) lstrcpynW(label, g_names[i].name, LF_FACESIZE);
-        else wsprintfW(label, L"%d", kSizes[i]);
-        if (lstrlenW(label) >= len && CompareStringW(LOCALE_USER_DEFAULT, NORM_IGNORECASE, label, len, prefix, len) == CSTR_EQUAL) {
-            TbListSelect(tb, i);
-            return true;
-        }
-    }
-    return false;
-}
-
-void TbOpenList(Toolbar* tb, int kind, const wchar_t* face, int size)
-{
-    TbClosePop(tb);
-    int i = IndexOf(tb, kind == POP_FONT ? TB_FONT : TB_FONT_SIZE);
-    if (!tb->visible || i < 0) return;
-    if (kind == POP_FONT) ReadFonts();
-    EnsureFont(tb);
-    SetRectEmpty(&tb->tip);
-    tb->pop = kind;
-    int n = TbListCount(tb);
-    if (n <= 0) {   // no fonts could be read: nothing to list
-        tb->pop = POP_NONE;
-        return;
-    }
-    int pad = S(tb, 6);
-    tb->rowH = S(tb, kind == POP_FONT ? 28 : 24);
-    tb->rowsShown = n < 12 ? n : 12;
-    int w = kind == POP_FONT ? S(tb, 280) : S(tb, 84);
-    int h = 2 * pad + tb->rowsShown * tb->rowH;
-    PlacePop(tb, tb->items[i], w, h);
-    const RECT& b = tb->popBox;
-    bool bar = n > tb->rowsShown;
-    int barW = bar ? S(tb, 10) : 0;
-    SetRect(&tb->popRows, b.left + pad, b.top + pad, b.right - pad - barW, b.bottom - pad);
-    SetRect(&tb->popBar, b.right - pad - barW + S(tb, 3), b.top + pad, b.right - pad, b.bottom - pad);
-    if (!bar) SetRectEmpty(&tb->popBar);
-    tb->listHover = -1;
-    tb->listScroll = 0;
-    int sel = -1;   // the face, or the largest listed size not above size
-    for (int k = 0; k < n; k++) {
-        if (kind == POP_FONT) {
-            if (!lstrcmpiW(g_names[k].name, face)) {
-                sel = k;
-                break;
-            }
-        } else if (kSizes[k] <= size) {
-            sel = k;
-        }
-    }
-    tb->listSel = sel;
-    if (sel >= 0) {
-        tb->listScroll = sel - tb->rowsShown / 2;   // the current value in the middle
-        ClampScroll(tb);
-    }
-}
-
-void TbOpenPop(Toolbar* tb, int kind, DWORD color)
-{
-    TbClosePop(tb);
-    int i = IndexOf(tb, kind == POP_COLOR ? TB_CUSTOM : TB_WIDTH);
-    if (!tb->visible || i < 0) return;
-    EnsureFont(tb);
-    SetRectEmpty(&tb->tip);
-    int pad = S(tb, 10), w, h;
-    if (kind == POP_COLOR) {
-        w = pad + S(tb, 150) + S(tb, 10) + S(tb, 16) + pad;
-        h = pad + S(tb, 150) + S(tb, 10) + S(tb, 22) + pad;
-    } else {
-        w = S(tb, 240);
-        h = S(tb, 44);
-    }
-    const RECT& it = tb->items[i];
-    PlacePop(tb, it, w, h);
-    int x = tb->popBox.left, y = tb->popBox.top;
-    tb->pop = kind;
-    if (kind == POP_COLOR) {
-        RgbToHsv(color, &tb->hue, &tb->sat, &tb->val);
-        int side = S(tb, 150);
-        SetRect(&tb->popSv, x + pad, y + pad, x + pad + side, y + pad + side);
-        SetRect(&tb->popHue, tb->popSv.right + S(tb, 10), tb->popSv.top, tb->popSv.right + S(tb, 26), tb->popSv.bottom);
-        SetRect(&tb->popSwatch, x + pad, tb->popSv.bottom + S(tb, 10), x + pad + S(tb, 40), tb->popSv.bottom + S(tb, 32));
-    } else {
-        int cy = y + h / 2;
-        SetRect(&tb->popTrack, x + S(tb, 18), cy, x + w - S(tb, 70), cy + 1);
-    }
-}
-
-int TbPopHit(const Toolbar* tb, POINT p)
-{
-    if (tb->pop == POP_NONE || !PtInRect(&tb->popBox, p)) return POPHIT_OUTSIDE;
-    int k = S(tb, 4);   // a little slack around the parts, so their edges are easy to grab
-    RECT r;
-    if (tb->pop == POP_FONT || tb->pop == POP_SIZE) {
-        r = tb->popBar;
-        InflateRect(&r, S(tb, 3), 0);
-        if (!IsRectEmpty(&tb->popBar) && PtInRect(&r, p)) return POPHIT_SCROLL;
-        if (!PtInRect(&tb->popRows, p)) return POPHIT_BACK;
-        int row = tb->listScroll + (p.y - tb->popRows.top) / tb->rowH;
-        return row < TbListCount(tb) ? POPHIT_ROW + row : POPHIT_BACK;
-    }
-    if (tb->pop == POP_COLOR) {
-        r = tb->popSv;
-        InflateRect(&r, k, k);
-        if (PtInRect(&r, p)) return POPHIT_SV;
-        r = tb->popHue;
-        InflateRect(&r, k, k);
-        if (PtInRect(&r, p)) return POPHIT_HUE;
-    } else {
-        r = tb->popTrack;
-        InflateRect(&r, S(tb, 10), S(tb, 12));
-        if (PtInRect(&r, p)) return POPHIT_TRACK;
-    }
-    return POPHIT_BACK;
-}
-
-static float Unit(int v, int lo, int hi)
-{
-    if (hi <= lo) return 0;
-    float t = (v - lo) / (float)(hi - lo);
-    return t < 0 ? 0 : t > 1 ? 1 : t;
-}
-
-// The scroll bar's thumb: its height and top for the current scroll position.
-static void Thumb(const Toolbar* tb, int* top, int* height)
-{
-    int n = TbListCount(tb), track = tb->popBar.bottom - tb->popBar.top;
-    int th = n > 0 ? track * tb->rowsShown / n : track;
-    if (th < S(tb, 20)) th = S(tb, 20);
-    int range = n - tb->rowsShown;
-    *height = th;
-    *top = tb->popBar.top + (range > 0 ? (track - th) * tb->listScroll / range : 0);
-}
-
-bool TbPopDrag(Toolbar* tb, int part, POINT p, DWORD* color, int* widthPx)
-{
-    if (part == POPHIT_SCROLL) {
-        int top, th;
-        Thumb(tb, &top, &th);
-        int track = tb->popBar.bottom - tb->popBar.top - th, range = TbListCount(tb) - tb->rowsShown;
-        if (track <= 0 || range <= 0) return false;
-        int old = tb->listScroll;
-        tb->listScroll = MulDiv(p.y - tb->popBar.top - th / 2, range, track);
-        ClampScroll(tb);
-        return tb->listScroll != old;
-    }
-    if (part == POPHIT_TRACK && tb->pop == POP_WIDTH) {
-        int w = SliderWidth(Unit(p.x, tb->popTrack.left, tb->popTrack.right));
-        if (w == *widthPx) return false;
-        *widthPx = w;
-        return true;
-    }
-    if (tb->pop != POP_COLOR) return false;
-    if (part == POPHIT_SV) {
-        tb->sat = Unit(p.x, tb->popSv.left, tb->popSv.right - 1);
-        tb->val = 1.0f - Unit(p.y, tb->popSv.top, tb->popSv.bottom - 1);
-    } else if (part == POPHIT_HUE) {
-        tb->hue = 360.0f * Unit(p.y, tb->popHue.top, tb->popHue.bottom - 1);
-        if (tb->hue >= 360.0f) tb->hue = 359.9f;
-    } else {
-        return false;
-    }
-    DWORD c = HsvToRgb(tb->hue, tb->sat, tb->val);
-    if (c == *color) return false;
-    *color = c;
-    return true;
-}
-
-// Writes rgb(x, y) into every pixel of r inside the clip, keeping the alpha byte.
-template <class F> static void FillPixels(Canvas* c, const RECT& r, F rgb)
-{
-    RECT u;
-    if (!IntersectRect(&u, &r, &c->clip)) return;
-    for (int y = u.top; y < u.bottom; y++) {
-        DWORD* d = &c->px[(y - c->oy) * c->stride + (u.left - c->ox)];
-        for (int x = u.left; x < u.right; x++, d++) *d = (*d & 0xFF000000) | rgb(x, y);
-    }
-}
-
-static void DrawText1(const Toolbar* tb, Canvas* c, const wchar_t* text, RECT r, DWORD rgb, UINT align,
-                      HFONT font = nullptr)
-{
-    if (!font) font = tb->tipFont;
-    if (!c->dc || !font) return;
-    int saved = SaveDC(c->dc);
-    IntersectClipRect(c->dc, c->clip.left, c->clip.top, c->clip.right, c->clip.bottom);
-    IntersectClipRect(c->dc, r.left, r.top, r.right, r.bottom);
-    SelectObject(c->dc, font);
-    SetBkMode(c->dc, TRANSPARENT);
-    SetTextColor(c->dc, RgbToColorref(rgb));
-    DrawTextW(c->dc, text, -1, &r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    RestoreDC(c->dc, saved);
-    GdiFlush();
-}
-
-// A family or size list: rows, the current value in the accent color, the hovered row
-// lighter, and a scroll bar when the rows do not all fit.
-static void DrawList(const Toolbar* tb, Canvas* c)
-{
-    const TbColors& k = tb->colors;
-    float ir = (float)S(tb, 5);
-    int n = TbListCount(tb);
-    RECT test;
-    for (int v = 0; v < tb->rowsShown; v++) {
-        int row = tb->listScroll + v;
-        if (row >= n) break;
-        RECT r = { tb->popRows.left, tb->popRows.top + v * tb->rowH, tb->popRows.right, tb->popRows.top + (v + 1) * tb->rowH };
-        if (!IntersectRect(&test, &r, &c->clip)) continue;
-        DWORD ink = k.icon;
-        if (row == tb->listSel) {
-            CanvasRoundRect(c, (float)r.left, (float)r.top, (float)r.right, (float)r.bottom, ir);
-            CanvasFill(c, k.accent, row == tb->listHover ? 220 : 255);
-            ink = k.accentIcon;
-        } else if (row == tb->listHover) {
-            CanvasRoundRect(c, (float)r.left, (float)r.top, (float)r.right, (float)r.bottom, ir);
-            CanvasFill(c, tb->pal.hover, tb->pal.hoverAlpha);
-        }
-        RECT tr = { r.left + S(tb, 8), r.top, r.right - S(tb, 6), r.bottom };
-        if (tb->pop == POP_FONT) {
-            HFONT f = g_names[row].symbol ? nullptr : RowFontFor(row, S(tb, 15), tb->dpi);
-            DrawText1(tb, c, g_names[row].name, tr, ink, DT_LEFT, f);
-        } else {
-            wchar_t text[8];
-            wsprintfW(text, L"%d", kSizes[row]);
-            DrawText1(tb, c, text, tr, ink, DT_LEFT);
-        }
-    }
-    if (!IsRectEmpty(&tb->popBar)) {
-        const RECT& b = tb->popBar;
-        float r = (b.right - b.left) * 0.5f;
-        CanvasRoundRect(c, (float)b.left, (float)b.top, (float)b.right, (float)b.bottom, r);
-        CanvasFill(c, tb->pal.divider, tb->pal.dividerAlpha);
-        int top, th;
-        Thumb(tb, &top, &th);
-        CanvasRoundRect(c, (float)b.left, (float)top, (float)b.right, (float)(top + th), r);
-        CanvasFill(c, tb->pal.sub, 165);
-    }
-}
-
-// A small down chevron at the right of r: the button opens a list.
-static void Chevron(const Toolbar* tb, Canvas* c, const RECT& r, DWORD ink)
-{
-    float cx = r.right - (float)S(tb, 12), cy = (r.top + r.bottom) * 0.5f, d = (float)S(tb, 3), hw = S(tb, 1) * 0.75f;
-    CanvasSegment(c, cx - d, cy - d * 0.5f, cx, cy + d * 0.5f, hw);
-    CanvasSegment(c, cx, cy + d * 0.5f, cx + d, cy - d * 0.5f, hw);
-    CanvasFill(c, ink);
-}
-
-static void DrawPop(const Toolbar* tb, Canvas* c, const TbState* st)
-{
-    const RECT& b = tb->popBox;
-    RECT test;
-    if (tb->pop == POP_NONE || !IntersectRect(&test, &b, &c->clip)) return;
-    const TbColors& k = tb->colors;
-    const LitePalette& p = tb->pal;
-    float r = (float)S(tb, 12);
-    Panel(tb, c, b, r);
-    wchar_t text[16];
-    if (tb->pop == POP_FONT || tb->pop == POP_SIZE) {
-        DrawList(tb, c);
-    } else if (tb->pop == POP_COLOR) {
-        const RECT& sv = tb->popSv;
-        float w = (float)(sv.right - sv.left - 1), h = (float)(sv.bottom - sv.top - 1);
-        float hue = tb->hue;
-        FillPixels(c, sv, [&](int x, int y) { return HsvToRgb(hue, (x - sv.left) / w, 1.0f - (y - sv.top) / h); });
-        const RECT& hb = tb->popHue;
-        float hh = (float)(hb.bottom - hb.top - 1);
-        FillPixels(c, hb, [&](int, int y) { return HsvToRgb(360.0f * (y - hb.top) / hh, 1.0f, 1.0f); });
-        // Markers: a ring at the picked point, a bar across the hue strip.
-        float mx = sv.left + 0.5f + tb->sat * w, my = sv.top + 0.5f + (1.0f - tb->val) * h;
-        CanvasDisc(c, mx, my, (float)S(tb, 7) + 1.0f);
-        CanvasFill(c, 0x000000, 140);
-        CanvasDisc(c, mx, my, (float)S(tb, 7));
-        CanvasFill(c, 0xFFFFFF);
-        CanvasDisc(c, mx, my, (float)S(tb, 5));
-        CanvasFill(c, st->custom);
-        float hy = hb.top + 0.5f + tb->hue / 360.0f * hh, t = (float)S(tb, 3);
-        CanvasRoundRect(c, hb.left - t - 1, hy - t - 1, hb.right + t + 1, hy + t + 1, t + 1);
-        CanvasFill(c, 0x000000, 140);
-        CanvasRoundRect(c, hb.left - t, hy - t, hb.right + t, hy + t, t);
-        CanvasFill(c, 0xFFFFFF);
-        const RECT& sw = tb->popSwatch;
-        float sr = (float)S(tb, 5);
-        CanvasRoundRect(c, (float)sw.left, (float)sw.top, (float)sw.right, (float)sw.bottom, sr);
-        CanvasFill(c, st->custom);
-        CanvasRoundRectStroke(c, (float)sw.left, (float)sw.top, (float)sw.right, (float)sw.bottom, sr, 1.0f);
-        CanvasFill(c, p.stroke, p.strokeAlpha * 2);
-        wsprintfW(text, L"#%06X", st->custom & 0xFFFFFF);
-        RECT tr = { sw.right + S(tb, 10), sw.top, tb->popHue.right, sw.bottom };
-        DrawText1(tb, c, text, tr, k.icon, DT_LEFT);
-    } else {
-        const RECT& tr = tb->popTrack;
-        float y = (float)tr.top + 0.5f, x0 = (float)tr.left, x1 = (float)tr.right;
-        float kx = x0 + SliderPos(st->widthPx) * (x1 - x0), hw = (float)S(tb, 2);
-        CanvasSegment(c, x0, y, x1, y, hw);
-        CanvasFill(c, p.divider, p.dividerAlpha * 2);
-        CanvasSegment(c, x0, y, kx, y, hw);
-        CanvasFill(c, k.accent);
-        CanvasDisc(c, kx, y, (float)S(tb, 9));
-        CanvasFill(c, 0x000000, 70);
-        CanvasDisc(c, kx, y, (float)S(tb, 8));
-        CanvasFill(c, 0xFFFFFF);
-        CanvasDisc(c, kx, y, (float)S(tb, 5));
-        CanvasFill(c, k.accent);
-        wsprintfW(text, L"%d px", st->widthPx);
-        RECT lr = { tr.right + S(tb, 14), b.top, b.right - S(tb, 10), b.bottom };
-        DrawText1(tb, c, text, lr, p.sub, DT_RIGHT);
-    }
-}
-
-void TbDraw(const Toolbar* tb, Canvas* c, const TbState* st)
-{
-    if (!tb->visible) return;
-    const TbColors& k = tb->colors;
-    const LitePalette& p = tb->pal;
-    float r = (float)S(tb, 14);
-    float ir = (float)S(tb, 9);
-    const RECT& b = tb->box;
-    RECT test, barClip = b;
-    int shPad = S(tb, 16);
-    InflateRect(&barClip, shPad, shPad);
-    if (IntersectRect(&test, &barClip, &c->clip)) {
-        Panel(tb, c, b, r);
-        for (int i = 0; i < tb->mainCount; i++) {
-            const RECT& it = tb->items[i];
-            int id = tb->ids[i];
-            if (i > 0 && IsGroupStart(id)) {
-                float dx = (float)it.left - S(tb, 6);
-                float cy = (b.top + b.bottom) * 0.5f, hh = (float)S(tb, 10);
-                CanvasSegment(c, dx, cy - hh, dx, cy + hh, 0.5f);
-                CanvasFill(c, p.divider, p.dividerAlpha);
-            }
-            if (!IntersectRect(&test, &it, &c->clip)) continue;
-            bool selected = id == TB_TOOL + st->tool;
-            DWORD ink = k.icon;
-            if (id == TB_CONFIRM) {
-                CanvasRoundRect(c, (float)it.left, (float)it.top, (float)it.right, (float)it.bottom, ir);
-                CanvasFill(c, p.confirm, id == tb->hover ? 225 : 255);
-                ink = p.onConfirm;
-            } else if (selected) {
-                CanvasRoundRect(c, (float)it.left, (float)it.top, (float)it.right, (float)it.bottom, ir);
-                CanvasFill(c, k.accent, id == tb->hover ? 225 : 255);
-                ink = k.accentIcon;
-            } else if (id == TB_CANCEL && id == tb->hover) {
-                CanvasRoundRect(c, (float)it.left, (float)it.top, (float)it.right, (float)it.bottom, ir);
-                CanvasFill(c, p.danger, p.dark ? 165 : 205);
-                ink = 0xFFFFFF;
-            } else if (id == tb->hover) {
-                CanvasRoundRect(c, (float)it.left, (float)it.top, (float)it.right, (float)it.bottom, ir);
-                CanvasFill(c, p.hover, p.hoverAlpha);
-            }
-            DrawItemIcon(tb, c, id, it, ink, st);
-        }
-    }
-    const RECT& f = tb->fbox;
-    RECT fClip = f;
-    InflateRect(&fClip, shPad, shPad);
-    if (tb->textBar && st->text && IntersectRect(&test, &fClip, &c->clip)) {
-        Panel(tb, c, f, r);
-        const TextStyle& ts = *st->text;
-        for (int i = tb->mainCount; i < tb->count; i++) {
-            const RECT& it = tb->items[i];
-            int id = tb->ids[i];
-            if (i > tb->mainCount && IsGroupStart(id)) {
-                float dx = (float)it.left - S(tb, 6);
-                float cy = (f.top + f.bottom) * 0.5f, hh = (float)S(tb, 10);
-                CanvasSegment(c, dx, cy - hh, dx, cy + hh, 0.5f);
-                CanvasFill(c, p.divider, p.dividerAlpha);
-            }
-            if (!IntersectRect(&test, &it, &c->clip)) continue;
-            bool on = (id == TB_BOLD && ts.bold) || (id == TB_ITALIC && ts.italic) || (id == TB_UNDERLINE && ts.underline);
-            bool open = (id == TB_FONT && tb->pop == POP_FONT) || (id == TB_FONT_SIZE && tb->pop == POP_SIZE);
-            DWORD ink = k.icon;
-            if (on) {
-                CanvasRoundRect(c, (float)it.left, (float)it.top, (float)it.right, (float)it.bottom, ir);
-                CanvasFill(c, k.accent, id == tb->hover ? 225 : 255);
-                ink = k.accentIcon;
-            } else if (id == tb->hover || open) {
-                CanvasRoundRect(c, (float)it.left, (float)it.top, (float)it.right, (float)it.bottom, ir);
-                CanvasFill(c, p.hover, p.hoverAlpha);
-            }
-            if (id == TB_FONT || id == TB_FONT_SIZE) {
-                wchar_t text[LF_FACESIZE];
-                if (id == TB_FONT) lstrcpynW(text, ts.face[0] ? ts.face : st->defaultFace, LF_FACESIZE);
-                else wsprintfW(text, L"%d", ts.size);
-                RECT tr = { it.left + S(tb, 10), it.top, it.right - S(tb, 22), it.bottom };
-                DrawText1(tb, c, text, tr, ink, DT_LEFT);
-                Chevron(tb, c, it, ink);
-            } else {
-                const wchar_t* label = id == TB_BOLD ? L"B" : id == TB_ITALIC ? L"I" : L"U";
-                DrawText1(tb, c, label, it, ink, DT_CENTER, g_styleFonts[id - TB_BOLD]);
-            }
-        }
-    }
-    DrawGlassTooltip(c, tb->tip, tb->tipText, tb->tipFont, p, tb->dpi);
-    DrawPop(tb, c, st);
+    if (width <= kMinStrokeWidth) return 0;
+    if (width >= kMaxStrokeWidth) return 1;
+    return sqrtf((float)(width - kMinStrokeWidth) / (kMaxStrokeWidth - kMinStrokeWidth));
 }

@@ -17,12 +17,6 @@ public:
     const wchar_t* Name() const override { return L"Rectangle"; }
     wchar_t Key() const override { return L'B'; }
 
-    void DrawIcon(Canvas* c, float x, float y, float size, DWORD rgb) const override
-    {
-        CanvasRectStroke(c, x + size * 0.2f, y + size * 0.28f, x + size * 0.8f, y + size * 0.72f, size * 0.06f);
-        CanvasFill(c, rgb);
-    }
-
     void Begin(Shape* s, POINT p) const override
     {
         ShapeAddPoint(s, p);

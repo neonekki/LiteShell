@@ -620,7 +620,7 @@ struct Page : PixelSource {
         SelectObject(dc, font);
         for (int i = 0; i < W * H; i++) ((DWORD*)bits)[i] = ground;
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RgbToColorref(color));
+        SetTextColor(dc, RGB(color >> 16 & 0xFF, color >> 8 & 0xFF, color & 0xFF));
         TextOutW(dc, X, Y, text, lstrlenW(text));
         GdiFlush();
         memcpy(px, bits, sizeof(px));
@@ -751,11 +751,10 @@ static void TestCanvas()
     Canvas d;
     for (int i = 0; i < W * H; i++) px[i] = 0;
     CHECK(CanvasInit(&d, px, W, 100, 50, clip, nullptr, mask, W * H));
-    CanvasRectStroke(&d, 110.0f, 55.0f, 120.0f, 65.0f, 0.5f);   // edges at x 109.5..110.5
+    CanvasRoundRect(&d, 109.5f, 55.0f, 120.0f, 65.0f, 0.0f);
     CanvasFill(&d, 0xFFFFFF);
     DWORD half = px[(60 - 50) * W + 9];
     CHECK((half & 0xFF) >= 126 && (half & 0xFF) <= 129);
-    CHECK(px[(60 - 50) * W + 15] == 0);   // outline only
     CHECK(!CanvasInit(&d, px, W, 100, 50, clip, nullptr, mask, W * H - 1));   // mask too small
 }
 
@@ -809,21 +808,6 @@ static void TestCanvasMasks()
         { -10.5f, 40.5f, 60.5f, 90.5f }, { -10.25f, 40.75f, 60.25f, 90.25f }, { 60.0f, 90.0f, -10.0f, 40.0f },
         { -100.0f, 0.0f, 200.0f, 200.0f }, { -100.0f, 40.5f, 20.5f, 60.5f }, { 10.5f, 50.5f, 13.5f, 53.5f },
     };
-    for (const float* q : rects)
-        for (float hw : { 0.5f, 1.0f, 3.25f }) {
-            CanvasRectStroke(&c, q[0], q[1], q[2], q[3], hw);
-            float l = fminf(q[0], q[2]), r = fmaxf(q[0], q[2]), t = fminf(q[1], q[3]), b = fmaxf(q[1], q[3]);
-            auto span = [](int v, float lo, float hi) { return Unit(fminf(v + 1.0f, hi) - fmaxf((float)v, lo)); };
-            bool hollow = r - hw > l + hw && b - hw > t + hw;
-            for (int y = 0; y < H; y++)
-                for (int x = 0; x < W; x++) {
-                    float cov = span(x + OX, l - hw, r + hw) * span(y + OY, t - hw, b + hw);
-                    if (hollow) cov -= span(x + OX, l + hw, r - hw) * span(y + OY, t + hw, b - hw);
-                    want[y * W + x] = (BYTE)(Unit(cov) * 255.0f + 0.5f);
-                }
-            check();
-        }
-
     for (const float* q : rects)
         for (float radius : { 0.0f, 4.0f, 30.0f }) {
             if (q[0] > q[2]) continue;

@@ -343,15 +343,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     ExportCtx ctx = { frames, count, now, &current };
     OverlayInput oin = { frames, count, windows, windowCount, &s, startMode, state.customColor, ExportNow, &ctx, state.text };
     if (oin.textStyle.size <= 0) oin.textStyle.size = s.fontSize;
-    // shortcut: shows nothing until every monitor is there. Give the overlay CaptureWaitFirst, first and CaptureOthers() instead once it takes them
-    WaitForSingleObject(CaptureOthers(), INFINITE);
-    int kept = 0;
-    for (int i = 0; i < count; i++)
-        if (frames[i].img.px) frames[kept++] = frames[i];
-    oin.count = ctx.count = count = kept;
+    oin.waitFirst = CaptureWaitFirst;
+    oin.first = first;
+    oin.others = CaptureOthers();
     OverlayResult res = {};
     g_overlayOpen = true;
-    OverlayAction action = count ? OverlayRun(&oin, &res) : OVERLAY_FAILED;
+    OverlayAction action = OverlayRun(&oin, &res);
     g_overlayOpen = false;
     WaitForSingleObject(CaptureOthers(), INFINITE);   // it writes into frames, and the user can be fast
     OverlayReleaseGraphics();

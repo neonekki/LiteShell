@@ -1,129 +1,116 @@
-// The annotation toolbar: one rounded row attached to the selection. Select and the drawing
-// tools, the palette dots, the custom color swatch, the thickness button, undo, redo, then
-// Save, Finish, Cancel. The custom swatch and the thickness button open a popover: a hue and
-// saturation/brightness picker, or a thickness slider.
-// The text format bar is a second row on the far side of the toolbar from the selection,
-// shown for text: font family, font size, bold, italic, underline. Family and size open a
-// scrolling list; the family list holds the fonts installed on this PC.
-// Layout and hit testing are in virtual-screen pixels; drawing goes through a Canvas.
+// The overlay's bars and flyouts, as lists of items: the capture bar (Region, Window, Full screen), the edit bar at a
+// finished selection, and what their buttons open. This file knows how they are laid out and what they look like;
+// overlay.cpp decides when they show and what a press does.
+// Positions are virtual-screen pixels.
 #pragma once
-#include <windows.h>
-#include "app/theme.h"
+#include "app/panel.h"
 #include "common/settings.h"
 #include "core/capture.h"
-#include "tools/canvas.h"
 #include "tools/tool.h"
 
-// Hit ids. Tools are TB_TOOL + TOOL_* id, palette dots TB_COLOR + index.
-enum { TB_NONE = -1, TB_TOOL = 0, TB_COLOR = 10, TB_CUSTOM = 16, TB_WIDTH = 20, TB_UNDO, TB_REDO, TB_SAVE, TB_COPY,
-       TB_CONFIRM, TB_CANCEL, TB_FONT = 30, TB_FONT_SIZE, TB_BOLD, TB_ITALIC, TB_UNDERLINE };
-
-// Popover kinds, and the parts TbPopHit returns. A list row i is POPHIT_ROW + i.
-enum { POP_NONE = 0, POP_COLOR, POP_WIDTH, POP_FONT, POP_SIZE };
-enum { POPHIT_OUTSIDE = -1, POPHIT_BACK = 0, POPHIT_SV, POPHIT_HUE, POPHIT_TRACK, POPHIT_SCROLL, POPHIT_ROW = 100 };
-
-const int kTbMaxItems = 32;
-const int kMinStrokeWidth = 1, kMaxStrokeWidth = 64;   // thickness slider range, pixels at 100%
-
-struct TbColors {
-    DWORD back, edge, icon, hover, accent, accentIcon;   // 0xRRGGBB
+// What an item does. The overlay's Press takes these from the mouse, the keyboard and screen readers.
+enum {
+    UI_NONE = 0,
+    UI_REGION, UI_WINDOW, UI_FULL, UI_FULL_MENU, UI_CLOSE,
+    UI_MODE_MENU, UI_INK, UI_FONT, UI_FONT_SIZE, UI_BOLD, UI_ITALIC, UI_UNDERLINE,
+    UI_UNDO, UI_REDO, UI_SAVE, UI_SAVE_AS, UI_SAVE_MENU, UI_COPY, UI_MORE,
+    UI_SPECTRUM, UI_HUE, UI_WIDTH,
+    UI_TOOL = 40,        // + TOOL_*
+    UI_COLOR = 60,       // + palette index; the palette's count is the custom color
+    UI_SCREEN = 80,      // + index: 0 the monitor of the bar, 1..n the monitors, n + 1 all of them
+    UI_ROW = 1000,       // + row of the font or size list
+    UI_THUMB = -1,       // the list's scroll bar
 };
 
-struct TbState {             // what the buttons show
-    int tool;                // TOOL_*
-    int colorIndex;          // palette index, or paletteCount for the custom color
-    DWORD custom;            // custom color, 0xRRGGBB
-    int widthPx;             // thickness at 100% scaling
-    bool canUndo, canRedo;
-    const TextStyle* text;   // the format bar's values; face empty means defaultFace
-    const wchar_t* defaultFace;
+enum Look { LOOK_BUTTON, LOOK_LABEL, LOOK_CHEVRON, LOOK_ACCENT, LOOK_COMBO, LOOK_INK, LOOK_CLOSE, LOOK_ROW, LOOK_COLOR,
+            LOOK_SPECTRUM, LOOK_HUE, LOOK_SLIDER, LOOK_LINE };
+
+struct Item {
+    int id, look;
+    RECT r;
+    wchar_t glyph;               // Segoe Fluent Icons, 0 for none
+    bool on, off;                // chosen; disabled
+    bool opens;                  // opens a flyout
+    wchar_t text[LF_FACESIZE];   // shown on the item
+    wchar_t name[40];            // for the tooltip and screen readers, when it is not text
+    wchar_t keys[24];            // the shortcut, or the second text of a row
+    float hot, down;             // 0..1: how far the hover and press colors have faded in
 };
 
-struct Toolbar {
-    bool visible;
-    bool frost;              // bar_style=blur
-    bool dark;
+const int kMaxItems = 32;
+
+struct Panel {
+    bool up;                     // wanted on the screen
+    float show, alpha;           // 0..1: how far it has moved in, and its opacity
+    int from;                    // it moves in from this many pixels lower (negative: higher)
     int monitor;
     UINT dpi;
-    RECT monRect;            // the monitor the toolbar is on
-    HFONT tipFont;
-    UINT tipDpi;
     RECT box;
-    RECT items[kTbMaxItems];
-    int ids[kTbMaxItems];
-    int count;               // main items first, then the format bar's
-    int mainCount;
-    bool textBar;            // the format bar is shown
-    RECT fbox;               // the format bar, empty when hidden
-    int hover;               // hit id under the cursor
-    RECT tip;                // tooltip box of the hovered item, empty if none
-    wchar_t tipText[48];
-    TbColors colors;
-    LitePalette pal;
-    const Settings* s;
-    bool popBelow;           // popovers open below the toolbar (it sits below the selection)
-    int pop;                 // POP_*
-    RECT popBox;             // the open popover, empty if none
-    RECT popSv, popHue;      // color: saturation/brightness square and hue bar
-    RECT popSwatch;          // color: preview of the picked color, hex text to its right
-    RECT popTrack;           // thickness: slider track, the knob center runs left to right
-    float hue, sat, val;     // color popover state: 0..360, 0..1, 0..1
-    RECT popRows, popBar;    // list: the rows, the scroll bar track
-    int rowH, rowsShown;     // list: row height, rows that fit
-    int listScroll;          // list: first row shown
-    int listSel;             // list: the current value's row, moved by the arrow keys and typing
-    int listHover;           // list: row under the cursor, -1 if none
+    Item items[kMaxItems];
+    int count;
+    float pill;                  // capture bar: where the accent bar under the chosen mode is, as an x offset
+    bool stale, stalePlate;      // the content, or also the background, must be drawn again
+    RECT drawn;                  // what it covers on the screen now, at drawnAlpha
+    int drawnAlpha;
+    Layer layer;
 };
 
-void TbInit(Toolbar* tb, const Settings* s);
-void TbFree(Toolbar* tb);
+// Everything the bars show. Compared as bytes, so clear it before filling it.
+struct UiState {
+    int mode;                    // MODE_*
+    int tool;                    // TOOL_*
+    int inkFor;                  // the TOOL_* whose options show: the picked shape's, else the tool
+    int colorIndex;              // palette index, or the palette's count for the custom color
+    DWORD color, custom;         // 0xRRGGBB
+    int width;                   // stroke width at 100%
+    TextStyle text;              // face is never empty
+    bool canUndo, canRedo, copied;
+};
 
-// Places the toolbar for the selection sel ([ui] toolbar_position), or hides it when show is false.
-void TbPlace(Toolbar* tb, bool show, RECT sel, const MonitorFrame* frames, int count);
-// Sets the hovered item and its tooltip. measureDC is any memory DC.
-void TbSetHover(Toolbar* tb, int hit, HDC measureDC);
+enum { FLY_NONE, FLY_MODES, FLY_SCREENS, FLY_SAVE, FLY_MORE, FLY_INK, FLY_FONTS, FLY_SIZES };
 
-int TbHitTest(const Toolbar* tb, POINT p);
-bool TbContains(const Toolbar* tb, POINT p);   // on the toolbar or the format bar
-// Shows or hides the format bar. Closes a family or size list when it hides.
-void TbShowText(Toolbar* tb, bool show);
-RECT TbExtent(const Toolbar* tb);   // box plus the tooltip, empty when hidden
+struct Flyout {
+    Panel p;
+    int kind;                    // FLY_*
+    int opener;                  // the item it belongs to
+    int room;                    // the free height beside its bar
+    int first, rows, total;      // lists: first row shown, rows that fit, all rows
+    float hue, sat, val;         // the custom color's place in the picker: 0..360, 0..1, 0..1
+};
 
-// Draws into c; c->dc is needed for the tooltip text.
-void TbDraw(const Toolbar* tb, Canvas* c, const TbState* st);
+// Builders lay a panel out with its top left at 0,0; the fades of items that stay are kept. PanelMove places it.
+void CaptureBarBuild(Panel* p, const UiState& st, int maxWidth);
+void EditBarBuild(Panel* p, const UiState& st, const Settings& s, int maxWidth);
+void FlyoutBuild(Flyout* f, const UiState& st, const Settings& s, const MonitorFrame* frames, int count);
+void TipBuild(Panel* p, const Item& it);
+void SizeBuild(Panel* p, int w, int h);
+void PanelMove(Panel* p, int x, int y);
 
-// Frosted panel for bar_style=blur: the frozen screen under box (c->source), blurred by
-// blurPx, tinted with tint at tintAlpha, inside an edge line. Corner radius r.
-// True when drawn or when box is outside the clip (nothing to draw). False when there is
-// no source or no memory; the caller then draws a solid panel.
-bool DrawFrost(Canvas* c, RECT box, float r, int blurPx, DWORD tint, int tintAlpha, DWORD edge);
-// Shared LiteStart-style floating panel (drop shadow + optional frost blur + tint + top sheen + hairline rim).
-// Returns true when drawn (or outside clip); false falls back to solid.
-void DrawGlassPanel(Canvas* c, RECT box, float r, bool frost, const LitePalette& p, UINT dpi);
-// Shared frosted mini-pill tooltip matching LiteStart's elevated popups.
-void DrawGlassTooltip(Canvas* c, RECT tip, const wchar_t* text, HFONT font, const LitePalette& p, UINT dpi);
-// The tint alpha for a theme: dark panels keep more of the screen than light ones.
-int FrostAlpha(bool dark);
+// st: null for tooltips and the size label. focus: the item with the keyboard's focus ring, or UI_NONE.
+void PanelDraw(Panel* p, const UiState* st, const Settings& s, const Flyout* f, int focus, bool acrylic, const RECT& monitor,
+               SceneFn scene);
 
-// Name and shortcut of an item, for tooltips and logs.
-void TbItemName(int id, wchar_t* out, int cch);
+const Item* PanelHit(const Panel* p, POINT at);   // null outside its items
+const Item* PanelFind(const Panel* p, int id);
+const wchar_t* ItemName(const Item& it);
+bool ItemFocusable(const Item& it);
 
-// Opens popover kind under its toolbar button. color seeds the picker. Closes any other.
-void TbOpenPop(Toolbar* tb, int kind, DWORD color);
-void TbClosePop(Toolbar* tb);
-int TbPopHit(const Toolbar* tb, POINT p);   // POPHIT_*
-// Opens the family (POP_FONT) or size (POP_SIZE) list with the row of face or size picked.
-void TbOpenList(Toolbar* tb, int kind, const wchar_t* face, int size);
-void TbListScroll(Toolbar* tb, int rows);        // positive scrolls down
-void TbListSelect(Toolbar* tb, int row);         // picks row and scrolls it into view
-bool TbListFind(Toolbar* tb, const wchar_t* prefix);   // picks the first row starting with prefix
-int TbListCount(const Toolbar* tb);
-const wchar_t* TbFontAt(int row);                // a family list row
-int TbSizeAt(int row);                           // a size list row, pixels at 100%
-int TbSizeStep(int size, int dir);               // the next listed size up (dir 1) or down (-1)
-// Moves the picker or the slider to p for part (POPHIT_SV, _HUE or _TRACK), or the list's
-// scroll bar (POPHIT_SCROLL). Sets *color or *widthPx; returns true when something moved.
-bool TbPopDrag(Toolbar* tb, int part, POINT p, DWORD* color, int* widthPx);
+// Where the edit bar goes. The monitor: the pointer's when the selection reaches it, else the one that shows most of it.
+int BarMonitor(const RECT& sel, const MonitorFrame* frames, int count, POINT pointer);
+// size and the result include no shadow. *side: 1 below the selection, -1 above it, 0 inside at its bottom.
+RECT BarBox(const RECT& sel, SIZE size, const RECT& monitor, UINT dpi, int position, int* side);
+// The size label's place: at the top left of sel, or its bottom left with below. Always on a monitor.
+RECT LabelBox(const RECT& sel, SIZE size, const RECT& monitor, UINT dpi, bool below);
 
-int SliderWidth(float t);                                    // 0..1 to a thickness, finer at the thin end
-float SliderPos(int widthPx);
+const wchar_t* FontAt(int row);                   // the fonts on this PC, sorted
+int SizeAt(int row);                              // text sizes, pixels at 100%
+int SizeStep(int size, int dir);                  // the next size up (1) or down (-1)
+int ListFind(const Flyout* f, const wchar_t* prefix);   // first row that starts with prefix, -1 if none
+void ListReveal(Flyout* f, int row);              // scrolls until row shows
+RECT ListThumb(const Flyout* f);                  // the scroll bar's thumb, empty when every row fits
+void ToolbarFree();
+
+const int kMinStrokeWidth = 1, kMaxStrokeWidth = 64;
+float Unit(float v, float lo, float hi);          // where v lies between lo and hi, 0..1
+int SliderWidth(float t);                         // 0..1 to a stroke width, finer at the thin end
+float SliderPos(int width);

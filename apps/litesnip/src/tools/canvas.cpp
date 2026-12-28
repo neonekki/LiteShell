@@ -206,37 +206,6 @@ void CanvasRoundRectStroke(Canvas* c, float l, float t, float r, float b, float 
     }
 }
 
-// Soft ambient drop shadow strictly outside the panel (leaves the translucent interior clean).
-void CanvasDropShadow(Canvas* c, float l, float t, float r, float b, float radius, float spread, float offsetY)
-{
-    if (r <= l || b <= t || spread <= 0.5f) return;
-    RECT rr;
-    if (!Range(c, l - spread, t + offsetY - spread, r + spread, b + offsetY + spread, &rr)) return;
-    float cx = (l + r) * 0.5f, cy = (t + b) * 0.5f, hx = (r - l) * 0.5f, hy = (b - t) * 0.5f;
-    float rad = Minf(radius, Minf(hx, hy));
-    float scy = cy + offsetY;
-    float invSpread = 1.0f / spread;
-    for (int y = rr.top; y < rr.bottom; y++) {
-        float py = y + 0.5f;
-        float qy = fabsf(py - cy) - (hy - rad);
-        float sqy = fabsf(py - scy) - (hy - rad);
-        for (int x = rr.left; x < rr.right; x++) {
-            float px = x + 0.5f;
-            float qx = fabsf(px - cx) - (hx - rad);
-            float ox = Maxf(qx, 0.0f), oy = Maxf(qy, 0.0f);
-            float panelSd = sqrtf(ox * ox + oy * oy) + Minf(Maxf(qx, qy), 0.0f) - rad;
-            if (panelSd < -0.5f) continue;   // strictly inside the panel
-            float outerFade = Clamp01(panelSd + 0.5f);
-            float soy = Maxf(sqy, 0.0f);
-            float sd = sqrtf(ox * ox + soy * soy) + Minf(Maxf(qx, sqy), 0.0f) - rad;
-            if (sd >= spread) continue;
-            float u = sd <= 0.0f ? 1.0f : (1.0f - sd * invSpread);
-            float cov = u * u * u * outerFade;   // smooth cubic ambient falloff
-            if (cov > 0.004f) Put(c, x, y, cov);
-        }
-    }
-}
-
 void CanvasMask(Canvas* c, const BYTE* alpha, const RECT& r)
 {
     RECT part;
@@ -247,37 +216,6 @@ void CanvasMask(Canvas* c, const BYTE* alpha, const RECT& r)
         BYTE* m = &c->mask[(y - c->maskY) * c->maskW + (part.left - c->maskX)];
         for (int x = part.left; x < part.right; x++, m++, from++)
             if (*from > *m) *m = *from;
-    }
-}
-
-// Exact area of the pixel at x..x+1 inside lo..hi.
-static inline float Span(int x, float lo, float hi)
-{
-    return Clamp01(Minf(x + 1.0f, hi) - Maxf((float)x, lo));
-}
-
-void CanvasRectStroke(Canvas* c, float l, float t, float r, float b, float hw)
-{
-    if (r < l) { float s = l; l = r; r = s; }
-    if (b < t) { float s = t; t = b; b = s; }
-    float ol = l - hw, ot = t - hw, orr = r + hw, ob = b + hw;
-    float il = l + hw, it = t + hw, ir = r - hw, ib = b - hw;
-    bool hollow = ir > il && ib > it;
-    RECT rr;
-    if (!Range(c, ol, ot, orr, ob, &rr)) return;
-    int holeL = (int)Maxf(ceilf(il), (float)rr.left), holeR = (int)floorf(ir);
-    for (int y = rr.top; y < rr.bottom; y++) {
-        float oy = Span(y, ot, ob), iy = hollow ? Span(y, it, ib) : 0.0f;
-        bool hole = iy == 1.0f && holeR > holeL;
-        for (int x = rr.left; x < rr.right; x++) {
-            if (hole && x == holeL) {   // nothing is drawn between the two sides
-                x = holeR - 1;
-                continue;
-            }
-            float cov = Span(x, ol, orr) * oy;
-            if (hollow) cov -= Span(x, il, ir) * iy;
-            if (cov > 0.0f) Put(c, x, y, cov);
-        }
     }
 }
 

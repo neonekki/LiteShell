@@ -57,7 +57,6 @@ void SettingsDefaults(Settings* s)
 
     s->clipboardFormats = CLIP_PNG | CLIP_DIB;
 
-    s->theme = THEME_SYSTEM;
     s->barStyle = BAR_BLUR;
     s->toolbarPosition = TOOLBAR_AUTO;
 }

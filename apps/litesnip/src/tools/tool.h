@@ -33,7 +33,6 @@ struct Shape {
 
 bool ShapeAddPoint(Shape* s, POINT p);
 bool ShapeAppendText(Shape* s, const wchar_t* t, int n);
-void ShapeBackspace(Shape* s);
 bool ShapeCopy(Shape* dst, const Shape* src);   // deep copy; dst must be free
 void ShapeFree(Shape* s);
 void ShapeOffset(Shape* s, int dx, int dy);
@@ -44,8 +43,6 @@ public:
     virtual int Id() const = 0;
     virtual const wchar_t* Name() const = 0;    // tooltip, also the settings.ini name
     virtual wchar_t Key() const = 0;            // keyboard shortcut, an upper-case letter
-    // Toolbar icon centered in a box of size px at (x, y).
-    virtual void DrawIcon(Canvas* c, float x, float y, float size, DWORD rgb) const = 0;
 
     // Making a shape: Begin at the press, Drag on every move, End at the release. End
     // returns false when the shape is empty and should be dropped.

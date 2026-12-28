@@ -366,14 +366,6 @@ public:
     wchar_t Key() const override { return L'T'; }
     bool TakesText() const override { return true; }
 
-    void DrawIcon(Canvas* c, float x, float y, float size, DWORD rgb) const override
-    {
-        float w = size * 0.07f;
-        CanvasSegment(c, x + size * 0.26f, y + size * 0.26f, x + size * 0.74f, y + size * 0.26f, w);
-        CanvasSegment(c, x + size * 0.5f, y + size * 0.26f, x + size * 0.5f, y + size * 0.76f, w);
-        CanvasFill(c, rgb);
-    }
-
     void Begin(Shape* s, POINT p) const override
     {
         // The click lands in the middle of the first line.

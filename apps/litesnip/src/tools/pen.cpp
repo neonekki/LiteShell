@@ -35,17 +35,6 @@ public:
     const wchar_t* Name() const override { return L"Pen"; }
     wchar_t Key() const override { return L'P'; }
 
-    void DrawIcon(Canvas* c, float x, float y, float size, DWORD rgb) const override
-    {
-        float w = size * 0.09f;
-        CanvasSegment(c, x + size * 0.78f, y + size * 0.22f, x + size * 0.36f, y + size * 0.64f, w * 1.6f);
-        CanvasFill(c, rgb);
-        float tip[6] = { x + size * 0.30f, y + size * 0.58f, x + size * 0.42f, y + size * 0.70f,
-                         x + size * 0.20f, y + size * 0.80f };
-        CanvasPolygon(c, tip, 3);
-        CanvasFill(c, rgb);
-    }
-
     void Begin(Shape* s, POINT p) const override { ShapeAddPoint(s, p); }
 
     void Drag(Shape* s, POINT p) const override

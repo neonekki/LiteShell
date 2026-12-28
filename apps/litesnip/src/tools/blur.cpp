@@ -18,21 +18,6 @@ public:
     const wchar_t* Name() const override { return L"Hide"; }
     wchar_t Key() const override { return L'U'; }
 
-    // A 3 x 3 checker of squares: what the mosaic looks like.
-    void DrawIcon(Canvas* c, float x, float y, float size, DWORD rgb) const override
-    {
-        float cell = size * 0.2f, x0 = x + size * 0.2f, y0 = y + size * 0.2f;
-        for (int i = 0; i < 3; i++)
-            for (int j = 0; j < 3; j++) {
-                if ((i + j) % 2) continue;
-                float l = x0 + j * cell, t = y0 + i * cell;
-                CanvasRoundRect(c, l, t, l + cell, t + cell, 0.0f);
-            }
-        CanvasFill(c, rgb);
-        CanvasRectStroke(c, x0, y0, x0 + 3 * cell, y0 + 3 * cell, size * 0.03f);
-        CanvasFill(c, rgb, 160);
-    }
-
     void Begin(Shape* s, POINT p) const override
     {
         ShapeAddPoint(s, p);

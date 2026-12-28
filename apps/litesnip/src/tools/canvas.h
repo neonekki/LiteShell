@@ -52,9 +52,6 @@ void CanvasPolygon(Canvas* c, const float* xy, int n, float round = 0);         
                                                                                            // round: radius of the corners
 void CanvasRoundRect(Canvas* c, float l, float t, float r, float b, float radius);         // filled
 void CanvasRoundRectStroke(Canvas* c, float l, float t, float r, float b, float radius, float width); // inside edges
-void CanvasDropShadow(Canvas* c, float l, float t, float r, float b, float radius, float spread, float offsetY); // outside only
-void CanvasRectStroke(Canvas* c, float l, float t, float r, float b, float halfWidth);     // square corners,
-                                                                                           // centered on the edges
 void CanvasMask(Canvas* c, const BYTE* alpha, const RECT& r);                              // ready-made coverage of r
 
 // Blends the built coverage in color (0xRRGGBB) at alpha 0..255, then clears the mask.
@@ -82,7 +79,3 @@ template <class Build> void CanvasInk(Canvas* c, DWORD rgb, float size, Build bu
 DWORD HsvToRgb(float h, float s, float v);                 // 0..360, 0..1, 0..1 to 0xRRGGBB
 void RgbToHsv(DWORD rgb, float* h, float* s, float* v);
 
-inline DWORD RgbToColorref(DWORD rgb)
-{
-    return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
-}
