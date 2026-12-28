@@ -60,8 +60,11 @@ static void Arrange(Grid const& grid, double width)
 {
     const auto control = grid.Children().GetAt(grid.Children().Size() - 1).as<FrameworkElement>();
     if (Grid::GetColumnSpan(control) > 1) return;   // always below
-    const auto pad = grid.Padding();
-    const bool below = width - pad.Left - pad.Right - control.DesiredSize().Width < kRoomForText;
+    const auto pad = grid.Padding(), margin = control.Margin();
+    // Without its margin, which depends on the answer: a width that says "below" and then "beside" again never settles,
+    // and XAML stops all layout.
+    const double own = control.DesiredSize().Width - margin.Left - margin.Right;
+    const bool below = width - pad.Left - pad.Right - own < kRoomForText;
     if (below == (Grid::GetRow(control) == 1)) return;
     Grid::SetRow(control, below ? 1 : 0);
     Grid::SetColumn(control, below ? 1 : 2);
@@ -112,6 +115,9 @@ static Card MakeInside(std::wstring const& glyph, std::wstring const& title, std
         Grid::SetColumn(e, 2);
         card.grid.Children().Append(e);
         card.grid.SizeChanged([](IInspectable const& s, SizeChangedEventArgs const& a) { Arrange(s.as<Grid>(), a.NewSize().Width); });
+        e.SizeChanged([](IInspectable const& s, SizeChangedEventArgs const&) {   // a longer shortcut or name
+            if (const auto grid = s.as<FrameworkElement>().Parent().try_as<Grid>()) Arrange(grid, grid.ActualWidth());
+        });
     }
     return card;
 }
