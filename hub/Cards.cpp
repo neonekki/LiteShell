@@ -80,6 +80,7 @@ void Card::Below() const
     Grid::SetColumnSpan(control, 3);
     control.HorizontalAlignment(HorizontalAlignment::Stretch);
     control.Margin({ 0, 0, 0, 0 });
+    title.Margin({ 0, 0, 0, 8 });
 }
 
 static Card MakeInside(std::wstring const& glyph, std::wstring const& title, std::wstring const& description, UIElement const& control)

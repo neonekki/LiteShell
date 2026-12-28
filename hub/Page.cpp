@@ -25,7 +25,9 @@ HubPage::HubPage(int id, std::wstring const& title) : id(id)
     m_problems = StackPanel();
     m_problems.Spacing(4);
     Add(m_problems);
-    scroll.Content(body);
+    Grid center;   // ScrollViewer itself puts content with a MaxWidth in the wrong place
+    center.Children().Append(body);
+    scroll.Content(center);
     Grid::SetRow(m_message, 1);
     Grid::SetRow(scroll, 2);
     root.Children().Append(heading);

@@ -131,15 +131,16 @@ namespace winrt::LiteShellHub::implementation
     {
         WINDOWPLACEMENT p{ sizeof p };
         RECT& r = p.rcNormalPosition;
-        unsigned dpi = 0;
-        if (swscanf_s(Settings(kSuite).Get(L"hub", L"window", L"").c_str(), L"%ld,%ld,%ld,%ld,%u,%u", &r.left, &r.top, &r.right, &r.bottom, &p.showCmd, &dpi) != 6 ||
+        if (swscanf_s(Settings(kSuite).Get(L"hub", L"window", L"").c_str(), L"%ld,%ld,%ld,%ld,%u", &r.left, &r.top, &r.right, &r.bottom, &p.showCmd) != 5 ||
             r.right - r.left < 200 || r.bottom - r.top < 200) {
             const double scale = GetDpiForWindow(hwnd) / 96.;
             AppWindow().Resize({ int(1100 * scale), int(750 * scale) });
             return;
         }
         p.showCmd = p.showCmd == SW_SHOWMAXIMIZED ? SW_SHOWMAXIMIZED : SW_HIDE;
+        const UINT dpi = GetDpiForWindow(hwnd);
         SetWindowPlacement(hwnd, &p);
+        if (GetDpiForWindow(hwnd) != dpi) SetWindowPlacement(hwnd, &p);   // it was resized for the other monitor's scale
     }
 
     void MainWindow::SavePlace()
@@ -149,7 +150,7 @@ namespace winrt::LiteShellHub::implementation
         const RECT& r = p.rcNormalPosition;
         const bool maximized = p.showCmd == SW_SHOWMAXIMIZED || (p.showCmd == SW_SHOWMINIMIZED && (p.flags & WPF_RESTORETOMAXIMIZED));
         wchar_t text[96];
-        swprintf_s(text, L"%ld,%ld,%ld,%ld,%u,%u", r.left, r.top, r.right, r.bottom, maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL, GetDpiForWindow(hwnd));
+        swprintf_s(text, L"%ld,%ld,%ld,%ld,%u", r.left, r.top, r.right, r.bottom, maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
         Save(kSuite, L"hub", L"window", text);
         if (m_page) Save(kSuite, L"hub", L"page", std::to_wstring(m_page->id));
     }
@@ -203,9 +204,11 @@ namespace winrt::LiteShellHub::implementation
 
         AppBar().PaneToggleRequested([this](TitleBar const&, IInspectable const&) { Nav().IsPaneOpen(!Nav().IsPaneOpen()); });
         AppBar().BackRequested([this](TitleBar const&, IInspectable const&) { if (!m_back.empty()) Go(m_back.back(), L"", true); });
-        RootGrid().SizeChanged([this](IInspectable const&, SizeChangedEventArgs const& e) {
+        AppBar().SizeChanged([this](IInspectable const&, SizeChangedEventArgs const& e) {
             const double width = e.NewSize().Width;
-            Search().Width(std::clamp(width - 330, 170., 515.));
+            const bool narrow = width < 640;   // no room for the title and the search box
+            Search().Width(std::clamp(width - (narrow ? 346 : 410), 130., 515.));
+            VisualStateManager::GoToState(AppBar(), narrow ? L"Compact" : L"Expanded", false);
         });
         auto key = [this](Windows::System::VirtualKey k, Windows::System::VirtualKeyModifiers m, auto act) {
             Input::KeyboardAccelerator a;
@@ -255,6 +258,7 @@ namespace winrt::LiteShellHub::implementation
         if (!m_page || page != m_page->id) {
             if (back) m_back.pop_back();
             else if (m_page) m_back.push_back(m_page->id);
+            if (m_page) RefreshStatus();   // nobody tells when Lited is gone
             Swap(MakePage(page));
             SelectItem(page);
             AppBar().IsBackButtonEnabled(!m_back.empty());

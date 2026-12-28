@@ -359,6 +359,7 @@ void HubPage::MakeControl(Setting& s)
         GridView view;
         view.SelectionMode(ListViewSelectionMode::Single);
         view.Margin({ 0, 0, -8, -8 });   // the tiles' own distance
+        view.Padding({ 0, 0, 0, 0 });
         ScrollViewer::SetVerticalScrollMode(view, ScrollMode::Disabled);
         ScrollViewer::SetVerticalScrollBarVisibility(view, ScrollBarVisibility::Disabled);
         std::vector<std::wstring> values;

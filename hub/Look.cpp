@@ -62,25 +62,15 @@ static void PaintAccent(ResourceDictionary const& theme, LiteLook const& look)
 
 void LookLoad()
 {
-    static bool surfaces, accent;   // painted before, so Windows' own must be painted back
+    static bool painted;   // black surfaces, so Windows' own must be painted back
     LiteLookLoad(LITE_MODE_APP, &g_look);
     if (g_look.highContrast) return;
-    wchar_t path[MAX_PATH];
-    unsigned custom = 0;
-    bool hasCustom = false;
-    if (LiteSuiteSettingsFile(path, MAX_PATH)) {
-        IniDoc d;
-        IniInit(&d);
-        hasCustom = IniLoadFile(&d, path) == INI_OK && IniGetColor(&d, L"appearance", L"accent", &custom);
-        IniFree(&d);
-    }
-    if (!g_look.oled && !surfaces && !hasCustom && !accent) return;
     const auto themes = Application::Current().Resources().MergedDictionaries().GetAt(0).ThemeDictionaries();
     const auto dark = themes.Lookup(box_value(L"Default")).as<ResourceDictionary>();
-    if (g_look.oled || surfaces) PaintSurfaces(dark, g_look.oled ? kLiteOled : kLiteDark);
-    if (hasCustom || accent) PaintAccent(g_look.light ? themes.Lookup(box_value(L"Light")).as<ResourceDictionary>() : dark, g_look);
-    surfaces |= g_look.oled;
-    accent |= hasCustom;
+    if (g_look.oled || painted) PaintSurfaces(dark, g_look.oled ? kLiteOled : kLiteDark);
+    painted |= g_look.oled;
+    // Always: WinUI takes Windows' shades as they are, and shows black where Windows never worked one out.
+    PaintAccent(g_look.light ? themes.Lookup(box_value(L"Light")).as<ResourceDictionary>() : dark, g_look);
 }
 
 // WinUI's Mica and acrylic cannot be tinted, and OLED black needs its own tint.

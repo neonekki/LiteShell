@@ -6,6 +6,7 @@
     <!-- Pages sit on the window's own material, as in Windows Settings. -->
     <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent" />
     <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="TitleBarBackButtonBackgroundDisabled" Color="Transparent" />
     <Thickness x:Key="NavigationViewItemButtonMargin">16,2,4,2</Thickness>
 
     <Style x:Key="PageTitle" TargetType="TextBlock" BasedOn="{StaticResource TitleTextBlockStyle}">
