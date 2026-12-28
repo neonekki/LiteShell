@@ -1,21 +1,27 @@
 #include "app/overlay.h"
-#include "tools/effect.h"
-#include "tools/render.h"
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <oleacc.h>
+#include <imm.h>
+#include <math.h>
+#include <stdlib.h>
 #include <string.h>
-#include "app/modebar.h"
+#include <initializer_list>
+#include "app/access.h"
+#include "app/saveas.h"
 #include "app/toolbar.h"
 #include "common/log.h"
+#include "common/protocol.h"
 #include "tools/doc.h"
+#include "tools/effect.h"
+#include "tools/render.h"
+#include "tools/textedit.h"
 
-// Rendering is plain GDI. The one frame copy per monitor stays selected in a memory DC.
-// Each paint composes only the invalid rectangles, in bands of kBand rows, in one shared
-// band buffer: copy the frame, dim it with GdiAlphaBlend, copy the highlighted rectangle
-// back undimmed, draw its border, the annotations, the handles, the size readout, the mode
-// bar and the toolbar, then blit the band to the window. No second full-size bitmap exists,
-// and no GPU stack is loaded (PERF.md, Phase 2: Direct2D cost about 140 ms and over 100 MB
-// on this path). Annotations and the toolbar are anti-aliased by tools/canvas.
+// Input handlers only change the state in g. After each batch of input, Tick works out what has to be on the screen
+// (Targets), moves every fade and glide on (Animate), and invalidates what differs from the picture that is there
+// (Refresh). Paint then composes the invalid rectangles on the CPU, in bands of kBand rows in one shared buffer: the
+// frame dimmed, the highlighted rectangle as it was, the annotations, the selection frame, the finished pictures of the
+// bars. No second full-size bitmap exists, and no GPU stack is loaded: Direct2D cost about 140 ms and over 100 MB.
 //
 // Annotations are vectors in virtual-screen pixels, independent of the selection. They are
 // shown and exported clipped to the selection, so resizing the selection is the crop.
@@ -23,10 +29,19 @@
 struct OverlayWindow {
     HWND hwnd;
     const MonitorFrame* frame;
-    HDC frameDC;          // holds frame->img.dib
-    HGDIOBJ frameOld;
-    HFONT font;           // readout font for this monitor's DPI
+    bool shown;
+    float fade;           // 0..1: the dimmed picture over the live screen
+    HCURSOR cross;
 };
+
+struct View {             // the selection, or what a click would select, as it is on the screen
+    bool shown, grips;
+    RECT rc;
+    float grip;           // 0..1: how far the corner grips have grown
+};
+
+enum { GRAB_NONE = 0, GRAB_HANDLE, GRAB_DRAW, GRAB_MOVE, GRAB_SHAPE_HANDLE, GRAB_SELECTION, GRAB_TEXT, GRAB_ITEM };
+enum { ON_NONE = 0, ON_CAPTURE, ON_EDIT, ON_FLYOUT };   // the panels that take input, the topmost last
 
 struct OverlayState {
     const MonitorFrame* frames;
@@ -36,76 +51,98 @@ struct OverlayState {
     const Settings* s;
     OverlayWindow win[kMaxMonitors];
     RECT bounds;          // union of all monitors
-    int mode;             // MODE_REGION, MODE_WINDOW or MODE_FULLSCREEN
-    ModeBar bar;
-    POINT cursor;         // last known cursor position
-    bool pressed;         // left button down outside the bar
-    bool dragging;        // the press moved past kDragThreshold: region drag
-    bool hasSel;
-    POINT anchor;         // where the press started
-    POINT corner;         // the moving corner, also where the size readout sits
-    RECT sel;             // virtual-screen pixels, right and bottom exclusive
-    RECT readout;         // last readout box, virtual-screen pixels
-    OverlayAction action;
-    bool done;
-    // Shared paint resources.
-    HDC bandDC;
-    HBITMAP band;
-    HGDIOBJ bandOld;
-    int bandW;
-    HDC blackDC;          // 1x1 black, stretched by GdiAlphaBlend for the dim
-    HBITMAP black;
-    HGDIOBJ blackOld;
-    HBRUSH pillBrush, lightBrush, darkBrush;
-    DWORD* bandBits;
-    BYTE* mask;           // canvas coverage scratch, one band
-    int maskCap;
-
-    // Annotation.
-    Toolbar tb;
-    bool tbShown;         // toolbar placed for tbSel
-    RECT tbSel;
-    Doc doc;
-    int tool;             // TOOL_*
-    int colorIndex;       // palette index, or paletteCount for the custom color
-    DWORD customColor;    // 0xRRGGBB, from the color popover
-    int widthPx;          // stroke thickness at 100% scaling
-    int popPart;          // POPHIT_* being dragged while grab is GRAB_POP
-    TextStyle text;       // the text format bar: what new text gets
-    wchar_t typeAhead[LF_FACESIZE];   // letters typed into an open font or size list
-    int typeLen;
-    DWORD typeTick;       // GetTickCount of the last letter; a pause of 1 s starts over
-    bool eatReturn;       // Enter picked a list row; its WM_CHAR must not commit the text
+    HANDLE others;        // signaled when the other monitors' pictures are there, null after that
     OverlayExportFn exportNow;
     void* exportCtx;
     bool exporting;       // exportNow is running (a dialog may be up); input is ignored
     HWND prevForeground;  // the window that had the foreground before the capture
-    bool popRecord;       // pickedBefore holds the picked shape from before that drag
+    OverlayAction action;
+    bool done;
+    bool ready;           // the first picture is on the screen: the bars may come
+    double now;           // ms since the start
+
+    int mode;             // MODE_REGION, MODE_WINDOW or MODE_FULLSCREEN
+    POINT cursor;         // last known cursor position
+    int pick;             // Window mode: the window chosen with the arrow keys, else -1
+    bool pressed;         // left button down outside the bars
+    bool dragging;        // the press moved past kDragThreshold: region drag
+    bool hasSel;
+    POINT anchor;         // where the press started
+    POINT corner;         // the moving corner
+    RECT sel;             // virtual-screen pixels, right and bottom exclusive
+
+    // Annotation.
+    Doc doc;
+    int tool;             // TOOL_*
+    int colorIndex;       // palette index, or paletteCount for the custom color
+    DWORD customColor;    // 0xRRGGBB
+    int widthPx;          // stroke thickness at 100% scaling
+    TextStyle text;       // what new text gets
     Shape live;           // shape being drawn or typed, valid while liveActive
     bool liveActive;
-    bool editingText;     // live is a text shape taking typed characters
+    TextEdit typed;       // the text taking typed characters: live, or a placed one
+    int typedIndex;       // that placed text, -1 for a new one
+    int picked;           // shape chosen with the Select tool, -1 if none
+    Shape before;         // the picked or edited shape as it was before a drag or an edit started
     int grab;             // GRAB_*: what the left button is doing, besides the selection drag
     int handle;           // selection handle 0..7, or the shape handle
-    RECT fixedSel;        // the selection when a handle drag started
+    RECT fixedSel;        // the selection when a drag of it started
     POINT grabDelta;      // press point minus the handle point, so a still handle changes nothing
-    int picked;           // shape chosen with the Select tool, -1 if none
-    Shape pickedBefore;   // its state when a move or handle drag started
     POINT last;           // last point of a move
-    RECT dirty;           // annotation area to repaint at the next Change
-    int handleHalf;       // half the side of a handle square, at the largest DPI
+    bool record;          // before holds the picked shape from before a slider drag
+    RECT dirty;           // annotation area to repaint
+    bool caretOn;
+    double caretDue;      // when the caret blinks next
+
+    // Bars.
+    Panel capture, bar, tip, label;
+    Flyout fly;
+    bool flyNew;          // opened, or scrolled: lay it out again
+    bool flyDown;         // it opens downward
+    UiState ui;           // what the bars were laid out for
+    RECT barSel;          // the selection the edit bar was placed for
+    int side;             // BarBox: where the edit bar is
+    int hotOn, hotId;     // item under the pointer
+    int downOn, downId;   // item the left button went down on
+    int focusOn, focusId; // item with the keyboard focus
+    int tipOn, tipId;     // item the tooltip belongs to, or will
+    double tipDue;        // when it shows, 0 for never
+    float pillFrom, pillTo, pillT;
+    double copiedUntil;   // the Copy button says "Copied" until then
+    int wheel;            // wheel movement below one notch
+    wchar_t typeAhead[LF_FACESIZE];   // letters typed into an open font or size list
+    int typeLen;
+    double typeTime;      // of the last letter; a pause of 1 s starts over
+    bool ateKey;          // OnKey used the key: no character follows
+
+    // On the screen.
+    View view;
+    RECT glideFrom, glideTo;   // the highlight on its way from window to window
+    float glideT, grip;
+    RECT seenSel;         // the selection the blurs were painted for
+    const MonitorFrame* scene;   // the monitor PanelDraw works on
+
+    // Paint resources.
+    HDC bandDC;
+    HBITMAP bandBmp;
+    HGDIOBJ bandOld;
+    DWORD* band;
+    int bandW;
+    BYTE* mask;           // canvas coverage scratch, one band
+    int dim;              // brightness outside the selection, 256 is full
+
     // Paint cost after the first frame, for the debug log.
-    bool measuring;
     int paints;
     long long paintTicks, paintMaxTicks;
+    int dragPaints;
+    double dragStart, dragLast, dragGap;
 };
-
-enum { GRAB_NONE = 0, GRAB_HANDLE, GRAB_DRAW, GRAB_MOVE, GRAB_SHAPE_HANDLE, GRAB_POP };
 static OverlayState g;
 
 static const wchar_t kClass[] = L"LiteSnipOverlay";
 static const int kDragThreshold = 3;   // pixels of movement before a press becomes a drag
-static const int kBand = 128;          // rows per compose band
-enum { CH_BAR = 1, CH_TB = 2 };   // Change flags: the mode bar or the toolbar must be repainted
+static const int kBand = 64;           // rows per compose band
+static const float kFade = 83, kMove = 167;   // ms
 
 // The frozen screen for the blur tool: the frames, limited to the selection.
 class FramesSource : public PixelSource {
@@ -117,7 +154,7 @@ public:
         for (int i = 0; i < g.count; i++) {
             const MonitorFrame& f = g.frames[i];
             RECT part;
-            if (!IntersectRect(&part, &r, &f.rc)) continue;
+            if (!f.img.px || !IntersectRect(&part, &r, &f.rc)) continue;
             for (int y = part.top; y < part.bottom; y++)
                 CopyMemory(out + (SIZE_T)(y - r.top) * w + (part.left - r.left),
                            f.img.px + (SIZE_T)(y - f.rc.top) * f.img.w + (part.left - f.rc.left),
@@ -128,17 +165,9 @@ public:
 };
 static FramesSource g_source;
 
-static OverlayWindow* FromHwnd(HWND hwnd)
-{
-    for (int i = 0; i < g.count; i++)
-        if (g.win[i].hwnd == hwnd) return &g.win[i];
-    return nullptr;
-}
-
-static int Scale(const OverlayWindow* w, int px)
-{
-    return MulDiv(px, (int)w->frame->dpi, 96);
-}
+static int Px(int px, UINT dpi) { return MulDiv(px, (int)dpi, 96); }
+static int Limit(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static bool Down(int vk) { return GetKeyState(vk) < 0; }
 
 static int MonitorIndexAt(POINT p)
 {
@@ -147,9 +176,43 @@ static int MonitorIndexAt(POINT p)
     return -1;
 }
 
-// ---- what is highlighted ----
+static UINT DpiAt(POINT p)
+{
+    int mi = MonitorIndexAt(p);
+    return mi < 0 ? 96 : g.frames[mi].dpi;
+}
 
-// The rectangle a click in Fullscreen mode would select: the monitor under p, or all.
+// ---- what is where ----
+
+static Panel* PanelOf(int on)
+{
+    return on == ON_CAPTURE ? &g.capture : on == ON_EDIT ? &g.bar : on == ON_FLYOUT ? &g.fly.p : nullptr;
+}
+
+// The panel under p, and its item there or null.
+static int BarAt(POINT p, const Item** it)
+{
+    *it = nullptr;
+    for (int on = ON_FLYOUT; on > ON_NONE; on--) {
+        const Panel* q = PanelOf(on);
+        if (!q->up || !PtInRect(&q->box, p)) continue;
+        *it = PanelHit(q, p);
+        return on;
+    }
+    return ON_NONE;
+}
+
+static const Item* Focused()
+{
+    return g.focusId ? PanelFind(PanelOf(g.focusOn), g.focusId) : nullptr;
+}
+
+static bool ListOpen()
+{
+    return g.fly.p.up && (g.fly.kind == FLY_FONTS || g.fly.kind == FLY_SIZES);
+}
+
+// The rectangle a click in Full screen mode would select: the monitor under p, or all.
 static RECT FullscreenTarget(POINT p)
 {
     if (g.s->fullscreenDefaultTarget == FS_ALL) return g.bounds;
@@ -157,21 +220,17 @@ static RECT FullscreenTarget(POINT p)
     return g.frames[i < 0 ? 0 : i].rc;
 }
 
-static bool OverBar(POINT p)
-{
-    return BarHitTest(&g.bar, p) != BAR_NONE;
-}
-
 // The rectangle shown undimmed: the selection, or what a click would select now.
 static bool Highlight(RECT* r)
 {
     if (g.dragging || g.hasSel) {
         *r = g.sel;
-        return r->right > r->left && r->bottom > r->top;
+        return !IsRectEmpty(r);
     }
-    if (g.pressed || OverBar(g.cursor) || g.bar.menuOpen) return false;
+    const Item* it;
+    if (g.fly.p.up || (g.pick < 0 && BarAt(g.cursor, &it))) return false;
     if (g.mode == MODE_WINDOW) {
-        int i = WindowsHitTest(g.windows, g.windowCount, g.cursor);
+        int i = g.pick >= 0 ? g.pick : WindowsHitTest(g.windows, g.windowCount, g.cursor);
         if (i < 0) return false;
         *r = g.windows[i].rc;
         return true;
@@ -183,89 +242,10 @@ static bool Highlight(RECT* r)
     return false;
 }
 
-// A finished selection: the toolbar, the handles and annotation apply.
+// A finished selection: the edit bar, the handles and annotation apply.
 static bool Finished()
 {
     return g.hasSel && !g.dragging;
-}
-
-// Where the readout sits: the moving corner of a drag or a handle, else the cursor.
-static POINT ReadoutAnchor()
-{
-    return (g.dragging || g.grab == GRAB_HANDLE) ? g.corner : g.cursor;
-}
-
-// ---- readout ----
-
-static int ReadoutText(const RECT& r, wchar_t* text)
-{
-    return wsprintfW(text, L"%d \x00D7 %d", r.right - r.left, r.bottom - r.top);
-}
-
-// Box of the readout in virtual-screen pixels: below and right of the anchor, flipped to
-// stay on the anchor's monitor. Empty when no readout is shown.
-static RECT ReadoutBox()
-{
-    RECT r = {}, h;
-    POINT at = ReadoutAnchor();
-    if (Finished() && g.grab != GRAB_HANDLE) at = POINT{ g.sel.left, g.sel.top };
-    int mi = MonitorIndexAt(at);
-    if (mi < 0 || !Highlight(&h) || !g.s->showDimensions) return r;
-    OverlayWindow* w = &g.win[mi];
-    wchar_t text[96];
-    int len = ReadoutText(h, text);
-    HGDIOBJ old = SelectObject(g.bandDC, w->font);
-    SIZE ts = {};
-    GetTextExtentPoint32W(g.bandDC, text, len, &ts);
-    SelectObject(g.bandDC, old);
-    int pad = Scale(w, 6), gap = Scale(w, 14);
-    int bw = ts.cx + 2 * pad, bh = ts.cy + 2 * pad;
-    const RECT& m = w->frame->rc;
-    if (Finished() && g.grab != GRAB_HANDLE) {
-        // Above the top left corner, out of the way of the toolbar; inside when no room.
-        int x = h.left, y = h.top - Scale(w, 8) - bh;
-        if (y < m.top) y = h.top + Scale(w, 8);
-        if (x < m.left) x = m.left;
-        if (x + bw > m.right) x = m.right - bw;
-        SetRect(&r, x, y, x + bw, y + bh);
-        return r;
-    }
-    int x = at.x + gap, y = at.y + gap;
-    if (x + bw > m.right) x = at.x - gap - bw;
-    if (y + bh > m.bottom) y = at.y - gap - bh;
-    if (x < m.left) x = m.left;
-    if (y < m.top) y = m.top;
-    SetRect(&r, x, y, x + bw, y + bh);
-    return r;
-}
-
-// ---- painting ----
-
-static bool EnsureBand(int width)
-{
-    if (g.band && g.bandW >= width) return true;
-    if (g.band) {
-        SelectObject(g.bandDC, g.bandOld);
-        DeleteObject(g.band);
-        g.band = nullptr;
-    }
-    BITMAPINFO bi = {};
-    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth = width;
-    bi.bmiHeader.biHeight = -kBand;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    void* bits;
-    g.band = CreateDIBSection(g.bandDC, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!g.band) return false;
-    g.bandOld = SelectObject(g.bandDC, g.band);
-    g.bandW = width;
-    g.bandBits = (DWORD*)bits;
-    if (g.mask) HeapFree(GetProcessHeap(), 0, g.mask);
-    g.maskCap = width * kBand;
-    g.mask = (BYTE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, g.maskCap);
-    if (!g.mask) g.maskCap = 0;
-    return true;
 }
 
 // The 8 selection handles: corners and edge midpoints, clockwise from the top left.
@@ -277,372 +257,441 @@ static POINT HandlePoint(const RECT& r, int i)
     return POINT{ xs[kx[i]], ys[ky[i]] };
 }
 
-static void DrawHandle(Canvas* c, POINT p, int half, DWORD fill)
+// Selection handle under p, -1 if none. The whole border is grabbable: a band along each
+// edge (10 px outside, 5 px inside, at 100% scaling) resizes that edge, and a larger box at
+// each corner (12 px inside) resizes both. Corners win over edges. The inside part stays
+// thin so drawing near the border still draws.
+static int SelHandleAt(POINT p)
 {
-    float cx = p.x + 0.5f, cy = p.y + 0.5f;
-    float r = (float)half + 0.8f;
-    CanvasDisc(c, cx, cy + 1.0f, r + 1.4f);
-    CanvasFill(c, 0x000000, 75);
-    CanvasDisc(c, cx, cy, r + 0.4f);
-    CanvasFill(c, g.bar.pal.accent);
-    CanvasDisc(c, cx, cy, r - 1.3f);
-    CanvasFill(c, fill);
+    if (!Finished()) return -1;
+    int dpi = (int)DpiAt(p);
+    int out = MulDiv(10, dpi, 96), in = MulDiv(5, dpi, 96), corner = MulDiv(12, dpi, 96);
+    const RECT& r = g.sel;
+    // Small selections: the inside reach never passes the middle, so both edges stay reachable.
+    int w = r.right - r.left, h = r.bottom - r.top;
+    int inX = in < w / 3 ? in : w / 3, inY = in < h / 3 ? in : h / 3;
+    int cX = corner < w / 3 ? corner : w / 3, cY = corner < h / 3 ? corner : h / 3;
+    if (p.x < r.left - out || p.x >= r.right + out || p.y < r.top - out || p.y >= r.bottom + out) return -1;
+    bool cl = p.x < r.left + cX, cr = p.x >= r.right - cX, ct = p.y < r.top + cY, cb = p.y >= r.bottom - cY;
+    bool nearL = p.x < r.left + inX, nearR = p.x >= r.right - inX;
+    bool nearT = p.y < r.top + inY, nearB = p.y >= r.bottom - inY;
+    // A corner needs the point near both of its edges, within the larger corner reach.
+    if ((nearL || nearT) && cl && ct) return 0;
+    if ((nearR || nearT) && cr && ct) return 2;
+    if ((nearR || nearB) && cr && cb) return 4;
+    if ((nearL || nearB) && cl && cb) return 6;
+    if (nearT) return 1;
+    if (nearR) return 3;
+    if (nearB) return 5;
+    if (nearL) return 7;
+    return -1;
 }
 
-static int HandleHalfAt(POINT p)
+static int ShapeCorners(const RECT& r, POINT* out)   // clockwise from the top left
 {
-    int mi = MonitorIndexAt(p);
-    return mi < 0 ? g.handleHalf : MulDiv(4, (int)g.frames[mi].dpi, 96);
+    out[0] = POINT{ r.left, r.top };
+    out[1] = POINT{ r.right - 1, r.top };
+    out[2] = POINT{ r.right - 1, r.bottom - 1 };
+    out[3] = POINT{ r.left, r.bottom - 1 };
+    return 4;
 }
 
-// Annotations inside the highlight hl, the live shape, the text caret, and the decoration
-// of the shape picked with the Select tool.
-static void DrawAnnotations(Canvas* band, const RECT& hl)
+// What a shape's box and handles go around: its bounds hold room for its shadow too.
+static RECT ShapeBox(const Shape& sh)
+{
+    RECT r = sh.bounds;
+    if (sh.tool != TOOL_BLUR) InflateRect(&r, -kShadowReach, -kShadowReach);
+    return r;
+}
+
+// Pen strokes and texts have no handles of their own: the corners of their box scale them.
+static int ShapeHandles(const Shape* sh, POINT* out)
+{
+    const ITool* t = ToolById(sh->tool);
+    const int n = t ? t->Handles(sh, out) : 0;
+    return n ? n : ShapeCorners(ShapeBox(*sh), out);
+}
+
+static int ShapeHandleAt(POINT p)
+{
+    if (g.picked < 0 || g.picked >= g.doc.count) return -1;
+    POINT hp[kMaxHandles];
+    int n = ShapeHandles(&g.doc.shapes[g.picked], hp);
+    for (int i = 0; i < n; i++) {
+        int d = Px(8, DpiAt(hp[i]));
+        if (p.x >= hp[i].x - d && p.x <= hp[i].x + d && p.y >= hp[i].y - d && p.y <= hp[i].y + d) return i;
+    }
+    return -1;
+}
+
+static int ShapeAt(POINT p) { return DocHitTest(&g.doc, p, Px(6, DpiAt(p))); }
+
+// The placed text under p, -1 if none.
+static int TextAt(POINT p)
+{
+    for (int i = g.doc.count - 1; i >= 0; i--)
+        if (g.doc.shapes[i].tool == TOOL_TEXT && ToolById(TOOL_TEXT)->HitTest(&g.doc.shapes[i], p, Px(4, DpiAt(p)))) return i;
+    return -1;
+}
+
+// ---- painting ----
+
+static int LineWidth(UINT dpi) { return dpi >= 144 ? 2 : 1; }
+
+// The outer edges of the white frame on monitor m. The frame lies outside the selection; where the selection reaches the
+// monitor's edge it lies inside, or nobody would see it. An edge on another monitor ends up outside of m.
+static bool FrameBox(const View& v, const MonitorFrame& m, RECT* out)
+{
+    RECT t;
+    if (!v.shown || !IntersectRect(&t, &v.rc, &m.rc)) return false;
+    const int lw = LineWidth(m.dpi), away = 100;
+    const RECT &r = v.rc, &k = m.rc;
+    out->left = r.left < k.left ? k.left - away : r.left - lw > k.left ? r.left - lw : k.left + 1;
+    out->top = r.top < k.top ? k.top - away : r.top - lw > k.top ? r.top - lw : k.top + 1;
+    out->right = r.right > k.right ? k.right + away : r.right + lw < k.right ? r.right + lw : k.right - 1;
+    out->bottom = r.bottom > k.bottom ? k.bottom + away : r.bottom + lw < k.bottom ? r.bottom + lw : k.bottom - 1;
+    return true;
+}
+
+// The grips on monitor m, in the order of HandlePoint: two arms for a corner, one bar for a side. Empty where none is.
+static void Grips(const View& v, const MonitorFrame& m, RECT (*out)[2])
+{
+    ZeroMemory(out, 8 * sizeof(out[0]));
+    RECT o;
+    if (!v.grips || !FrameBox(v, m, &o)) return;
+    const int t = Px(3, m.dpi), grow = t - LineWidth(m.dpi);
+    if (o.left > m.rc.left + grow) o.left -= grow;
+    if (o.top > m.rc.top + grow) o.top -= grow;
+    if (o.right < m.rc.right - grow) o.right += grow;
+    if (o.bottom < m.rc.bottom - grow) o.bottom += grow;
+    const int w = o.right - o.left, h = o.bottom - o.top, full = Px(20, m.dpi), third = (w < h ? w : h) / 3;
+    const int arm = (int)((full < third ? full : third) * v.grip + .5f), half = (int)(Px(12, m.dpi) * v.grip + .5f);
+    const int mx = (v.rc.left + v.rc.right) / 2, my = (v.rc.top + v.rc.bottom) / 2;
+    if (arm < t) return;
+    for (int i = 0; i < 4; i++) {
+        const bool right = i == 1 || i == 2, low = i >= 2;
+        const int x0 = right ? o.right - arm : o.left, y0 = low ? o.bottom - arm : o.top;
+        const int x1 = right ? o.right - t : o.left, y1 = low ? o.bottom - t : o.top;
+        out[2 * i][0] = RECT{ x0, y1, x0 + arm, y1 + t };
+        out[2 * i][1] = RECT{ x1, y0, x1 + t, y0 + arm };
+    }
+    const int room = Px(96, m.dpi);
+    if (w >= room) {
+        out[1][0] = RECT{ mx - half, o.top, mx + half, o.top + t };
+        out[5][0] = RECT{ mx - half, o.bottom - t, mx + half, o.bottom };
+    }
+    if (h >= room) {
+        out[3][0] = RECT{ o.right - t, my - half, o.right, my + half };
+        out[7][0] = RECT{ o.left, my - half, o.left + t, my + half };
+    }
+}
+
+// A rectangle's outline, w px wide, inside r.
+static void Outline(Canvas* c, const RECT& r, int w, DWORD rgb, int alpha)
+{
+    const RECT side[4] = { { r.left, r.top, r.right, r.top + w }, { r.left, r.bottom - w, r.right, r.bottom },
+                           { r.left, r.top + w, r.left + w, r.bottom - w }, { r.right - w, r.top + w, r.right, r.bottom - w } };
+    for (RECT s : side)
+        if (IntersectRect(&s, &s, &c->clip)) {
+            OffsetRect(&s, -c->ox, -c->oy);
+            FillBox(c->px, c->stride, s, rgb, alpha);
+        }
+}
+
+// White with a dark line around it: visible on every picture.
+static void DrawFrame(Canvas* c, const MonitorFrame& m)
+{
+    RECT o, t;
+    if (!FrameBox(g.view, m, &o)) return;
+    const int lw = LineWidth(m.dpi);
+    Outline(c, o, lw, 0xFFFFFF, 255);
+    InflateRect(&o, 1, 1);
+    Outline(c, o, 1, 0x000000, 153);
+    RECT grips[8][2];
+    Grips(g.view, m, grips);
+    for (const auto& k : grips) {
+        UnionRect(&t, &k[0], &k[1]);
+        InflateRect(&t, 2, 2);
+        if (IsRectEmpty(&k[0]) || !IntersectRect(&t, &t, &c->clip)) continue;
+        for (int pass = 0; pass < 2; pass++) {
+            for (const RECT& r : k) {
+                const float d = pass ? 0.f : 1.f;
+                if (!IsRectEmpty(&r)) CanvasRoundRect(c, r.left - d, r.top - d, r.right + d, r.bottom + d, lw + d);
+            }
+            CanvasFill(c, pass ? 0xFFFFFF : 0x000000, pass ? 255 : 153);
+        }
+    }
+}
+
+static void DrawHandle(Canvas* c, POINT p)
+{
+    const float cx = p.x + 0.5f, cy = p.y + 0.5f, r = Px(12, DpiAt(p)) * 0.5f, line = DpiAt(p) / 96.f;
+    CanvasDisc(c, cx, cy, r + line);
+    CanvasFill(c, 0x000000, 90);
+    CanvasDisc(c, cx, cy, r);
+    CanvasFill(c, 0xFFFFFF);
+    CanvasDisc(c, cx, cy, r - 2 * line);
+    CanvasFill(c, g_look.accent);
+}
+
+static void DrawBox(Canvas* c, RECT r)
+{
+    InflateRect(&r, 1, 1);
+    Outline(c, r, 1, 0xFFFFFF, 255);
+    InflateRect(&r, 1, 1);
+    Outline(c, r, 1, 0x000000, 128);
+}
+
+// The annotations inside the selection, the shape being made, the caret, and the box and handles of the picked shape.
+static void DrawAnnotations(Canvas* band)
 {
     Canvas c = *band;
-    if (!CanvasClip(&c, hl)) return;
     RECT t;
-    DrawShapes(g.doc.shapes, g.doc.count, &c);
-    if (g.liveActive) {
-        if (IntersectRect(&t, &g.live.bounds, &c.clip)) DrawShapeOver(&g.live, g.doc.shapes, g.doc.count, &c);
-        if (g.editingText) {
-            RECT k = TextCaretRect(&g.live);
-            CanvasRoundRect(&c, (float)k.left, (float)k.top, (float)k.right, (float)k.bottom, 0.0f);
-            CanvasFill(&c, g.live.color);
+    if (CanvasClip(&c, g.view.rc)) {
+        DrawShapes(g.doc.shapes, g.doc.count, &c);
+        if (g.liveActive && IntersectRect(&t, &g.live.bounds, &c.clip)) DrawShapeOver(&g.live, g.doc.shapes, g.doc.count, &c);
+        if (g.typed.text) {
+            RECT lines[32];
+            const int n = g.typed.selectionRects(lines, 32);
+            for (int i = 0; i < n; i++) CanvasRoundRect(&c, (float)lines[i].left, (float)lines[i].top, (float)lines[i].right, (float)lines[i].bottom, 0);
+            if (n) CanvasFill(&c, g_look.accent, 110);
+            if (g.caretOn && !g.typed.selected()) {
+                const RECT k = g.typed.caretRect(g.typed.caret);
+                CanvasRoundRect(&c, (float)k.left, (float)k.top, (float)k.right, (float)k.bottom, 0);
+                CanvasFill(&c, g.typed.text->color);
+            }
         }
     }
+    if (g.typed.text) DrawBox(band, ShapeBox(*g.typed.text));
     if (g.picked >= 0 && g.picked < g.doc.count) {
         const Shape* sh = &g.doc.shapes[g.picked];
-        const ITool* tool = ToolById(sh->tool);
-        RECT b = sh->bounds;
-        CanvasRectStroke(band, b.left + 0.5f, b.top + 0.5f, b.right - 0.5f, b.bottom - 0.5f, 0.75f);
-        CanvasFill(band, g.bar.pal.accent);
+        DrawBox(band, ShapeBox(*sh));
         POINT hp[kMaxHandles];
-        int n = tool ? tool->Handles(sh, hp) : 0;
-        for (int i = 0; i < n; i++) DrawHandle(band, hp[i], HandleHalfAt(hp[i]), 0xFFFFFF);
+        int n = ShapeHandles(sh, hp);
+        for (int i = 0; i < n; i++) DrawHandle(band, hp[i]);
     }
 }
 
-// Composes the client rectangle c (window pixels) band by band and blits it to dc.
-static void ComposeRect(OverlayWindow* w, int index, HDC dc, RECT c)
+// The screen without the bars, for r inside monitor m and at most kBand rows, into the band: the frozen picture, dimmed
+// outside the selection, and the annotations. c becomes the canvas on it.
+static bool Compose(const MonitorFrame& m, const RECT& r, Canvas* c)
 {
-    const RECT& m = w->frame->rc;
-    int cw = c.right - c.left;
-    if (cw <= 0 || c.bottom <= c.top || !EnsureBand(cw)) return;
-    BLENDFUNCTION dim = { AC_SRC_OVER, 0, (BYTE)(g.s->dimOpacity * 255.0f + 0.5f), 0 };
-
-    RECT hl;
-    bool sel = Highlight(&hl);
-    RECT selLocal = hl, outer, inner;
-    OffsetRect(&selLocal, -m.left, -m.top);
-    outer = inner = selLocal;
-    InflateRect(&outer, 2, 2);   // the border sits outside the highlight, never over captured pixels
-    InflateRect(&inner, 1, 1);
-    RECT pill = g.readout;
-    OffsetRect(&pill, -m.left, -m.top);
-    wchar_t text[96];
-    int textLen = sel ? ReadoutText(hl, text) : 0;
-    RECT barLocal = BarExtent(&g.bar);
-    OffsetRect(&barLocal, -m.left, -m.top);
-    bool barHere = g.bar.monitor == index;
-    bool handles = Finished();
-    TbState st = { g.tool, g.colorIndex, g.customColor, g.widthPx, DocCanUndo(&g.doc), DocCanRedo(&g.doc),
-                   &g.text, g.s->font };
-
-    for (int top = c.top; top < c.bottom; top += kBand) {
-        RECT b = { c.left, top, c.right, top + kBand < c.bottom ? top + kBand : c.bottom };
-        int bh = b.bottom - b.top;
-        // Band coordinates = client coordinates shifted by the viewport origin.
-        SetViewportOrgEx(g.bandDC, 0, 0, nullptr);
-        BitBlt(g.bandDC, 0, 0, cw, bh, w->frameDC, b.left, b.top, SRCCOPY);
-        RECT part;
-        bool inside = sel && IntersectRect(&part, &selLocal, &b) && EqualRect(&part, &b);   // nothing to dim
-        if (!inside) GdiAlphaBlend(g.bandDC, 0, 0, cw, bh, g.blackDC, 0, 0, 1, 1, dim);
-        SetViewportOrgEx(g.bandDC, -b.left, -b.top, nullptr);
-        if (sel && !inside && IntersectRect(&part, &outer, &b)) {
-            if (IntersectRect(&part, &selLocal, &b))
-                BitBlt(g.bandDC, part.left, part.top, part.right - part.left, part.bottom - part.top, w->frameDC,
-                       part.left, part.top, SRCCOPY);
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    if (w > g.bandW || h > kBand || !m.img.px) return false;
+    RECT in;
+    const bool lit = g.view.shown && IntersectRect(&in, &g.view.rc, &r);
+    for (int y = r.top; y < r.bottom; y++) {
+        const DWORD* src = m.img.px + (SIZE_T)(y - m.rc.top) * m.img.w + (r.left - m.rc.left);
+        DWORD* dst = g.band + (SIZE_T)(y - r.top) * g.bandW;
+        if (!lit || y < in.top || y >= in.bottom) {
+            DimRow(dst, src, w, g.dim);
+            continue;
         }
-        // Canvas drawing works in virtual-screen pixels on the band's pixels.
-        RECT vb = b;
-        OffsetRect(&vb, m.left, m.top);
-        SetViewportOrgEx(g.bandDC, -vb.left, -vb.top, nullptr);
+        const int a = in.left - r.left, b = in.right - r.left;
+        DimRow(dst, src, a, g.dim);
+        CopyMemory(dst + a, src + a, (SIZE_T)(b - a) * sizeof(DWORD));
+        DimRow(dst + b, src + b, w - b, g.dim);
+    }
+    SetViewportOrgEx(g.bandDC, -r.left, -r.top, nullptr);
+    if (!CanvasInit(c, g.band, g.bandW, r.left, r.top, r, g.bandDC, g.mask, g.bandW * kBand)) return false;
+    c->source = &g_source;
+    if (g.view.shown) DrawAnnotations(c);
+    return true;
+}
+
+// Reads what lies under a bar, for its acrylic.
+static const DWORD* Scene(const RECT& r, int* stride)
+{
+    Canvas c;
+    if (!Compose(*g.scene, r, &c)) return nullptr;
+    GdiFlush();
+    *stride = g.bandW;
+    return g.band;
+}
+
+static Panel* const kPanels[] = { &g.label, &g.capture, &g.bar, &g.fly.p, &g.tip };   // the topmost last
+
+static int Alpha256(const Panel* p) { return (int)(p->alpha * 256 + .5f); }
+static int Shift(const Panel* p) { return (int)floorf(p->from * (1 - EaseEnter(p->show)) + .5f); }
+
+// r in virtual-screen pixels, on w's monitor.
+static void PaintRect(const OverlayWindow* w, HDC dc, const RECT& r)
+{
+    const MonitorFrame& m = *w->frame;
+    for (int top = r.top; top < r.bottom; top += kBand) {
+        const RECT b = { r.left, top, r.right, top + kBand < r.bottom ? top + kBand : r.bottom };
+        Canvas c;
+        if (!Compose(m, b, &c)) return;
+        DrawFrame(&c, m);
         GdiFlush();
-        Canvas cv;
-        bool canvas = CanvasInit(&cv, g.bandBits, g.bandW, vb.left, vb.top, vb, g.bandDC, g.mask, g.maskCap);
-        cv.source = &g_source;
-        if (canvas && sel && !inside && IntersectRect(&part, &outer, &b)) {
-            // Crisp LiteStart accent frame outside the selection with subtle dark contrast edge.
-            CanvasRectStroke(&cv, hl.left - 1.5f, hl.top - 1.5f, hl.right + 1.5f, hl.bottom + 1.5f, 1.0f);
-            CanvasFill(&cv, 0x000000, 95);
-            CanvasRectStroke(&cv, hl.left - 1.0f, hl.top - 1.0f, hl.right + 1.0f, hl.bottom + 1.0f, 0.85f);
-            CanvasFill(&cv, g.bar.pal.accent);
-        } else if (sel && !inside && IntersectRect(&part, &outer, &b)) {
-            FrameRect(g.bandDC, &outer, g.darkBrush);
-            FrameRect(g.bandDC, &inner, g.lightBrush);
-        }
-        if (canvas && sel) {
-            DrawAnnotations(&cv, hl);
-            if (handles)
-                for (int i = 0; i < 8; i++) {
-                    POINT hp = HandlePoint(hl, i);
-                    DrawHandle(&cv, hp, HandleHalfAt(hp), 0xFFFFFF);
-                }
-        }
-        RECT pillVirt = g.readout;
-        RECT pillPad = pillVirt;
-        int shPad = Scale(w, 14);
-        if (!IsRectEmpty(&pillPad)) InflateRect(&pillPad, shPad, shPad);
-        if (sel && !IsRectEmpty(&pillVirt) && IntersectRect(&part, &pillPad, &vb)) {
-            if (canvas) {
-                float pr = (float)Scale(w, 9);
-                DrawGlassPanel(&cv, pillVirt, pr, g.s->barStyle == BAR_BLUR, g.bar.pal, w->frame->dpi);
-            }
-            SetViewportOrgEx(g.bandDC, -b.left, -b.top, nullptr);
-            if (!canvas) {
-                int radius = Scale(w, 9);
-                HGDIOBJ ob = SelectObject(g.bandDC, g.pillBrush);
-                HGDIOBJ op = SelectObject(g.bandDC, GetStockObject(NULL_PEN));
-                RoundRect(g.bandDC, pill.left, pill.top, pill.right + 1, pill.bottom + 1, radius, radius);
-                SelectObject(g.bandDC, op);
-                SelectObject(g.bandDC, ob);
-            }
-            if (IntersectRect(&part, &pill, &b)) {
-                GdiFlush();
-                HGDIOBJ of = SelectObject(g.bandDC, w->font);
-                SetBkMode(g.bandDC, TRANSPARENT);
-                SetTextColor(g.bandDC, RgbToColorref(g.bar.pal.text));
-                RECT tr = pill;
-                DrawTextW(g.bandDC, text, textLen, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                SelectObject(g.bandDC, of);
-            }
-        }
-        if (barHere && IntersectRect(&part, &barLocal, &b)) {
-            // LiteStart floating glass panel (with drop shadow, frosted blur or solid fallback, top sheen, hairline rim).
-            bool frosted = false;
-            if (canvas) {
-                SetViewportOrgEx(g.bandDC, -vb.left, -vb.top, nullptr);
-                GdiFlush();
-                bool wantFrost = g.s->barStyle == BAR_BLUR;
-                DrawGlassPanel(&cv, g.bar.box, (float)MulDiv(14, (int)g.bar.dpi, 96), wantFrost, g.bar.pal, g.bar.dpi);
-                if (g.bar.menuOpen)
-                    DrawGlassPanel(&cv, g.bar.menu, (float)MulDiv(12, (int)g.bar.dpi, 96), wantFrost, g.bar.pal, g.bar.dpi);
-                frosted = true;
-            }
-            SetViewportOrgEx(g.bandDC, -b.left - m.left, -b.top - m.top, nullptr);
-            BarDraw(&g.bar, g.bandDC, g.mode, frosted, canvas ? &cv : nullptr);
-        }
-        if (canvas && g.tb.visible) {
-            SetViewportOrgEx(g.bandDC, -vb.left, -vb.top, nullptr);
-            GdiFlush();
-            TbDraw(&g.tb, &cv, &st);
-        }
+        for (const Panel* p : kPanels)
+            if (p->monitor == w - g.win) LayerBlend(&p->layer, g.band, g.bandW, b, Alpha256(p), Shift(p));
         SetViewportOrgEx(g.bandDC, 0, 0, nullptr);
-        BitBlt(dc, b.left, b.top, cw, bh, g.bandDC, 0, 0, SRCCOPY);
+        BitBlt(dc, b.left - m.rc.left, b.top - m.rc.top, b.right - b.left, b.bottom - b.top, g.bandDC, 0, 0, SRCCOPY);
+    }
+}
+
+// Draws the bars whose picture is out of date.
+static void PaintPanels(int monitor)
+{
+    for (Panel* p : kPanels) {
+        if (p->monitor != monitor || p->alpha <= 0) continue;
+        const bool bar = p != &g.tip && p != &g.label;
+        const int focus = g.focusId && p == PanelOf(g.focusOn) ? g.focusId : UI_NONE;
+        g.scene = &g.frames[monitor];
+        PanelDraw(p, bar ? &g.ui : nullptr, *g.s, p == &g.fly.p ? &g.fly : nullptr, focus, g.s->barStyle == BAR_BLUR,
+                  g.frames[monitor].rc, Scene);
     }
 }
 
 static void Paint(OverlayWindow* w)
 {
-    if (g.done) {   // after Finish the frames may be freed
+    if (g.done || !w->frame->img.px) {   // after Finish the frames may be freed
         ValidateRect(w->hwnd, nullptr);
         return;
     }
-    // Compose each invalid rectangle on its own: a moving selection edge invalidates thin
-    // strips, and their bounding box could be most of the screen.
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
+    PaintPanels((int)(w - g.win));
+    // Compose each invalid rectangle on its own: a moving selection edge invalidates thin
+    // strips, and their bounding box could be most of the screen.
     HRGN rgn = CreateRectRgn(0, 0, 0, 0);
     int kind = GetUpdateRgn(w->hwnd, rgn, FALSE);
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(w->hwnd, &ps);
-    alignas(8) BYTE stack[sizeof(RGNDATAHEADER) + 64 * sizeof(RECT)];
+    alignas(8) BYTE stack[sizeof(RGNDATAHEADER) + 256 * sizeof(RECT)];
     RGNDATA* rd = (RGNDATA*)stack;
     DWORD need = kind > NULLREGION ? GetRegionData(rgn, 0, nullptr) : 0;
-    int index = (int)(w - g.win);
+    const RECT* list = &ps.rcPaint;
+    DWORD n = 1;
     if (need && need <= sizeof(stack) && GetRegionData(rgn, need, rd)) {
-        const RECT* r = (const RECT*)rd->Buffer;
-        for (DWORD i = 0; i < rd->rdh.nCount; i++) ComposeRect(w, index, dc, r[i]);
-    } else {
-        ComposeRect(w, index, dc, ps.rcPaint);
+        list = (const RECT*)rd->Buffer;
+        n = rd->rdh.nCount;
+    }
+    for (DWORD i = 0; i < n; i++) {
+        RECT r = list[i];
+        OffsetRect(&r, w->frame->rc.left, w->frame->rc.top);
+        if (IntersectRect(&r, &r, &w->frame->rc)) PaintRect(w, dc, r);
     }
     EndPaint(w->hwnd, &ps);
     DeleteObject(rgn);
+    if (!g.ready) return;
     QueryPerformanceCounter(&t1);
     long long d = t1.QuadPart - t0.QuadPart;
-    if (!g.measuring) return;
     g.paints++;
     g.paintTicks += d;
     if (d > g.paintMaxTicks) g.paintMaxTicks = d;
+    if (g.dragPaints++ && g.now - g.dragLast > g.dragGap) g.dragGap = g.now - g.dragLast;
+    g.dragLast = g.now;
 }
 
-// ---- state changes ----
+// ---- repainting only what changed ----
 
-struct Snapshot {
-    bool shown;
-    RECT hl, readout, bar, tb;
-    int barMonitor;
-    int ring;             // border width to repaint around hl: the border, or the handles
-};
-
-static Snapshot Take()
+static void Invalidate(const RECT& r)
 {
-    Snapshot s = {};
-    s.shown = Highlight(&s.hl);
-    if (!s.shown) SetRectEmpty(&s.hl);
-    s.readout = g.readout;
-    if (!IsRectEmpty(&s.readout)) InflateRect(&s.readout, 20, 20);
-    s.bar = BarExtent(&g.bar);
-    s.tb = TbExtent(&g.tb);
-    s.barMonitor = g.bar.monitor;
-    s.ring = Finished() ? g.handleHalf + 6 : 4;
-    return s;
-}
-
-static void AddRect(HRGN all, HRGN tmp, const RECT& r)
-{
-    if (IsRectEmpty(&r)) return;
-    SetRectRgn(tmp, r.left, r.top, r.right, r.bottom);
-    CombineRgn(all, all, tmp, RGN_OR);
-}
-
-// Invalidates what differs between two snapshots: the area between the two highlights,
-// both borders, both readout boxes, and the bar when it changed.
-static void InvalidateChange(const Snapshot& a, const Snapshot& b, int flags)
-{
-    HRGN all = CreateRectRgn(0, 0, 0, 0), t1 = CreateRectRgn(0, 0, 0, 0), t2 = CreateRectRgn(0, 0, 0, 0);
-    SetRectRgn(t1, a.hl.left, a.hl.top, a.hl.right, a.hl.bottom);
-    SetRectRgn(t2, b.hl.left, b.hl.top, b.hl.right, b.hl.bottom);
-    CombineRgn(all, t1, t2, RGN_XOR);
-    const Snapshot* both[2] = { &a, &b };
-    for (const Snapshot* s : both) {
-        if (s->shown) {
-            const RECT& r = s->hl;
-            int k = s->ring;
-            SetRectRgn(t1, r.left - k, r.top - k, r.right + k, r.bottom + k);
-            if (r.right - r.left > 2 * k && r.bottom - r.top > 2 * k) {
-                SetRectRgn(t2, r.left + k, r.top + k, r.right - k, r.bottom - k);
-                CombineRgn(t1, t1, t2, RGN_DIFF);
-            }
-            CombineRgn(all, all, t1, RGN_OR);
-        }
-        AddRect(all, t1, s->readout);
-        if (flags & CH_BAR) AddRect(all, t1, s->bar);
-        if (flags & CH_TB) AddRect(all, t1, s->tb);
-    }
-    if (!IsRectEmpty(&g.dirty)) {
-        AddRect(all, t1, g.dirty);
-        SetRectEmpty(&g.dirty);
-    }
     for (int i = 0; i < g.count; i++) {
-        const RECT& m = g.frames[i].rc;
-        SetRectRgn(t1, m.left, m.top, m.right, m.bottom);
-        if (CombineRgn(t2, all, t1, RGN_AND) > NULLREGION) {
-            OffsetRgn(t2, -m.left, -m.top);
-            InvalidateRgn(g.win[i].hwnd, t2, FALSE);
+        RECT t;
+        if (!g.win[i].shown || !IntersectRect(&t, &r, &g.frames[i].rc)) continue;
+        OffsetRect(&t, -g.frames[i].rc.left, -g.frames[i].rc.top);
+        InvalidateRect(g.win[i].hwnd, &t, FALSE);
+    }
+}
+
+// The area between two highlights, the frame lines that moved, and the grips that did.
+static void InvalidateView(const View& a, const View& b)
+{
+    HRGN all = CreateRectRgn(0, 0, 0, 0), t = CreateRectRgn(0, 0, 0, 0);
+    for (int i = 0; i < g.count; i++) {
+        const MonitorFrame& m = g.frames[i];
+        if (!g.win[i].shown) continue;
+        RECT ra, rb;
+        const bool ha = FrameBox(a, m, &ra), hb = FrameBox(b, m, &rb);
+        if (!ha && !hb) continue;
+        const int k = LineWidth(m.dpi) + 3;
+        if (!ha) ra = rb;
+        if (!hb) rb = ra;
+        if (ha != hb) {
+            Invalidate(RECT{ ra.left - k, ra.top - k, ra.right + k, ra.bottom + k });
+        } else if (!EqualRect(&a.rc, &b.rc)) {
+            SetRectRgn(all, a.rc.left - k, a.rc.top - k, a.rc.right + k, a.rc.bottom + k);
+            SetRectRgn(t, b.rc.left - k, b.rc.top - k, b.rc.right + k, b.rc.bottom + k);
+            CombineRgn(all, all, t, RGN_XOR);
+            SetRectRgn(t, m.rc.left, m.rc.top, m.rc.right, m.rc.bottom);
+            CombineRgn(all, all, t, RGN_AND);
+            OffsetRgn(all, -m.rc.left, -m.rc.top);
+            InvalidateRgn(g.win[i].hwnd, all, FALSE);
+            for (const RECT& r : { ra, rb }) {
+                if (a.rc.left != b.rc.left) Invalidate(RECT{ r.left - k, r.top - k, r.left + k, r.bottom + k });
+                if (a.rc.right != b.rc.right) Invalidate(RECT{ r.right - k, r.top - k, r.right + k, r.bottom + k });
+                if (a.rc.top != b.rc.top) Invalidate(RECT{ r.left - k, r.top - k, r.right + k, r.top + k });
+                if (a.rc.bottom != b.rc.bottom) Invalidate(RECT{ r.left - k, r.bottom - k, r.right + k, r.bottom + k });
+            }
+        }
+        RECT ga[8][2], gb[8][2];
+        Grips(a, m, ga);
+        Grips(b, m, gb);
+        for (int j = 0; j < 8; j++) {
+            if (!memcmp(ga[j], gb[j], sizeof(ga[j]))) continue;
+            for (const auto* set : { &ga[j], &gb[j] }) {
+                RECT r;
+                UnionRect(&r, &(*set)[0], &(*set)[1]);
+                InflateRect(&r, 2, 2);
+                Invalidate(r);
+            }
         }
     }
-    DeleteObject(t1);
-    DeleteObject(t2);
     DeleteObject(all);
+    DeleteObject(t);
 }
 
-static void LogToolbar()
+// A panel's acrylic shows the screen around it too.
+static RECT Reach(const Panel* p)
 {
-    if (!g.tb.visible) return;
-    wchar_t line[1024];
-    int n = wsprintfW(line, L"toolbar: monitor %d, box %d,%d,%d,%d, items", g.tb.monitor + 1, g.tb.box.left,
-                      g.tb.box.top, g.tb.box.right, g.tb.box.bottom);
-    for (int i = 0; i < g.tb.count && n < 960; i++) {
-        const RECT& r = g.tb.items[i];
-        n += wsprintfW(line + n, L" %d=%d,%d", g.tb.ids[i], (r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    RECT r = p->box;
+    InflateRect(&r, Px(80, p->dpi), Px(80, p->dpi));
+    return r;
+}
+
+static void RefreshPanel(Panel* p)
+{
+    const int a = Alpha256(p);
+    RECT now = {};
+    if (a > 0) {
+        now = LayerFull(p->box, p->dpi);
+        OffsetRect(&now, 0, Shift(p));
     }
-    LogDebug(L"%s", line);
+    if (a == p->drawnAlpha && EqualRect(&now, &p->drawn) && !(a > 0 && (p->stale || p->stalePlate))) return;
+    if (!IsRectEmpty(&p->drawn)) Invalidate(p->drawn);
+    if (a > 0) Invalidate(now);
+    p->drawn = now;
+    p->drawnAlpha = a;
 }
 
-// The open popover and its parts, for the smoke test.
-static void LogPop()
+static void Refresh()
 {
-    const Toolbar& t = g.tb;
-    if (t.pop == POP_NONE) return;
-    const RECT& b = t.popBox;
-    if (t.pop == POP_COLOR)
-        LogDebug(L"popover: color, box %d,%d,%d,%d, sv %d,%d,%d,%d, hue %d,%d,%d,%d", b.left, b.top, b.right, b.bottom,
-                 t.popSv.left, t.popSv.top, t.popSv.right, t.popSv.bottom, t.popHue.left, t.popHue.top, t.popHue.right,
-                 t.popHue.bottom);
-    else
-        LogDebug(L"popover: width, box %d,%d,%d,%d, track %d,%d,%d", b.left, b.top, b.right, b.bottom, t.popTrack.left,
-                 t.popTrack.right, t.popTrack.top);
-}
-
-// The toolbar follows the selection; it is hidden while a selection is drawn or resized.
-// The text format bar shows with the Text tool, while typing, and for a picked text.
-static void UpdateToolbar()
-{
-    bool show = Finished() && g.grab != GRAB_HANDLE;
-    if (show != g.tbShown || (show && !EqualRect(&g.tbSel, &g.sel))) {
-        g.tbShown = show;
-        g.tbSel = g.sel;
-        TbPlace(&g.tb, show, g.sel, g.frames, g.count);
-        LogToolbar();
+    View v = {};
+    v.shown = Highlight(&v.rc);
+    v.grips = Finished();
+    v.grip = v.grips ? EaseEnter(g.grip) : 0;
+    if (v.shown && g.glideT < 1) {
+        const float t = EaseMove(g.glideT);
+        const LONG *a = &g.glideFrom.left, *b = &g.glideTo.left;
+        for (int i = 0; i < 4; i++) (&v.rc.left)[i] = a[i] + (LONG)floorf((b[i] - a[i]) * t + .5f);
     }
-    bool pickedText = g.picked >= 0 && g.picked < g.doc.count && g.doc.shapes[g.picked].tool == TOOL_TEXT;
-    TbShowText(&g.tb, show && (g.tool == TOOL_TEXT || g.editingText || pickedText));
-}
-
-// Applies a state change made by f and repaints what it changed: the highlight and its
-// border, the readout, g.dirty (annotations), and with flags the mode bar or the toolbar.
-template <class F> static void Change(int flags, F f)
-{
-    Snapshot before = Take();
-    f();
-    UpdateToolbar();
-    g.readout = ReadoutBox();
-    Snapshot after = Take();
-    if (after.barMonitor != before.barMonitor) flags |= CH_BAR;
-    if (!EqualRect(&after.tb, &before.tb)) flags |= CH_TB;
-    InvalidateChange(before, after, flags);
-}
-
-static void SetCorner(POINT p)
-{
-    g.corner = p;
-    g.sel.left = p.x < g.anchor.x ? p.x : g.anchor.x;
-    g.sel.top = p.y < g.anchor.y ? p.y : g.anchor.y;
-    g.sel.right = (p.x > g.anchor.x ? p.x : g.anchor.x) + 1;   // both end pixels are inside
-    g.sel.bottom = (p.y > g.anchor.y ? p.y : g.anchor.y) + 1;
-}
-
-// Selects a finished rectangle (a window or a monitor). The readout goes to its lower right.
-static void SelectRect(const RECT& r)
-{
-    g.sel = r;
-    g.hasSel = true;
-    g.corner.x = r.right - 1;
-    g.corner.y = r.bottom - 1;
-}
-
-static void ClearSelection()
-{
-    g.hasSel = false;
-    g.dragging = false;
-    g.pressed = false;
-}
-
-static void LogBar()
-{
-    const ModeBar& b = g.bar;
-    LogDebug(L"modebar: monitor %d, region %d,%d,%d,%d, window %d,%d,%d,%d, fullscreen %d,%d,%d,%d, arrow %d,%d,%d,%d",
-             b.monitor + 1, b.seg[0].left, b.seg[0].top, b.seg[0].right, b.seg[0].bottom, b.seg[1].left, b.seg[1].top,
-             b.seg[1].right, b.seg[1].bottom, b.seg[2].left, b.seg[2].top, b.seg[2].right, b.seg[2].bottom,
-             b.seg[3].left, b.seg[3].top, b.seg[3].right, b.seg[3].bottom);
-}
-
-static void PlaceBar(int monitor)
-{
-    BarPlace(&g.bar, g.bandDC, g.frames, g.count, monitor);
-    LogBar();
+    if (!v.shown) SetRectEmpty(&v.rc);
+    RECT a, b;
+    for (Panel* p : { &g.capture, &g.bar, &g.fly.p }) {
+        if (p->alpha <= 0) continue;
+        const RECT reach = Reach(p);
+        IntersectRect(&a, &g.view.rc, &reach);
+        IntersectRect(&b, &v.rc, &reach);
+        if (!EqualRect(&a, &b) || (IntersectRect(&a, &g.dirty, &v.rc) && IntersectRect(&a, &a, &reach))) p->stalePlate = true;
+    }
+    if (memcmp(&v, &g.view, sizeof(v))) InvalidateView(g.view, v);
+    g.view = v;
+    if (!IsRectEmpty(&g.dirty)) Invalidate(g.dirty);
+    SetRectEmpty(&g.dirty);
+    for (Panel* p : kPanels) RefreshPanel(p);
 }
 
 // ---- annotation ----
@@ -668,11 +717,12 @@ static void DirtyRect(const RECT& r, int from = 0)
     }
 }
 
-// A shape plus the room for its Select decoration (outline and handles).
+// A shape plus the room for its box and handles.
 static void DirtyShape(const Shape* s)
 {
     RECT r = s->bounds;
-    InflateRect(&r, g.handleHalf + 3, g.handleHalf + 3);
+    const int pad = Px(9, DpiAt(POINT{ r.left, r.top })) + 3;
+    InflateRect(&r, pad, pad);
     DirtyRect(r, s == &g.live ? g.doc.count : (int)(s - g.doc.shapes));
 }
 
@@ -682,44 +732,96 @@ static void Unpick()
     g.picked = -1;
 }
 
-static void CommitText()
+// Typed characters belong to a text only while one is open, so letters stay shortcuts under every input method.
+static void InputMethod(bool on)
 {
-    if (!g.editingText) return;
-    DirtyShape(&g.live);
-    g.editingText = false;
-    g.liveActive = false;
-    if (g.live.len > 0) {
-        if (!DocAdd(&g.doc, &g.live)) LogError(L"out of memory, text dropped");
-    } else {
-        ShapeFree(&g.live);
+    typedef BOOL(WINAPI* AssociateFn)(HWND, HIMC, DWORD);
+    static AssociateFn associate;
+    if (!associate) {
+        HMODULE dll = LoadLibraryExW(L"imm32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        associate = dll ? (AssociateFn)(void*)GetProcAddress(dll, "ImmAssociateContextEx") : nullptr;
     }
+    for (int i = 0; associate && i < g.count; i++)
+        if (g.win[i].hwnd) associate(g.win[i].hwnd, nullptr, on ? IACE_DEFAULT : 0);
 }
 
+static void CaretMoved()
+{
+    if (!g.typed.text) return;
+    DirtyShape(g.typed.text);
+    g.caretOn = true;
+    g.caretDue = g.now + GetCaretBlinkTime();
+}
+
+static void OpenText(Shape* s, int index)
+{
+    g.typed.open(s);
+    g.typedIndex = index;
+    InputMethod(true);
+    CaretMoved();
+}
+
+static void CloseText()
+{
+    if (!g.typed.text) return;
+    DirtyShape(g.typed.text);
+    g.typed.close();
+    InputMethod(false);
+}
+
+static void CommitText()
+{
+    if (!g.typed.text) return;
+    const int i = g.typedIndex;
+    CloseText();
+    if (i >= 0) {   // a placed text
+        Shape* sh = &g.doc.shapes[i];
+        if (!sh->len) {   // emptied: undo brings the text back as it was
+            ShapeFree(sh);
+            *sh = g.before;
+            ZeroMemory(&g.before, sizeof(g.before));
+            DocDelete(&g.doc, i);
+            return;
+        }
+        const Shape& b = g.before;
+        const bool same = sh->len == b.len && !memcmp(sh->text, b.text, (SIZE_T)b.len * sizeof(wchar_t)) &&
+                          sh->color == b.color && sh->fontPx == b.fontPx && !lstrcmpiW(sh->face, b.face) &&
+                          sh->bold == b.bold && sh->italic == b.italic && sh->underline == b.underline;
+        if (same) ShapeFree(&g.before);
+        else if (!DocModify(&g.doc, i, &g.before)) LogError(L"out of memory, no undo for this text");
+        return;
+    }
+    g.liveActive = false;
+    if (!g.live.len) ShapeFree(&g.live);
+    else if (!DocAdd(&g.doc, &g.live)) LogError(L"out of memory, text dropped");
+}
+
+// Drops the shape being drawn, or what was typed since the text opened.
 static void DiscardLive()
 {
+    if (g.typed.text && g.typedIndex >= 0) {
+        Shape* sh = g.typed.text;
+        CloseText();
+        ShapeFree(sh);
+        *sh = g.before;
+        ZeroMemory(&g.before, sizeof(g.before));
+        DirtyShape(sh);
+        return;
+    }
+    CloseText();
     if (g.liveActive) DirtyShape(&g.live);
     ShapeFree(&g.live);
     g.liveActive = false;
-    g.editingText = false;
-}
-
-static UINT DpiAt(POINT p)
-{
-    int mi = MonitorIndexAt(p);
-    return mi < 0 ? 96 : g.frames[mi].dpi;
 }
 
 // Widths and the font size are in pixels at 100% scaling; a 125% monitor gets 25% more.
 static int StrokeWidth(POINT p)
 {
-    int w = MulDiv(g.widthPx, (int)DpiAt(p), 96);
+    int w = Px(g.widthPx, DpiAt(p));
     return w < 1 ? 1 : w;
 }
 
-static int FontPx(POINT p)
-{
-    return MulDiv(g.text.size, (int)DpiAt(p), 96);
-}
+static int FontPx(POINT p) { return Px(g.text.size, DpiAt(p)); }
 
 static void SetTool(int tool)
 {
@@ -733,11 +835,40 @@ static DWORD CurrentColor()
     return g.colorIndex < g.s->paletteCount ? g.s->palette[g.colorIndex] : g.customColor;
 }
 
-// The text being typed or the picked shape: what the toolbar color and width apply to.
+// The text being typed or the picked shape: what the bar's options apply to.
 static Shape* StyleTarget()
 {
-    if (g.editingText) return &g.live;
+    if (g.typed.text) return g.typed.text;
     return g.picked >= 0 && g.picked < g.doc.count ? &g.doc.shapes[g.picked] : nullptr;
+}
+
+// The bar shows the options of the shape that was just picked.
+static void AdoptStyle(const Shape* sh)
+{
+    if (sh->tool == TOOL_BLUR || sh->count <= 0) return;
+    const int dpi = (int)DpiAt(sh->pts[0]);
+    g.colorIndex = 0;
+    while (g.colorIndex < g.s->paletteCount && g.s->palette[g.colorIndex] != sh->color) g.colorIndex++;
+    if (g.colorIndex == g.s->paletteCount) g.customColor = sh->color;
+    if (sh->tool == TOOL_TEXT) {
+        lstrcpynW(g.text.face, sh->face, LF_FACESIZE);
+        g.text.size = Limit(MulDiv(sh->fontPx, 96, dpi), 6, 200);
+        g.text.bold = sh->bold;
+        g.text.italic = sh->italic;
+        g.text.underline = sh->underline;
+    } else {
+        g.widthPx = Limit(MulDiv(sh->width, 96, dpi), kMinStrokeWidth, kMaxStrokeWidth);
+    }
+}
+
+static void Pick(int i)
+{
+    if (i == g.picked) return;
+    Unpick();
+    if (i < 0) return;
+    g.picked = i;
+    DirtyShape(&g.doc.shapes[i]);
+    AdoptStyle(&g.doc.shapes[i]);
 }
 
 static void ApplyStyle(Shape* sh, bool color, bool width)
@@ -749,18 +880,7 @@ static void ApplyStyle(Shape* sh, bool color, bool width)
     DirtyShape(sh);
 }
 
-// Applies the toolbar color or width to the style target, as one undo step.
-static void Restyle(bool color, bool width)
-{
-    Shape* sh = StyleTarget();
-    if (!sh) return;
-    Shape before = {};
-    if (!g.editingText && !ShapeCopy(&before, sh)) return;
-    ApplyStyle(sh, color, width);
-    if (!g.editingText) DocModify(&g.doc, g.picked, &before);
-}
-
-// Gives a text shape the format bar's font, size, bold, italic and underline.
+// Gives a text shape the bar's font, size, bold, italic and underline.
 static void ApplyText(Shape* sh)
 {
     DirtyShape(sh);
@@ -773,42 +893,52 @@ static void ApplyText(Shape* sh)
     DirtyShape(sh);
 }
 
-// Applies the format bar to the text being typed or the picked text, as one undo step.
-static void RestyleText()
+// Applies f to the style target, as one undo step.
+template <class F> static void Restyle(F f)
 {
     Shape* sh = StyleTarget();
-    if (!sh || sh->tool != TOOL_TEXT) return;
-    Shape before = {};
-    if (!g.editingText && !ShapeCopy(&before, sh)) return;
-    ApplyText(sh);
-    if (!g.editingText) DocModify(&g.doc, g.picked, &before);
-}
-
-// A row of the open font or size list becomes the format bar's value.
-static void PickRow(int row)
-{
-    if (g.tb.pop == POP_FONT) {
-        const wchar_t* face = TbFontAt(row);
-        if (!*face) return;
-        lstrcpynW(g.text.face, face, LF_FACESIZE);
-    } else if (g.tb.pop == POP_SIZE) {
-        int size = TbSizeAt(row);
-        if (size <= 0) return;
-        g.text.size = size;
-    } else {
+    if (!sh) return;
+    if (g.typed.text) {   // committing the text makes the step
+        f(sh);
+        CaretMoved();
         return;
     }
-    RestyleText();
+    Shape was;
+    if (!ShapeCopy(&was, sh)) return;
+    f(sh);
+    DocModify(&g.doc, g.picked, &was);
 }
 
-static bool ListOpen()
+static void RestyleText()
 {
-    return g.tb.pop == POP_FONT || g.tb.pop == POP_SIZE;
+    Restyle([](Shape* sh) {
+        if (sh->tool == TOOL_TEXT) ApplyText(sh);
+    });
+}
+
+static void SetColor(int index)
+{
+    g.colorIndex = index;
+    Restyle([](Shape* sh) { ApplyStyle(sh, true, false); });
+}
+
+static void SetWidth(int w)
+{
+    w = Limit(w, kMinStrokeWidth, kMaxStrokeWidth);
+    if (w == g.widthPx) return;
+    g.widthPx = w;
+    Restyle([](Shape* sh) { ApplyStyle(sh, false, true); });
 }
 
 static void Undo(bool redo)
 {
-    CommitText();
+    if (g.typed.text) {
+        DirtyShape(g.typed.text);
+        g.typed.undo(redo);
+        ShapeUpdate(g.typed.text);
+        CaretMoved();
+        return;
+    }
     Unpick();
     RECT d = {};
     if (redo ? DocRedo(&g.doc, &d) : DocUndo(&g.doc, &d)) {
@@ -817,20 +947,36 @@ static void Undo(bool redo)
     }
 }
 
-static void DeletePicked()
+// ---- modes, and the end ----
+
+static void SelectRect(const RECT& r)
 {
-    int i = g.picked;
-    if (i < 0 || i >= g.doc.count) return;
-    Unpick();
-    DocDelete(&g.doc, i);
+    CommitText();
+    g.sel = r;
+    g.hasSel = true;
 }
+
+static void ClearSelection()
+{
+    CommitText();
+    Unpick();
+    g.hasSel = false;
+    g.dragging = false;
+    g.pressed = false;
+}
+
+static void CloseFlyout() { g.fly.p.up = false; }
 
 static void SetMode(int mode)
 {
     g.mode = mode;
+    g.pick = -1;
     ClearSelection();
-    BarCloseMenu(&g.bar);
-    Unpick();
+}
+
+static void Opacity(OverlayWindow* w, float a)
+{
+    SetLayeredWindowAttributes(w->hwnd, 0, (BYTE)(a * 255 + .5f), LWA_ALPHA);
 }
 
 static void Finish(OverlayAction a)
@@ -846,11 +992,43 @@ static void Finish(OverlayAction a)
     // for a moment, and the taskbar then flickers.
     if (g.prevForeground && IsWindow(g.prevForeground) && IsWindowVisible(g.prevForeground))
         SetForegroundWindow(g.prevForeground);
+    if (a == OVERLAY_CANCEL && g_look.animations && g.ready) {   // the live screen comes back; clicks reach it already
+        for (int i = 0; i < g.count; i++)
+            if (g.win[i].shown)
+                SetWindowLongPtrW(g.win[i].hwnd, GWL_EXSTYLE, GetWindowLongPtrW(g.win[i].hwnd, GWL_EXSTYLE) | WS_EX_TRANSPARENT);
+        LARGE_INTEGER t0, t, f;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&t0);
+        for (float left = 1; left > 0;) {
+            for (int i = 0; i < g.count; i++)
+                if (g.win[i].shown) Opacity(&g.win[i], g.win[i].fade * left);
+            if (FAILED(DwmFlush())) break;
+            QueryPerformanceCounter(&t);
+            left = 1 - (t.QuadPart - t0.QuadPart) * 1000.f / f.QuadPart / kFade;
+        }
+    }
     // No WM_QUIT: a message box shown later on this thread would close at once.
-    for (int i = 0; i < g.count; i++) ShowWindow(g.win[i].hwnd, SW_HIDE);
+    for (int i = 0; i < g.count; i++)
+        if (g.win[i].hwnd) ShowWindow(g.win[i].hwnd, SW_HIDE);
 }
 
-static void FillResult(OverlayResult* out);
+static void FillResult(OverlayResult* out)
+{
+    out->selection = g.sel;
+    out->mode = g.mode;
+    out->customColor = g.customColor;
+    out->textStyle = g.text;
+    out->shapes = g.doc.shapes;
+    out->shapeCount = g.doc.count;
+}
+
+static bool Tick(float ms);
+
+static void PaintNow()
+{
+    for (int i = 0; i < g.count; i++)
+        if (g.win[i].shown) UpdateWindow(g.win[i].hwnd);
+}
 
 // Ends the overlay with action a, or for Save As and a Copy that keeps the overlay open,
 // runs the export now and closes only when it says so.
@@ -863,20 +1041,20 @@ static void Act(OverlayAction a)
         return;
     }
     if (GetCapture()) ReleaseCapture();
-    Change(CH_TB, [] {
-        CommitText();
-        if (g.grab == GRAB_DRAW) DiscardLive();
-        g.grab = GRAB_NONE;
-        g.pressed = false;
-        g.dragging = false;
-        TbClosePop(&g.tb);
-    });
-    OverlayResult now;
+    CommitText();
+    if (g.grab == GRAB_DRAW) DiscardLive();
+    g.grab = GRAB_NONE;
+    g.pressed = g.dragging = false;
+    CloseFlyout();
+    Tick(kMove);   // no frame comes while a dialog is open
+    PaintNow();
+    OverlayResult now = {};
     FillResult(&now);
     // The Save As dialog is modal to one window; the others are disabled too so no click
     // reaches them. Disabling drops the keyboard focus, which is given back below.
     bool dialog = a == OVERLAY_SAVE_AS;
     HWND focus = GetFocus();
+    const DWORD clip = GetClipboardSequenceNumber();
     g.exporting = true;
     if (dialog)
         for (int i = 0; i < g.count; i++) EnableWindow(g.win[i].hwnd, FALSE);
@@ -888,6 +1066,7 @@ static void Act(OverlayAction a)
         Finish(OVERLAY_DONE);
         return;
     }
+    if (GetClipboardSequenceNumber() != clip) g.copiedUntil = g.now + 1000;
     if (!focus) {
         POINT c = { (g.sel.left + g.sel.right) / 2, (g.sel.top + g.sel.bottom) / 2 };
         focus = OverlayWindowAt(c);
@@ -896,145 +1075,474 @@ static void Act(OverlayAction a)
     SetFocus(focus);
 }
 
+// ---- the bars ----
+
+static UiState Ui()
+{
+    UiState u;
+    ZeroMemory(&u, sizeof(u));
+    const Shape* sh = StyleTarget();
+    u.mode = g.mode;
+    u.tool = g.tool;
+    u.inkFor = sh ? sh->tool : g.tool;
+    u.colorIndex = g.colorIndex;
+    u.color = CurrentColor();
+    u.custom = g.customColor;
+    u.width = g.widthPx;
+    lstrcpynW(u.text.face, g.text.face[0] ? g.text.face : g.s->font, LF_FACESIZE);
+    u.text.size = g.text.size;
+    u.text.bold = g.text.bold;
+    u.text.italic = g.text.italic;
+    u.text.underline = g.text.underline;
+    u.canUndo = g.typed.text || DocCanUndo(&g.doc);
+    u.canRedo = !g.typed.text && DocCanRedo(&g.doc);
+    u.copied = g.now < g.copiedUntil;
+    return u;
+}
+
+static void Notify(DWORD event, int on, int id)
+{
+    const Panel* p = PanelOf(on);
+    HWND hwnd = p ? g.win[p->monitor].hwnd : nullptr;
+    long child = 0;
+    for (int o = ON_CAPTURE; hwnd && o <= on; o++) {   // counts as AccessGet does
+        const Panel* q = PanelOf(o);
+        for (int i = 0; q->up && q->monitor == p->monitor && i < q->count; i++) {
+            if (!q->items[i].id) continue;
+            child++;
+            if (o == on && q->items[i].id == id) {
+                NotifyWinEvent(event, hwnd, OBJID_CLIENT, child);
+                return;
+            }
+        }
+    }
+}
+
+static void SetFocusItem(int on, int id)
+{
+    if (g.focusOn == on && g.focusId == id) return;
+    if (Panel* p = PanelOf(g.focusOn)) p->stale = true;
+    g.focusOn = id ? on : ON_NONE;
+    g.focusId = id;
+    Panel* p = PanelOf(g.focusOn);
+    if (!p) return;
+    p->stale = true;
+    if (GetFocus() && GetFocus() != g.win[p->monitor].hwnd) SetFocus(g.win[p->monitor].hwnd);
+    Notify(EVENT_OBJECT_FOCUS, on, id);
+}
+
+static void OpenFlyout(int kind, int opener)
+{
+    if (g.fly.p.up && g.fly.opener == opener) {
+        CloseFlyout();
+        return;
+    }
+    Flyout& f = g.fly;
+    f.kind = kind;
+    f.opener = opener;
+    f.first = 0;
+    f.p.up = true;
+    f.p.count = 0;
+    f.p.show = f.p.alpha = 0;
+    g.flyNew = true;
+    g.typeLen = 0;
+    if (kind == FLY_INK && HsvToRgb(f.hue, f.sat, f.val) != g.customColor) RgbToHsv(g.customColor, &f.hue, &f.sat, &f.val);
+}
+
+static void PickRow(int row)
+{
+    if (g.fly.kind == FLY_FONTS) {
+        if (!FontAt(row)[0]) return;
+        lstrcpynW(g.text.face, FontAt(row), LF_FACESIZE);
+    } else if (SizeAt(row)) {
+        g.text.size = SizeAt(row);
+    }
+    RestyleText();
+}
+
+// What a button does, for the mouse, the keyboard and screen readers.
+static void Press(int id)
+{
+    const Panel* from = g.fly.p.up ? &g.fly.p : g.bar.up ? &g.bar : &g.capture;
+    const int here = Limit(from->monitor, 0, g.count - 1);
+    switch (id) {
+    case UI_MODE_MENU: OpenFlyout(FLY_MODES, id); return;
+    case UI_FULL_MENU: OpenFlyout(FLY_SCREENS, id); return;
+    case UI_INK: OpenFlyout(FLY_INK, id); return;
+    case UI_FONT: OpenFlyout(FLY_FONTS, id); return;
+    case UI_FONT_SIZE: OpenFlyout(FLY_SIZES, id); return;
+    case UI_SAVE_MENU: OpenFlyout(FLY_SAVE, id); return;
+    case UI_MORE: OpenFlyout(FLY_MORE, id); return;
+    case UI_SPECTRUM:
+    case UI_HUE:
+    case UI_WIDTH: return;
+    }
+    if (id >= UI_COLOR && id < UI_SCREEN) {   // the flyout stays open: several colors can be tried
+        SetColor(id - UI_COLOR);
+        return;
+    }
+    CloseFlyout();
+    if (id == UI_REGION) SetMode(MODE_REGION);
+    else if (id == UI_WINDOW) SetMode(MODE_WINDOW);
+    else if (id == UI_FULL) {
+        SetMode(MODE_FULLSCREEN);
+        SelectRect(g.s->fullscreenDefaultTarget == FS_ALL ? g.bounds : g.frames[here].rc);
+    } else if (id >= UI_SCREEN && id < UI_ROW) {
+        const int n = id - UI_SCREEN;
+        SetMode(MODE_FULLSCREEN);
+        SelectRect(n == 0 ? g.frames[here].rc : n <= g.count ? g.frames[n - 1].rc : g.bounds);
+    } else if (id == UI_CLOSE) Finish(OVERLAY_CANCEL);
+    else if (id == UI_COPY) Act(OVERLAY_COPY);
+    else if (id == UI_SAVE) Act(OVERLAY_SAVE);
+    else if (id == UI_SAVE_AS) Act(OVERLAY_SAVE_AS);
+    else if (id == UI_UNDO) Undo(false);
+    else if (id == UI_REDO) Undo(true);
+    else if (id == UI_BOLD || id == UI_ITALIC || id == UI_UNDERLINE) {
+        bool& flag = id == UI_BOLD ? g.text.bold : id == UI_ITALIC ? g.text.italic : g.text.underline;
+        flag = !flag;
+        RestyleText();
+    } else if (id >= UI_ROW) PickRow(id - UI_ROW);
+    else if (id >= UI_TOOL && id < UI_COLOR) SetTool(id - UI_TOOL);
+    if (!g.done && g.focusId) Notify(EVENT_OBJECT_STATECHANGE, g.focusOn, g.focusId);
+}
+
+static void TakeCustomColor()
+{
+    g.customColor = HsvToRgb(g.fly.hue, g.fly.sat, g.fly.val);
+    g.colorIndex = g.s->paletteCount;
+    g.fly.p.stale = true;   // the marker can move without changing the color
+}
+
+// Moves a slider, the color field or the list's scroll bar to p, without an undo step: GrabUp makes one of the whole drag.
+static void DragItem(int id, POINT p)
+{
+    Flyout& f = g.fly;
+    if (id == UI_THUMB) {
+        const RECT t = ListThumb(&f);
+        const int top = f.p.box.top + Px(8, f.p.dpi), room = f.p.box.bottom - Px(8, f.p.dpi) - top - (t.bottom - t.top);
+        const int first = room > 0 ? (int)(Unit((float)(p.y - g.grabDelta.y), (float)top, (float)(top + room)) * (f.total - f.rows) + .5f) : 0;
+        g.flyNew = g.flyNew || first != f.first;
+        f.first = first;
+        return;
+    }
+    const Item* it = PanelFind(&f.p, id);
+    if (!it) return;
+    const float knob = Px(20, f.p.dpi) * .5f;
+    const float x = Unit(p.x + .5f, it->r.left + knob, it->r.right - knob);
+    if (id == UI_WIDTH) {
+        g.widthPx = SliderWidth(x);
+    } else {
+        if (id == UI_HUE) {
+            f.hue = x * 359.9f;
+        } else {
+            f.sat = Unit(p.x + .5f, it->r.left + .5f, it->r.right - .5f);
+            f.val = 1 - Unit(p.y + .5f, it->r.top + .5f, it->r.bottom - .5f);
+        }
+        TakeCustomColor();
+    }
+    if (Shape* sh = StyleTarget()) ApplyStyle(sh, id != UI_WIDTH, id == UI_WIDTH);
+}
+
+// ---- Tick: from the state to the screen ----
+
+static void PlaceCapture(bool changed)
+{
+    Panel* p = &g.capture;
+    int m = MonitorIndexAt(g.cursor);
+    if (m < 0 || !g.win[m].shown || g.fly.p.up || (g.focusId && g.focusOn == ON_CAPTURE)) m = p->monitor;
+    const bool want = g.ready && !g.hasSel && !g.pressed && m >= 0;
+    if (want && m != p->monitor && p->alpha > 0) {   // it leaves the old monitor first
+        p->up = false;
+        return;
+    }
+    const bool came = want && !p->up;
+    p->up = want;
+    if (!want || (!changed && !came && m == p->monitor)) return;
+    const MonitorFrame& f = g.frames[m];
+    if (p->monitor != m) p->count = 0;
+    p->monitor = m;
+    p->dpi = f.dpi;
+    CaptureBarBuild(p, g.ui, f.rc.right - f.rc.left - 2 * Px(8, f.dpi));
+    PanelMove(p, (f.rc.left + f.rc.right - p->box.right) / 2, f.rc.top + Px(16, f.dpi));
+    p->from = -Px(12, f.dpi);
+    for (int i = 0; i < p->count; i++) {
+        const Item& it = p->items[i];
+        if (!it.on) continue;
+        const float x = (it.r.left + it.r.right) * .5f - p->box.left;
+        if (x != g.pillTo) {
+            g.pillFrom = came ? x : p->pill;
+            g.pillTo = x;
+            g.pillT = came ? 1.f : 0.f;
+        }
+    }
+}
+
+static void PlaceBar(bool changed)
+{
+    Panel* p = &g.bar;
+    const bool was = p->up, moving = (g.grab == GRAB_HANDLE || g.grab == GRAB_SELECTION) && !EqualRect(&g.sel, &g.fixedSel);
+    p->up = g.ready && Finished() && !moving;
+    if (!p->up) return;
+    const bool moved = !was || !EqualRect(&g.barSel, &g.sel);
+    if (!moved && !changed) return;
+    if (moved) p->monitor = BarMonitor(g.sel, g.frames, g.count, g.cursor);
+    const MonitorFrame& f = g.frames[p->monitor];
+    const int left = p->box.left, edge = Px(8, f.dpi);
+    p->dpi = f.dpi;
+    EditBarBuild(p, g.ui, *g.s, f.rc.right - f.rc.left - 2 * edge);
+    const SIZE size = { p->box.right, p->box.bottom };
+    RECT box = BarBox(g.sel, size, f.rc, f.dpi, g.s->toolbarPosition, &g.side);
+    // Its options come and go with the tool, but the tools stay where they are.
+    if (!moved) box.left = Limit(left, f.rc.left + edge, f.rc.right - edge - size.cx);
+    PanelMove(p, box.left, box.top);
+    p->from = Px(12, f.dpi);
+    g.barSel = g.sel;
+}
+
+static void PlaceFlyout(bool changed)
+{
+    Flyout& f = g.fly;
+    Panel* p = &f.p;
+    if (!p->up) return;
+    const Panel* owner = g.bar.up ? &g.bar : &g.capture;
+    const Item* opener = PanelFind(owner, f.opener);
+    if (!owner->up || !opener) {
+        CloseFlyout();
+        return;
+    }
+    if (!changed && !g.flyNew) return;
+    const MonitorFrame& m = g.frames[owner->monitor];
+    const bool opens = !p->count;
+    p->monitor = owner->monitor;
+    p->dpi = m.dpi;
+    const int gap = Px(8, m.dpi), edge = Px(8, m.dpi);
+    const int below = m.rc.bottom - edge - owner->box.bottom - gap, above = owner->box.top - gap - m.rc.top - edge;
+    f.room = opens ? (below > above ? below : above) : g.flyDown ? below : above;
+    FlyoutBuild(&f, g.ui, *g.s, g.frames, g.count);
+    if (opens && ListOpen()) {   // start at the current row
+        wchar_t size[8];
+        wsprintfW(size, L"%d", g.ui.text.size);
+        const int row = ListFind(&f, f.kind == FLY_FONTS ? g.ui.text.face : size);
+        f.first = row - f.rows / 2;
+        FlyoutBuild(&f, g.ui, *g.s, g.frames, g.count);
+    }
+    const int w = p->box.right, h = p->box.bottom;
+    if (opens) {
+        const int most = f.kind == FLY_INK ? Px(300, m.dpi) : h;   // room for the custom color, which may come later
+        g.flyDown = owner == &g.capture || g.side == 1;
+        if (g.flyDown ? below < most && above > below : above < most && below > above) g.flyDown = !g.flyDown;
+        p->from = g.flyDown ? -Px(8, m.dpi) : Px(8, m.dpi);
+    }
+    const int x = Limit(opener->r.left, m.rc.left + edge, m.rc.right - edge - w);
+    const int y = g.flyDown ? owner->box.bottom + gap : owner->box.top - gap - h;
+    PanelMove(p, x, Limit(y, m.rc.top + edge, m.rc.bottom - edge - h));
+    g.flyNew = false;
+}
+
+static void PlaceLabel()
+{
+    Panel* p = &g.label;
+    RECT r;
+    p->up = g.ready && g.s->showDimensions && Highlight(&r);
+    if (!p->up) return;
+    int m = MonitorIndexAt(POINT{ r.left, r.top });
+    if (m < 0) m = BarMonitor(r, g.frames, g.count, g.cursor);
+    const MonitorFrame& f = g.frames[m];
+    if (g.glideT < 1) r = g.view.rc;   // it travels with the highlight
+    const RECT& full = g.glideT < 1 ? g.glideTo : r;
+    static int w, h;
+    if (p->dpi != f.dpi || w != full.right - full.left || h != full.bottom - full.top || !p->count) {
+        const POINT at = { p->box.left, p->box.top };
+        w = full.right - full.left;
+        h = full.bottom - full.top;
+        p->dpi = f.dpi;
+        SizeBuild(p, w, h);
+        PanelMove(p, at.x, at.y);
+    }
+    p->monitor = m;
+    p->show = 1;   // it fades, but stays in its place
+    const SIZE size = { p->box.right - p->box.left, p->box.bottom - p->box.top };
+    const RECT box = LabelBox(r, size, f.rc, f.dpi, g.bar.up && g.side < 0);
+    if (box.left != p->box.left || box.top != p->box.top) PanelMove(p, box.left, box.top);
+}
+
+static bool HasTip(const Item& it)
+{
+    return it.look != LOOK_ROW && it.look != LOOK_SPECTRUM && it.look != LOOK_HUE && it.look != LOOK_SLIDER;
+}
+
+static void PlaceTip()
+{
+    // The item under the pointer, or the one the keyboard is on.
+    const int on = g.focusId ? g.focusOn : g.hotOn, id = g.focusId ? g.focusId : g.hotId;
+    const Panel* q = PanelOf(on);
+    const Item* it = q && id && !g.downId && q->up && (on == ON_FLYOUT || !g.fly.p.up) ? PanelFind(q, id) : nullptr;
+    if (it && !HasTip(*it)) it = nullptr;
+    Panel* p = &g.tip;
+    if (!it) {
+        p->up = false;
+        g.tipOn = ON_NONE;
+        g.tipId = 0;
+        g.tipDue = 0;
+        return;
+    }
+    if (on != g.tipOn || id != g.tipId) {   // the first one waits; along the bar they follow at once
+        UINT wait = 400;
+        SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, &wait, 0);
+        g.tipDue = p->up || g.focusId ? g.now : g.now + wait;
+        p->up = false;
+        g.tipOn = on;
+        g.tipId = id;
+    }
+    if (p->up || !g.tipDue || g.now < g.tipDue) return;
+    const MonitorFrame& f = g.frames[q->monitor];
+    p->up = true;
+    p->monitor = q->monitor;
+    p->dpi = f.dpi;
+    p->show = 1;
+    TipBuild(p, *it);
+    const int w = p->box.right, h = p->box.bottom, gap = Px(8, f.dpi), edge = Px(4, f.dpi);
+    const int below = q->box.bottom + gap, above = (on == ON_FLYOUT ? it->r.top : q->box.top) - gap - h;
+    const bool down = on == ON_CAPTURE || (on == ON_EDIT && g.side == 1 && below + h + edge <= f.rc.bottom);
+    PanelMove(p, Limit((it->r.left + it->r.right - w) / 2, f.rc.left + edge, f.rc.right - edge - w),
+              Limit(down ? below : above, f.rc.top + edge, f.rc.bottom - edge - h));
+}
+
+// The keyboard focus follows when its item goes away.
+static void KeepFocus()
+{
+    if (!g.focusId) return;
+    const Panel* p = PanelOf(g.focusOn);
+    if (p->up && PanelFind(p, g.focusId)) return;
+    const int on = g.fly.p.up ? ON_FLYOUT : g.bar.up ? ON_EDIT : g.capture.up ? ON_CAPTURE : ON_NONE;
+    int id = UI_NONE;
+    if (const Panel* q = PanelOf(on)) {
+        if (g.focusOn == ON_FLYOUT && PanelFind(q, g.fly.opener)) id = g.fly.opener;
+        for (int i = 0; !id && i < q->count; i++)
+            if (ItemFocusable(q->items[i])) id = q->items[i].id;
+    }
+    SetFocusItem(on, id);
+}
+
+static void Targets()
+{
+    const UiState ui = Ui();
+    const bool changed = memcmp(&ui, &g.ui, sizeof(ui)) != 0, copied = ui.copied && !g.ui.copied;
+    g.ui = ui;
+
+    RECT r = {};
+    const bool shown = Highlight(&r);
+    if (!shown) {
+        g.glideT = 1;
+        SetRectEmpty(&g.glideTo);
+    } else if (!EqualRect(&r, &g.glideTo)) {   // only a highlight glides; a selection is under the pointer
+        const bool glides = g.view.shown && !g.hasSel && !g.dragging;
+        g.glideFrom = g.view.rc;
+        g.glideTo = r;
+        g.glideT = glides ? 0.f : 1.f;
+    }
+    if (!Finished()) g.grip = 0;
+    if (!EqualRect(&g.sel, &g.seenSel)) {   // a blur reads only inside the selection, so its pixels change too
+        for (int i = 0; i < g.doc.count; i++)
+            if (g.doc.shapes[i].tool == TOOL_BLUR) DirtyRect(g.doc.shapes[i].bounds);
+        g.seenSel = g.sel;
+    }
+    if (g.typed.text && g.now >= g.caretDue && GetCaretBlinkTime() != INFINITE) {
+        g.caretOn = !g.caretOn;
+        g.caretDue = g.now + GetCaretBlinkTime();
+        DirtyRect(g.typed.caretRect(g.typed.caret), g.typedIndex < 0 ? g.doc.count : g.typedIndex);
+    }
+
+    PlaceCapture(changed);
+    PlaceBar(changed);
+    PlaceFlyout(changed);
+    PlaceLabel();
+    KeepFocus();
+    const Item* it;
+    g.hotOn = BarAt(g.cursor, &it);
+    g.hotId = it && !it->off && !g.pressed && (g.grab == GRAB_NONE || g.grab == GRAB_ITEM) ? it->id : UI_NONE;
+    if (g.downId && (g.hotOn != g.downOn || g.hotId != g.downId)) g.hotId = UI_NONE;   // nothing else lights up during a press
+    PlaceTip();
+    if (copied) Notify(EVENT_OBJECT_NAMECHANGE, ON_EDIT, UI_COPY);
+}
+
+// Moves v toward to; length ms is the way from 0 to 1. True while it is not there.
+static bool Step(float* v, float to, float ms, float length)
+{
+    const float by = g_look.animations ? ms / length : 1;
+    if (*v < to) *v = *v + by < to ? *v + by : to;
+    else if (*v > to) *v = *v - by > to ? *v - by : to;
+    return *v != to;
+}
+
+static bool Animate(float ms)
+{
+    bool more = false;
+    for (int i = 0; i < g.count; i++) {
+        OverlayWindow& w = g.win[i];
+        if (!w.shown || w.fade == 1) continue;
+        more |= Step(&w.fade, 1, ms, kMove);
+        Opacity(&w, w.fade);
+    }
+    for (Panel* p : kPanels) {
+        more |= Step(&p->alpha, p->up ? 1.f : 0.f, ms, kFade);
+        if (p->up) more |= Step(&p->show, 1, ms, kMove);
+        else if (p->alpha <= 0) p->show = 0;
+    }
+    for (int on = ON_CAPTURE; on <= ON_FLYOUT; on++) {
+        Panel* p = PanelOf(on);
+        for (int i = 0; p->alpha > 0 && i < p->count; i++) {
+            Item& it = p->items[i];
+            const float hot = it.hot, down = it.down;
+            const bool over = it.id && on == g.hotOn && it.id == g.hotId;
+            more |= Step(&it.hot, over || (g.grab == GRAB_ITEM && it.id == g.downId) ? 1.f : 0.f, ms, kFade);
+            more |= Step(&it.down, over && it.id == g.downId ? 1.f : 0.f, ms, kFade);
+            if (it.hot != hot || it.down != down) p->stale = true;
+        }
+    }
+    more |= Step(&g.pillT, 1, ms, kMove);
+    const float pill = g.pillFrom + (g.pillTo - g.pillFrom) * EaseMove(g.pillT);
+    if (pill != g.capture.pill) {
+        g.capture.pill = pill;
+        g.capture.stale = true;
+    }
+    more |= Step(&g.glideT, 1, ms, kMove);
+    if (Finished()) more |= Step(&g.grip, 1, ms, kMove);
+    return more;
+}
+
+// ms: how much time passed for things that move. True while something still does.
+static bool Tick(float ms)
+{
+    if (g.done) return false;
+    Targets();
+    const bool more = Animate(ms);
+    Refresh();
+    return more;
+}
+
+// ms until something is due without input, INFINITE for nothing.
+static DWORD UntilDue()
+{
+    double due = 0;
+    auto at = [&](double t) {
+        if (t > 0 && (!due || t < due)) due = t;
+    };
+    if (!g.tip.up) at(g.tipDue);
+    if (g.typed.text && GetCaretBlinkTime() != INFINITE) at(g.caretDue);
+    if (g.now < g.copiedUntil) at(g.copiedUntil);
+    return !due ? INFINITE : due <= g.now ? 0 : (DWORD)(due - g.now) + 1;
+}
+
 // ---- input ----
 
-// A click on the bar or its dropdown. Returns false if p is not on the bar.
-static bool BarClick(POINT p)
+static void SetCorner(POINT p)
 {
-    int hit = BarHitTest(&g.bar, p);
-    if (hit == BAR_NONE) return false;
-    Change(CH_BAR, [&] {
-        if (hit == BAR_REGION) SetMode(MODE_REGION);
-        else if (hit == BAR_WINDOW) SetMode(MODE_WINDOW);
-        else if (hit == BAR_FULLSCREEN) {
-            SetMode(MODE_FULLSCREEN);
-            // The Fullscreen button takes the default target at once; "current" is the
-            // monitor the bar is on, where the cursor is.
-            SelectRect(g.s->fullscreenDefaultTarget == FS_ALL ? g.bounds : g.frames[g.bar.monitor].rc);
-        } else if (hit == BAR_ARROW) {
-            if (g.bar.menuOpen) {
-                BarCloseMenu(&g.bar);
-            } else {
-                BarOpenMenu(&g.bar, g.bandDC, g.frames, g.count);
-                LogDebug(L"modemenu: %d items, left %d, right %d, first top %d, item height %d", g.bar.itemCount,
-                         g.bar.items[0].left, g.bar.items[0].right, g.bar.items[0].top,
-                         g.bar.items[0].bottom - g.bar.items[0].top);
-            }
-        } else if (hit >= BAR_ITEM) {
-            int item = hit - BAR_ITEM;
-            SetMode(MODE_FULLSCREEN);
-            if (item == 0) SelectRect(g.frames[g.bar.monitor].rc);
-            else if (item <= g.count) SelectRect(g.frames[item - 1].rc);
-            else SelectRect(g.bounds);
-        }
-        g.bar.hover = BarHitTest(&g.bar, p);
-    });
-    return true;
-}
-
-// A click on the toolbar. Returns false if p is not on it.
-static bool ToolbarClick(POINT p)
-{
-    if (!TbContains(&g.tb, p)) return false;
-    int hit = TbHitTest(&g.tb, p);
-    if (hit == TB_SAVE) Act(OVERLAY_SAVE);
-    else if (hit == TB_CONFIRM) Finish(OVERLAY_CONFIRM);
-    else if (hit == TB_CANCEL) Finish(OVERLAY_CANCEL);
-    else if (hit != TB_NONE) {
-        Change(CH_TB, [&] {
-            int pop = g.tb.pop;
-            TbClosePop(&g.tb);   // any button closes the open popover; its own button toggles it
-            if (hit >= TB_TOOL && hit < TB_COLOR) {
-                SetTool(hit - TB_TOOL);
-            } else if (hit == TB_CUSTOM) {
-                if (g.colorIndex != g.s->paletteCount) {
-                    g.colorIndex = g.s->paletteCount;
-                    Restyle(true, false);
-                }
-                if (pop != POP_COLOR) TbOpenPop(&g.tb, POP_COLOR, g.customColor);
-                LogPop();
-            } else if (hit >= TB_COLOR && hit < TB_WIDTH) {
-                g.colorIndex = hit - TB_COLOR;
-                Restyle(true, false);
-            } else if (hit == TB_WIDTH) {
-                if (pop != POP_WIDTH) TbOpenPop(&g.tb, POP_WIDTH, 0);
-                LogPop();
-            } else if (hit == TB_FONT || hit == TB_FONT_SIZE) {
-                int kind = hit == TB_FONT ? POP_FONT : POP_SIZE;
-                if (pop != kind) {
-                    TbOpenList(&g.tb, kind, g.text.face[0] ? g.text.face : g.s->font, g.text.size);
-                    g.typeLen = 0;
-                    if (g.tb.pop != kind) LogError(L"the installed fonts could not be read");
-                }
-            } else if (hit == TB_BOLD) {
-                g.text.bold = !g.text.bold;
-                RestyleText();
-            } else if (hit == TB_ITALIC) {
-                g.text.italic = !g.text.italic;
-                RestyleText();
-            } else if (hit == TB_UNDERLINE) {
-                g.text.underline = !g.text.underline;
-                RestyleText();
-            } else if (hit == TB_UNDO) {
-                Undo(false);
-            } else if (hit == TB_REDO) {
-                Undo(true);
-            }
-        });
-    }
-    return true;   // the toolbar's own padding swallows the click too
-}
-
-// Selection handle under p, -1 if none. The whole border is grabbable: a band along each
-// edge (10 px outside, 5 px inside, at 100% scaling) resizes that edge, and a larger box at
-// each corner (12 px inside) resizes both. Corners win over edges. The inside part stays
-// thin so drawing near the border still draws.
-static int SelHandleAt(POINT p)
-{
-    if (!Finished()) return -1;
-    int mi = MonitorIndexAt(p);
-    int dpi = mi < 0 ? 96 : (int)g.frames[mi].dpi;
-    int out = MulDiv(10, dpi, 96), in = MulDiv(5, dpi, 96), corner = MulDiv(12, dpi, 96);
-    const RECT& r = g.sel;
-    // Small selections: the inside reach never passes the middle, so both edges stay reachable.
-    int w = r.right - r.left, h = r.bottom - r.top;
-    int inX = in < w / 3 ? in : w / 3, inY = in < h / 3 ? in : h / 3;
-    int cX = corner < w / 3 ? corner : w / 3, cY = corner < h / 3 ? corner : h / 3;
-    if (p.x < r.left - out || p.x >= r.right + out || p.y < r.top - out || p.y >= r.bottom + out) return -1;
-    bool cl = p.x < r.left + cX, cr = p.x >= r.right - cX, ct = p.y < r.top + cY, cb = p.y >= r.bottom - cY;
-    bool nearL = p.x < r.left + inX, nearR = p.x >= r.right - inX;
-    bool nearT = p.y < r.top + inY, nearB = p.y >= r.bottom - inY;
-    // A corner needs the point near both of its edges, within the larger corner reach.
-    if ((nearL || nearT) && cl && ct) return 0;
-    if ((nearR || nearT) && cr && ct) return 2;
-    if ((nearR || nearB) && cr && cb) return 4;
-    if ((nearL || nearB) && cl && cb) return 6;
-    if (nearT) return 1;
-    if (nearR) return 3;
-    if (nearB) return 5;
-    if (nearL) return 7;
-    return -1;
-}
-
-static int ShapeHandleAt(POINT p)
-{
-    if (g.picked < 0 || g.picked >= g.doc.count) return -1;
-    const Shape* sh = &g.doc.shapes[g.picked];
-    const ITool* t = ToolById(sh->tool);
-    POINT hp[kMaxHandles];
-    int n = t ? t->Handles(sh, hp) : 0;
-    for (int i = 0; i < n; i++) {
-        int d = HandleHalfAt(hp[i]) + 2;
-        if (p.x >= hp[i].x - d && p.x <= hp[i].x + d && p.y >= hp[i].y - d && p.y <= hp[i].y + d) return i;
-    }
-    return -1;
-}
-
-// A blur reads only inside the selection, so its pixels near a moved edge change too.
-static void DirtyBlurs()
-{
-    for (int i = 0; i < g.doc.count; i++)
-        if (g.doc.shapes[i].tool == TOOL_BLUR) DirtyRect(g.doc.shapes[i].bounds);
+    g.corner = p;
+    g.sel.left = p.x < g.anchor.x ? p.x : g.anchor.x;
+    g.sel.top = p.y < g.anchor.y ? p.y : g.anchor.y;
+    g.sel.right = (p.x > g.anchor.x ? p.x : g.anchor.x) + 1;   // both end pixels are inside
+    g.sel.bottom = (p.y > g.anchor.y ? p.y : g.anchor.y) + 1;
 }
 
 // The new selection while handle g.handle is dragged to p. The opposite edges stay put; the
@@ -1043,527 +1551,887 @@ static void ResizeSelection(POINT p)
 {
     static const bool kL[8] = { 1, 0, 0, 0, 0, 0, 1, 1 }, kR[8] = { 0, 0, 1, 1, 1, 0, 0, 0 };
     static const bool kT[8] = { 1, 1, 1, 0, 0, 0, 0, 0 }, kB[8] = { 0, 0, 0, 0, 1, 1, 1, 0 };
-    const RECT& f = g.fixedSel;
+    const RECT &f = g.fixedSel, &b = g.bounds;
     int x0 = f.left, x1 = f.right - 1, y0 = f.top, y1 = f.bottom - 1;
     int h = g.handle;
     // Handles sit one pixel outside the selection; the edge pixel is one step inward.
     int hx = p.x - g.grabDelta.x, hy = p.y - g.grabDelta.y;
-    if (kL[h]) x0 = hx + 1;
-    if (kR[h]) x1 = hx - 1;
-    if (kT[h]) y0 = hy + 1;
-    if (kB[h]) y1 = hy - 1;
-    RECT old = g.sel;
+    // The pointer can be up to a grip's reach away from the edge. Where it can go no further, the edge meets it.
+    if (MonitorIndexAt(POINT{ p.x - 1, p.y }) < 0) hx = p.x - 1;
+    if (MonitorIndexAt(POINT{ p.x + 1, p.y }) < 0) hx = p.x + 1;
+    if (MonitorIndexAt(POINT{ p.x, p.y - 1 }) < 0) hy = p.y - 1;
+    if (MonitorIndexAt(POINT{ p.x, p.y + 1 }) < 0) hy = p.y + 1;
+    if (kL[h]) x0 = Limit(hx + 1, b.left, b.right - 1);
+    if (kR[h]) x1 = Limit(hx - 1, b.left, b.right - 1);
+    if (kT[h]) y0 = Limit(hy + 1, b.top, b.bottom - 1);
+    if (kB[h]) y1 = Limit(hy - 1, b.top, b.bottom - 1);
     SetRect(&g.sel, x0 < x1 ? x0 : x1, y0 < y1 ? y0 : y1, (x0 > x1 ? x0 : x1) + 1, (y0 > y1 ? y0 : y1) + 1);
-    g.corner = p;
-    if (!EqualRect(&old, &g.sel)) DirtyBlurs();
+}
+
+static void MoveSelection(POINT p)
+{
+    const RECT &f = g.fixedSel, &b = g.bounds;
+    g.sel = f;
+    OffsetRect(&g.sel, Limit(p.x - g.last.x, b.left - f.left, b.right - f.right), Limit(p.y - g.last.y, b.top - f.top, b.bottom - f.bottom));
 }
 
 // Arrow keys: moves the selection, or with resize its right and bottom edges. Stops at the
 // desktop's edges and at one pixel.
 static void NudgeSelection(int dx, int dy, bool resize)
 {
-    RECT r = g.sel;
+    RECT& r = g.sel;
+    const RECT& b = g.bounds;
     if (resize) {
-        r.right += dx;
-        r.bottom += dy;
+        r.right = Limit(r.right + dx, r.left + 1, b.right);
+        r.bottom = Limit(r.bottom + dy, r.top + 1, b.bottom);
     } else {
-        OffsetRect(&r, dx, dy);
+        OffsetRect(&r, Limit(dx, b.left - r.left, b.right - r.right), Limit(dy, b.top - r.top, b.bottom - r.bottom));
     }
-    RECT t;
-    if (!IntersectRect(&t, &r, &g.bounds) || !EqualRect(&t, &r)) return;
-    Change(CH_BAR, [&] {
-        g.sel = r;
-        g.mode = MODE_REGION;   // as after a handle drag
-        DirtyBlurs();
-    });
+    g.mode = MODE_REGION;   // as after a handle drag
+}
+
+// Scales a pen stroke or a text from g.before, the corner opposite the dragged one staying put.
+static void ScaleShape(Shape* sh, POINT p)
+{
+    const bool text = sh->tool == TOOL_TEXT;
+    const int opposite = (g.handle + 2) % 4;
+    POINT box[4], c[4];
+    ShapeCorners(ShapeBox(g.before), box);
+    ShapeCorners(text ? ShapeBox(g.before) : InflatedBox(g.before.pts, g.before.count, 0), c);
+    const POINT from = c[g.handle], fix = c[opposite];
+    const float w = (float)(from.x - fix.x), h = (float)(from.y - fix.y);
+    const float sx = w ? 1 + (p.x - box[g.handle].x) / w : 1, sy = h ? 1 + (p.y - box[g.handle].y) / h : 1;
+    if (!text) {
+        for (int i = 0; i < sh->count; i++) {
+            sh->pts[i].x = fix.x + (LONG)floorf((g.before.pts[i].x - fix.x) * sx + .5f);
+            sh->pts[i].y = fix.y + (LONG)floorf((g.before.pts[i].y - fix.y) * sy + .5f);
+        }
+        ShapeUpdate(sh);
+        return;
+    }
+    const UINT dpi = DpiAt(g.before.pts[0]);
+    sh->fontPx = Limit((int)(g.before.fontPx * (sx > sy ? sx : sy) + .5f), Px(6, dpi), Px(200, dpi));
+    ShapeUpdate(sh);
+    ShapeCorners(ShapeBox(*sh), c);
+    ShapeOffset(sh, fix.x - c[opposite].x, fix.y - c[opposite].y);
+}
+
+static void EditText(int i, POINT p)
+{
+    Unpick();
+    ShapeFree(&g.before);
+    if (!ShapeCopy(&g.before, &g.doc.shapes[i])) return;
+    AdoptStyle(&g.doc.shapes[i]);
+    OpenText(&g.doc.shapes[i], i);
+    g.typed.select(g.typed.hit(p), g.typed.hit(p));
 }
 
 // A press inside a finished selection: draw, type, or pick a shape.
-static void AnnotateDown(HWND hwnd, POINT p)
+static void AnnotateDown(POINT p)
 {
     if (g.tool == TOOL_SELECT) {
-        int h = ShapeHandleAt(p);
-        Change(0, [&] {
-            if (h >= 0 && ShapeCopy(&g.pickedBefore, &g.doc.shapes[g.picked])) {
-                g.grab = GRAB_SHAPE_HANDLE;
-                g.handle = h;
-                return;
-            }
-            int i = DocHitTest(&g.doc, p, HandleHalfAt(p) + 2);
-            Unpick();
-            if (i < 0) return;
-            g.picked = i;
-            DirtyShape(&g.doc.shapes[i]);
-            if (ShapeCopy(&g.pickedBefore, &g.doc.shapes[i])) {
-                g.grab = GRAB_MOVE;
-                g.last = p;
-            }
-        });
-        if (g.grab != GRAB_NONE) SetCapture(hwnd);
+        const int h = ShapeHandleAt(p), i = h >= 0 ? g.picked : ShapeAt(p);
+        Pick(i);
+        g.last = p;
+        if (i < 0) {   // an empty spot moves the selection
+            g.grab = GRAB_SELECTION;
+            g.fixedSel = g.sel;
+            return;
+        }
+        ShapeFree(&g.before);
+        if (!ShapeCopy(&g.before, &g.doc.shapes[i])) return;
+        g.grab = h >= 0 ? GRAB_SHAPE_HANDLE : GRAB_MOVE;
+        g.handle = h;
         return;
+    }
+    if (g.tool == TOOL_TEXT) {
+        const int i = TextAt(p);
+        if (i >= 0) {
+            EditText(i, p);
+            g.grab = GRAB_TEXT;
+            return;
+        }
     }
     const ITool* t = ToolById(g.tool);
     if (!t) return;
-    Change(0, [&] {
-        Unpick();
-        ZeroMemory(&g.live, sizeof(g.live));
-        g.live.tool = g.tool;
-        g.live.color = CurrentColor();
-        g.live.width = StrokeWidth(p);
-        g.live.fontPx = FontPx(p);
-        lstrcpynW(g.live.face, g.text.face, LF_FACESIZE);
-        g.live.bold = g.text.bold;
-        g.live.italic = g.text.italic;
-        g.live.underline = g.text.underline;
-        g.live.filled = g.s->rectangleFilled;
-        if (g.tool == TOOL_BLUR) {   // width is the block size or radius, scaled like the stroke widths
-            g.live.width = MulDiv(g.s->blurStrength, (int)DpiAt(p), 96);
-            if (g.live.width < 1) g.live.width = 1;
-            g.live.effect = g.s->blurMode;
-        }
-        t->Begin(&g.live, p);
-        ShapeUpdate(&g.live);
-        g.liveActive = g.live.count > 0;
-        if (!g.liveActive) return;   // out of memory
-        DirtyShape(&g.live);
-        if (t->TakesText()) g.editingText = true;
-        else g.grab = GRAB_DRAW;
-    });
-    if (g.grab == GRAB_DRAW) SetCapture(hwnd);
-}
-
-// Moves the color picker or the thickness slider to p and restyles the style target,
-// without an undo step: GrabUp records the whole drag as one.
-static void PopDrag(POINT p)
-{
-    DWORD color = g.customColor;
-    int width = g.widthPx;
-    if (g.popPart == POPHIT_SCROLL) {   // a list's scroll bar: no style changes
-        TbPopDrag(&g.tb, g.popPart, p, &color, &width);
-        return;
+    Unpick();
+    ShapeFree(&g.live);
+    g.live.tool = g.tool;
+    g.live.color = CurrentColor();
+    g.live.width = StrokeWidth(p);
+    g.live.fontPx = FontPx(p);
+    lstrcpynW(g.live.face, g.text.face, LF_FACESIZE);
+    g.live.bold = g.text.bold;
+    g.live.italic = g.text.italic;
+    g.live.underline = g.text.underline;
+    g.live.filled = g.s->rectangleFilled;
+    if (g.tool == TOOL_BLUR) {   // width is the block size or radius, scaled like the stroke widths
+        g.live.width = Px(g.s->blurStrength, DpiAt(p));
+        if (g.live.width < 1) g.live.width = 1;
+        g.live.effect = g.s->blurMode;
     }
-    bool isColor = g.popPart != POPHIT_TRACK;
-    TbPopDrag(&g.tb, g.popPart, p, &color, &width);   // repaints even when only the hue marker moved
-    bool changed = color != g.customColor || width != g.widthPx || (isColor && g.colorIndex != g.s->paletteCount);
-    g.customColor = color;
-    g.widthPx = width;
-    if (isColor) g.colorIndex = g.s->paletteCount;
-    Shape* sh = StyleTarget();
-    if (changed && sh) ApplyStyle(sh, isColor, !isColor);
+    t->Begin(&g.live, p);
+    ShapeUpdate(&g.live);
+    g.liveActive = g.live.count > 0;
+    if (!g.liveActive) return;   // out of memory
+    DirtyShape(&g.live);
+    if (t->TakesText()) OpenText(&g.live, -1);
+    else g.grab = GRAB_DRAW;
 }
 
 static void GrabMove(POINT p)
 {
-    if (g.grab == GRAB_POP) {
-        Change(CH_TB, [&] { PopDrag(p); });
+    if (g.grab == GRAB_ITEM) {
+        DragItem(g.downId, p);
     } else if (g.grab == GRAB_HANDLE) {
-        if (p.x != g.corner.x || p.y != g.corner.y) Change(0, [&] { ResizeSelection(p); });
+        ResizeSelection(p);
+    } else if (g.grab == GRAB_SELECTION) {
+        MoveSelection(p);
+    } else if (g.grab == GRAB_TEXT) {
+        const int at = g.typed.hit(p);
+        if (at == g.typed.caret) return;
+        g.typed.select(g.typed.anchor, at);
+        CaretMoved();
     } else if (g.grab == GRAB_DRAW) {
-        Change(0, [&] {
-            const ITool* t = ToolById(g.live.tool);
-            bool square = g.live.tool == TOOL_RECTANGLE;
-            if ((square || g.live.tool == TOOL_ARROW) && GetKeyState(VK_SHIFT) < 0) p = SnapPoint(g.live.pts[0], p, square);
-            if (g.live.tool == TOOL_PEN) {
-                // A pen stroke only grows at its end: repaint the new segment, not the whole stroke.
-                t->Drag(&g.live, p);
-                ShapeUpdate(&g.live);
-                if (g.live.count >= 2) DirtyRect(InflatedBox(&g.live.pts[g.live.count - 2], 2, g.live.width / 2 + 2),
-                                                  g.doc.count);
-            } else {
-                DirtyShape(&g.live);
-                t->Drag(&g.live, p);
-                ShapeUpdate(&g.live);
-                DirtyShape(&g.live);
-            }
-        });
+        const ITool* t = ToolById(g.live.tool);
+        bool square = g.live.tool == TOOL_RECTANGLE;
+        if ((square || g.live.tool == TOOL_ARROW) && Down(VK_SHIFT)) p = SnapPoint(g.live.pts[0], p, square);
+        if (g.live.tool == TOOL_PEN) {
+            t->Drag(&g.live, p);
+            ShapeUpdate(&g.live);
+            DirtyRect(PenTail(&g.live), g.doc.count);   // a stroke only grows at its end
+        } else {
+            DirtyShape(&g.live);
+            t->Drag(&g.live, p);
+            ShapeUpdate(&g.live);
+            DirtyShape(&g.live);
+        }
     } else if (g.grab == GRAB_MOVE || g.grab == GRAB_SHAPE_HANDLE) {
         Shape* sh = &g.doc.shapes[g.picked];
-        int dx = p.x - g.last.x, dy = p.y - g.last.y;
-        if (g.grab == GRAB_MOVE && !dx && !dy) return;
-        Change(0, [&] {
-            DirtyShape(sh);
-            if (g.grab == GRAB_MOVE) {
-                ShapeOffset(sh, dx, dy);
-                g.last = p;
-            } else {
-                ToolById(sh->tool)->MoveHandle(sh, g.handle, p);
-                ShapeUpdate(sh);
-            }
-            DirtyShape(sh);
-        });
+        if (p.x == g.last.x && p.y == g.last.y) return;
+        DirtyShape(sh);
+        if (g.grab == GRAB_MOVE) {
+            ShapeOffset(sh, p.x - g.last.x, p.y - g.last.y);
+        } else if (POINT own[kMaxHandles]; ToolById(sh->tool)->Handles(sh, own)) {
+            ToolById(sh->tool)->MoveHandle(sh, g.handle, p);
+            ShapeUpdate(sh);
+        } else {
+            ScaleShape(sh, p);
+        }
+        g.last = p;
+        DirtyShape(sh);
     }
 }
 
-static bool SamePoints(const Shape* a, const Shape* b)
+static bool SameShape(const Shape* a, const Shape* b)
 {
-    return a->count == b->count && memcmp(a->pts, b->pts, a->count * sizeof(POINT)) == 0;
+    return a->count == b->count && !memcmp(a->pts, b->pts, a->count * sizeof(POINT)) && a->color == b->color &&
+           a->width == b->width && a->fontPx == b->fontPx;
+}
+
+static void LogDrag()
+{
+    if (g.dragPaints > 1)
+        LogDebug(L"drag: %d frames in %d ms, longest gap %d ms", g.dragPaints, (int)(g.dragLast - g.dragStart), (int)(g.dragGap + .5));
 }
 
 static void GrabUp(POINT p)
 {
-    int grab = g.grab;
+    const int grab = g.grab;
     GrabMove(p);
-    Change(CH_TB | (grab == GRAB_HANDLE ? CH_BAR : 0), [&] {
-        g.grab = GRAB_NONE;
-        if (grab == GRAB_HANDLE) {
-            // A resized window or monitor selection is a region now ({mode} in file names).
-            if (!EqualRect(&g.sel, &g.fixedSel)) g.mode = MODE_REGION;
-        } else if (grab == GRAB_DRAW) {
-            const ITool* t = ToolById(g.live.tool);
-            DirtyShape(&g.live);
-            bool keep = t->End(&g.live);
-            ShapeUpdate(&g.live);
-            DirtyShape(&g.live);
-            g.liveActive = false;
-            if (!keep) ShapeFree(&g.live);
-            else if (!DocAdd(&g.doc, &g.live)) LogError(L"out of memory, shape dropped");
-        } else if (grab == GRAB_MOVE || grab == GRAB_SHAPE_HANDLE) {
-            if (SamePoints(&g.doc.shapes[g.picked], &g.pickedBefore)) ShapeFree(&g.pickedBefore);
-            else DocModify(&g.doc, g.picked, &g.pickedBefore);
-        } else if (grab == GRAB_POP && g.popRecord) {
-            g.popRecord = false;
-            const Shape* sh = &g.doc.shapes[g.picked];
-            if (sh->color == g.pickedBefore.color && sh->width == g.pickedBefore.width) ShapeFree(&g.pickedBefore);
-            else DocModify(&g.doc, g.picked, &g.pickedBefore);
-        }
-    });
+    g.grab = GRAB_NONE;
+    if (grab == GRAB_HANDLE) {
+        // A resized window or monitor selection is a region now ({mode} in file names).
+        if (!EqualRect(&g.sel, &g.fixedSel)) g.mode = MODE_REGION;
+    } else if (grab == GRAB_SELECTION) {
+        if (!EqualRect(&g.sel, &g.fixedSel)) g.mode = MODE_REGION;
+    } else if (grab == GRAB_DRAW) {
+        const ITool* t = ToolById(g.live.tool);
+        DirtyShape(&g.live);
+        bool keep = t->End(&g.live);
+        ShapeUpdate(&g.live);
+        DirtyShape(&g.live);
+        g.liveActive = false;
+        if (!keep) ShapeFree(&g.live);
+        else if (!DocAdd(&g.doc, &g.live)) LogError(L"out of memory, shape dropped");
+    } else if (grab == GRAB_MOVE || grab == GRAB_SHAPE_HANDLE || (grab == GRAB_ITEM && g.record)) {
+        g.record = false;
+        if (SameShape(&g.doc.shapes[g.picked], &g.before)) ShapeFree(&g.before);
+        else DocModify(&g.doc, g.picked, &g.before);
+        AdoptStyle(&g.doc.shapes[g.picked]);
+    }
+    g.downId = UI_NONE;
+    LogDrag();
 }
 
-static void OnMouseDown(HWND hwnd, POINT p)
+// A press on a bar. Its buttons act when the button comes up on them again, sliders at once.
+static void BarDown(int on, const Item* it, POINT p)
+{
+    if (on == ON_FLYOUT) {
+        const RECT t = ListThumb(&g.fly);
+        if (!it && !IsRectEmpty(&t) && p.x >= t.left) {
+            if (!PtInRect(&t, p)) g.grabDelta.y = (t.bottom - t.top) / 2;   // the thumb jumps to the pointer
+            else g.grabDelta.y = p.y - t.top;
+            g.grab = GRAB_ITEM;
+            g.downId = UI_THUMB;
+            DragItem(UI_THUMB, p);
+            return;
+        }
+    }
+    if (!it || it->off) return;
+    g.downOn = on;
+    g.downId = it->id;
+    if (it->look != LOOK_SPECTRUM && it->look != LOOK_HUE && it->look != LOOK_SLIDER) return;
+    g.grab = GRAB_ITEM;
+    ShapeFree(&g.before);
+    g.record = !g.typed.text && g.picked >= 0 && ShapeCopy(&g.before, &g.doc.shapes[g.picked]);
+    DragItem(it->id, p);
+}
+
+static void OnMouseDown(POINT p, bool twice)
 {
     g.cursor = p;
-    if (g.tb.pop != POP_NONE) {
-        int part = TbPopHit(&g.tb, p);
-        if (part == POPHIT_BACK) return;
-        if (part >= POPHIT_ROW) {   // a font or size: pick it and close the list
-            Change(CH_TB, [&] {
-                PickRow(part - POPHIT_ROW);
-                TbClosePop(&g.tb);
-            });
-            return;
-        }
-        if (part > POPHIT_BACK) {
-            SetCapture(hwnd);
-            Change(CH_TB, [&] {
-                g.grab = GRAB_POP;
-                g.popPart = part;
-                g.popRecord = part != POPHIT_SCROLL && !g.editingText && g.picked >= 0 &&
-                              ShapeCopy(&g.pickedBefore, &g.doc.shapes[g.picked]);
-                PopDrag(p);
-            });
-            return;
-        }
-        if (!TbContains(&g.tb, p)) {   // a click outside the popover only closes it
-            Change(CH_TB, [] { TbClosePop(&g.tb); });
-            return;
-        }
-    }
-    if (ToolbarClick(p)) return;
-    if (g.editingText) {   // a click anywhere else commits the text
-        Change(CH_TB, [] { CommitText(); });
-        if (!OverBar(p)) return;
-    }
-    if (BarClick(p)) return;
-    if (g.bar.menuOpen) {   // a click outside the open dropdown only closes it
-        Change(CH_BAR, [] { BarCloseMenu(&g.bar); });
+    g.pick = -1;
+    g.dragPaints = 0;
+    g.dragStart = g.now;
+    g.dragGap = 0;
+    SetFocusItem(ON_NONE, UI_NONE);
+    const Item* it;
+    const int on = BarAt(p, &it);
+    if (on != ON_NONE) {   // a bar's own padding swallows the click too
+        if (on != ON_FLYOUT && g.fly.p.up && !(it && it->id == g.fly.opener)) CloseFlyout();
+        BarDown(on, it, p);
         return;
     }
-    int h = SelHandleAt(p);
+    if (g.fly.p.up) {   // a click outside an open menu only closes it
+        CloseFlyout();
+        return;
+    }
+    if (g.typed.text) {
+        RECT box = ShapeBox(*g.typed.text);
+        InflateRect(&box, Px(4, DpiAt(p)), Px(4, DpiAt(p)));
+        if (PtInRect(&box, p)) {
+            const int at = g.typed.hit(p);
+            if (twice) g.typed.selectWord(at);
+            else g.typed.select(Down(VK_SHIFT) ? g.typed.anchor : at, at);
+            if (!twice) g.grab = GRAB_TEXT;
+            CaretMoved();
+        } else {   // a click anywhere else finishes the text
+            CommitText();
+        }
+        return;
+    }
+    const int h = SelHandleAt(p);
     if (h >= 0) {
-        SetCapture(hwnd);
-        Change(0, [&] {
-            Unpick();
-            g.grab = GRAB_HANDLE;
-            g.handle = h;
-            g.fixedSel = g.sel;
-            POINT hp = HandlePoint(g.sel, h);
-            g.grabDelta = POINT{ p.x - hp.x, p.y - hp.y };
-            g.corner = p;
-        });
+        Unpick();
+        g.grab = GRAB_HANDLE;
+        g.handle = h;
+        g.fixedSel = g.sel;
+        POINT hp = HandlePoint(g.sel, h);
+        g.grabDelta = POINT{ p.x - hp.x, p.y - hp.y };
         return;
     }
     if (Finished() && PtInRect(&g.sel, p)) {
-        AnnotateDown(hwnd, p);
+        if (twice && g.tool == TOOL_SELECT) {   // a text opens; an empty spot confirms
+            const int i = ShapeAt(p);
+            if (i < 0) {
+                Finish(OVERLAY_CONFIRM);
+                return;
+            }
+            if (g.doc.shapes[i].tool == TOOL_TEXT) {
+                EditText(i, p);
+                g.typed.selectWord(g.typed.caret);
+                return;
+            }
+        }
+        AnnotateDown(p);
         return;
     }
-    SetCapture(hwnd);
-    Change(0, [&] {
-        Unpick();
-        g.pressed = true;
-        g.dragging = false;
-        g.anchor = p;
-        g.corner = p;
-        if (g.mode == MODE_REGION) {   // region shows the selection from the first pixel
-            g.hasSel = false;
-            g.dragging = true;
-            SetCorner(p);
-        }
-    });
+    Unpick();
+    g.pressed = true;
+    g.dragging = false;
+    g.anchor = p;
+    if (g.mode == MODE_REGION) {   // region shows the selection from the first pixel
+        g.hasSel = false;
+        g.dragging = true;
+        SetCorner(p);
+    }
 }
+
+static bool Moved(POINT p) { return abs(p.x - g.anchor.x) > kDragThreshold || abs(p.y - g.anchor.y) > kDragThreshold; }
 
 static void OnMouseMove(POINT p)
 {
+    if (p.x != g.cursor.x || p.y != g.cursor.y) g.pick = -1;
+    g.cursor = p;
     if (g.grab != GRAB_NONE) {
         GrabMove(p);
-        g.cursor = p;
-        return;
+    } else if (g.dragging) {
+        SetCorner(p);
+    } else if (g.pressed && Moved(p)) {   // a drag in Window or Full screen mode selects a region instead
+        g.mode = MODE_REGION;
+        g.hasSel = false;
+        g.dragging = true;
+        SetCorner(p);
     }
-    POINT old = g.cursor;
-    if (g.pressed) {
-        g.cursor = p;
-        int dx = p.x - g.anchor.x, dy = p.y - g.anchor.y;
-        bool moved = dx > kDragThreshold || dx < -kDragThreshold || dy > kDragThreshold || dy < -kDragThreshold;
-        if (!g.dragging && moved) {
-            // A drag in Window or Fullscreen mode selects a region instead.
-            Change(CH_BAR, [&] {
-                g.mode = MODE_REGION;
-                g.hasSel = false;
-                g.dragging = true;
-                SetCorner(p);
-            });
-        } else if (g.dragging && (p.x != g.corner.x || p.y != g.corner.y)) {
-            Change(0, [&] { SetCorner(p); });
-        }
-        return;
-    }
-    if (ListOpen()) {   // the row under the cursor in an open font or size list
-        int part = TbPopHit(&g.tb, p);
-        int row = part >= POPHIT_ROW ? part - POPHIT_ROW : -1;
-        if (row != g.tb.listHover) Change(CH_TB, [&] { g.tb.listHover = row; });
-    }
-    // Hover: bar segments, toolbar items, the window or monitor under the cursor, and the
-    // bar following the cursor to another monitor.
-    int hover = BarHitTest(&g.bar, p);
-    int tbHover = TbHitTest(&g.tb, p);
-    int mon = MonitorIndexAt(p);
-    bool moveBar = mon >= 0 && mon != g.bar.monitor && !g.bar.menuOpen;
-    RECT before, after;
-    g.cursor = old;
-    bool hadHl = Highlight(&before);
-    g.cursor = p;
-    bool hasHl = Highlight(&after);
-    bool hlChanged = hadHl != hasHl || (hasHl && !EqualRect(&before, &after));
-    bool readoutMoves = hasHl && !g.hasSel && g.s->showDimensions;
-    bool tbChanged = tbHover != g.tb.hover;
-    g.cursor = old;   // the snapshot before the change must see the old cursor
-    if (hover != g.bar.hover || moveBar || hlChanged || readoutMoves || tbChanged) {
-        int flags = (hover != g.bar.hover || moveBar ? CH_BAR : 0) | (tbChanged ? CH_TB : 0);
-        Change(flags, [&] {
-            g.cursor = p;
-            g.bar.hover = hover;
-            if (moveBar) {
-                PlaceBar(mon);
-                g.bar.hover = BarHitTest(&g.bar, p);
-            }
-            if (tbChanged) TbSetHover(&g.tb, tbHover, g.bandDC);
-        });
-    }
-    g.cursor = p;
 }
 
 static void OnMouseUp(POINT p)
 {
+    g.cursor = p;
     if (g.grab != GRAB_NONE) {
         GrabUp(p);
         return;
     }
+    if (g.downId) {
+        const Item* it;
+        const bool same = BarAt(p, &it) == g.downOn && it && it->id == g.downId;
+        const int id = g.downId;
+        g.downId = UI_NONE;
+        if (same) Press(id);
+        return;
+    }
     if (!g.pressed) return;
-    Change(0, [&] {
-        bool wasDrag = g.dragging;
-        g.pressed = false;
-        g.dragging = false;
-        if (wasDrag) {
-            SetCorner(p);
-            int dx = p.x - g.anchor.x, dy = p.y - g.anchor.y;
-            g.hasSel = dx > kDragThreshold || dx < -kDragThreshold || dy > kDragThreshold || dy < -kDragThreshold;
-        } else if (g.mode == MODE_WINDOW) {
-            int i = WindowsHitTest(g.windows, g.windowCount, p);
-            if (i >= 0) SelectRect(g.windows[i].rc);
-            else g.hasSel = false;
-        } else if (g.mode == MODE_FULLSCREEN) {
-            SelectRect(FullscreenTarget(p));
-        } else {
-            g.hasSel = false;
+    const bool wasDrag = g.dragging;
+    g.pressed = g.dragging = false;
+    if (wasDrag) {
+        SetCorner(p);
+        g.hasSel = Moved(p);
+        LogDrag();
+        return;
+    }
+    RECT r;
+    g.hasSel = false;
+    if (Highlight(&r)) SelectRect(r);
+}
+
+// ---- keyboard ----
+
+// To the next item: in the open menu, else in the bar.
+static void MoveFocus(int dir)
+{
+    const int on = g.fly.p.up ? ON_FLYOUT : g.bar.up ? ON_EDIT : ON_CAPTURE;
+    const Panel* p = PanelOf(on);
+    if (!p->up) return;
+    int i = dir > 0 ? -1 : p->count;
+    for (int k = 0; g.focusOn == on && k < p->count; k++)
+        if (p->items[k].id == g.focusId) i = k;
+    for (int n = 0; n < p->count; n++) {
+        i = (i + dir + p->count) % p->count;
+        if (!ItemFocusable(p->items[i])) continue;
+        SetFocusItem(on, p->items[i].id);
+        return;
+    }
+}
+
+static void FocusRow(int row)
+{
+    row = Limit(row, 0, g.fly.total - 1);
+    ListReveal(&g.fly, row);
+    g.flyNew = true;
+    Targets();   // the row must be there before it can have the focus
+    SetFocusItem(ON_FLYOUT, UI_ROW + row);
+}
+
+static int CurrentRow()
+{
+    if (g.focusOn == ON_FLYOUT && g.focusId >= UI_ROW) return g.focusId - UI_ROW;
+    const Panel& p = g.fly.p;
+    for (int i = 0; i < p.count; i++)
+        if (p.items[i].on) return p.items[i].id - UI_ROW;
+    return g.fly.first;
+}
+
+// Arrow keys on a slider or the color field.
+static void Nudge(int id, int dx, int dy)
+{
+    Flyout& f = g.fly;
+    if (id == UI_WIDTH) {
+        SetWidth(g.widthPx + dx + dy);
+        return;
+    }
+    if (id == UI_HUE) {
+        f.hue = Limit((int)f.hue + 4 * (dx + dy), 0, 359) + 0.f;
+    } else {
+        f.sat = Unit(f.sat + dx * .02f, 0, 1);
+        f.val = Unit(f.val + dy * .02f, 0, 1);
+    }
+    TakeCustomColor();
+    Restyle([](Shape* sh) { ApplyStyle(sh, true, false); });
+}
+
+// Keys for the bars. False: the key is not for them.
+static bool BarKey(WPARAM vk)
+{
+    if (vk == VK_TAB) {
+        MoveFocus(Down(VK_SHIFT) ? -1 : 1);
+        return true;
+    }
+    const Item* it = Focused();
+    if (!g.fly.p.up && !it) return false;
+    const int dx = vk == VK_RIGHT ? 1 : vk == VK_LEFT ? -1 : 0, dy = vk == VK_UP ? 1 : vk == VK_DOWN ? -1 : 0;
+    if (ListOpen()) {
+        const int row = CurrentRow(), page = g.fly.rows;
+        if (dy) FocusRow(g.focusOn == ON_FLYOUT ? row - dy : row);
+        else if (vk == VK_PRIOR || vk == VK_NEXT) FocusRow(row + (vk == VK_NEXT ? page : -page));
+        else if (vk == VK_HOME || vk == VK_END) FocusRow(vk == VK_END ? g.fly.total : 0);
+        if (dy || (vk >= VK_PRIOR && vk <= VK_HOME)) return true;
+    }
+    if (it && (dx || dy) && (it->look == LOOK_SLIDER || it->look == LOOK_HUE || it->look == LOOK_SPECTRUM)) {
+        const int id = it->id;
+        Nudge(id, dx, dy);
+        Notify(EVENT_OBJECT_VALUECHANGE, g.focusOn, id);
+        return true;
+    }
+    if (it && vk == VK_DOWN && it->opens && !g.fly.p.up) {
+        Press(it->id);
+        return true;
+    }
+    if (dx || dy) {
+        MoveFocus(dx > 0 || dy < 0 ? 1 : -1);
+        return true;
+    }
+    if (it && (vk == VK_RETURN || (vk == VK_SPACE && !ListOpen()))) {
+        const int id = it->id;
+        const bool opens = it->opens;
+        if (ItemFocusable(*it)) Press(id);
+        if (opens && g.fly.p.up && !g.done) {   // on into the menu that opened
+            Targets();
+            if (ListOpen()) FocusRow(CurrentRow());
+            else MoveFocus(1);
         }
-    });
+        return true;
+    }
+    return false;
+}
+
+static bool CopyText(HWND hwnd)
+{
+    const SIZE_T n = (SIZE_T)(g.typed.to() - g.typed.from());
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (2 * n + 1) * sizeof(wchar_t));
+    wchar_t* out = mem ? (wchar_t*)GlobalLock(mem) : nullptr;
+    if (!out) {
+        if (mem) GlobalFree(mem);
+        return false;
+    }
+    for (const wchar_t *t = g.typed.text->text + g.typed.from(), *end = t + n; t < end; t++) {
+        if (*t == L'\n') *out++ = L'\r';
+        *out++ = *t;
+    }
+    *out = 0;
+    GlobalUnlock(mem);
+    bool ok = false;
+    if (OpenClipboard(hwnd)) {
+        ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem);
+        CloseClipboard();
+    }
+    if (!ok) GlobalFree(mem);
+    return ok;
+}
+
+static void PasteText(HWND hwnd)
+{
+    const int kMost = 4000;   // characters of one paste; a screenshot holds no more
+    if (!OpenClipboard(hwnd)) return;
+    HANDLE mem = GetClipboardData(CF_UNICODETEXT);
+    const wchar_t* t = mem ? (const wchar_t*)GlobalLock(mem) : nullptr;
+    if (t) {
+        const SIZE_T cap = GlobalSize(mem) / sizeof(wchar_t);
+        static wchar_t clean[kMost];
+        int n = 0;
+        for (SIZE_T i = 0; i < cap && t[i] && n < kMost; i++) {
+            if (t[i] == L'\r') continue;
+            clean[n++] = t[i] >= 0x20 || t[i] == L'\n' ? t[i] : L' ';
+        }
+        GlobalUnlock(mem);
+        g.typed.insert(clean, n);
+    }
+    CloseClipboard();
+}
+
+// Keys of the text being typed. False: the key is not for it.
+static bool TextKey(HWND hwnd, WPARAM vk, bool ctrl, bool shift)
+{
+    TextEdit& t = g.typed;
+    DirtyShape(t.text);
+    int move = -1;
+    switch (vk) {
+    case VK_LEFT: move = ctrl ? TEXT_WORD_LEFT : TEXT_LEFT; break;
+    case VK_RIGHT: move = ctrl ? TEXT_WORD_RIGHT : TEXT_RIGHT; break;
+    case VK_UP: move = TEXT_UP; break;
+    case VK_DOWN: move = TEXT_DOWN; break;
+    case VK_HOME: move = ctrl ? TEXT_TOP : TEXT_HOME; break;
+    case VK_END: move = ctrl ? TEXT_BOTTOM : TEXT_END; break;
+    case VK_BACK: t.erase(-1, ctrl); break;
+    case VK_DELETE:
+        if (shift && t.selected()) CopyText(hwnd);
+        t.erase(1, ctrl);
+        break;
+    case VK_INSERT:
+        if (ctrl && t.selected()) CopyText(hwnd);
+        else if (shift) PasteText(hwnd);
+        break;
+    default:
+        if (!ctrl) return false;
+        if (vk == 'A') t.select(0, t.text->len);
+        else if (vk == 'V') PasteText(hwnd);
+        else if ((vk == 'C' || vk == 'X') && t.selected()) {
+            if (CopyText(hwnd) && vk == 'X') t.erase(1, false);
+        } else if (vk == 'Z' || vk == 'Y') t.undo(vk == 'Y' || shift);
+        else return false;
+    }
+    if (move >= 0) t.move((TextMove)move, shift);
+    ShapeUpdate(t.text);
+    CaretMoved();
+    return true;
+}
+
+// Letters typed into an open list go to the first row that starts with them.
+static void TypeAhead(wchar_t ch)
+{
+    if (g.now - g.typeTime > 1000) g.typeLen = 0;
+    g.typeTime = g.now;
+    if (ch < 0x20 || ch == 0x7F || g.typeLen >= LF_FACESIZE - 1) return;
+    g.typeAhead[g.typeLen++] = ch;
+    g.typeAhead[g.typeLen] = 0;
+    const int row = ListFind(&g.fly, g.typeAhead);
+    if (row >= 0) FocusRow(row);
 }
 
 static void OnChar(wchar_t ch)
 {
-    if (ch == L'\r' && g.eatReturn) {
-        g.eatReturn = false;
+    if (ListOpen()) {
+        TypeAhead(ch);
         return;
     }
-    g.eatReturn = false;
-    if (ListOpen()) {   // typing in an open list jumps to the first row that starts with it
-        DWORD now = GetTickCount();
-        if (now - g.typeTick > 1000) g.typeLen = 0;
-        g.typeTick = now;
-        if (ch == L'\b') {
-            if (g.typeLen > 0) g.typeLen--;
-        } else if (ch >= 0x20 && ch != 0x7F && g.typeLen < LF_FACESIZE - 1) {
-            g.typeAhead[g.typeLen++] = ch;
-        }
-        g.typeAhead[g.typeLen] = 0;
-        Change(CH_TB, [] { TbListFind(&g.tb, g.typeAhead); });
+    if (!g.typed.text || g.focusId || g.grab != GRAB_NONE) return;
+    if (ch == L'\r' && !Down(VK_SHIFT)) {
+        CommitText();
         return;
     }
-    if (!g.editingText) return;
-    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    Change(CH_TB, [&] {
-        DirtyShape(&g.live);
-        if (ch == L'\r' && !shift) {
-            CommitText();
-            return;
-        }
-        if (ch == L'\r') ShapeAppendText(&g.live, L"\n", 1);
-        else if (ch == L'\b') ShapeBackspace(&g.live);
-        else if (ch >= 0x20 && ch != 0x7F) ShapeAppendText(&g.live, &ch, 1);
-        ShapeUpdate(&g.live);
-        DirtyShape(&g.live);
-    });
+    if (ch == L'\r') ch = L'\n';
+    else if (ch < 0x20 || ch == 0x7F) return;
+    DirtyShape(g.typed.text);
+    g.typed.insert(&ch, 1);
+    ShapeUpdate(g.typed.text);
+    CaretMoved();
 }
 
-static void OnKey(WPARAM vk)
+// Arrow keys before anything is selected. Region: a selection to start from. Window: the next window.
+static void KeyboardSelect(int dir)
 {
-    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    if (ListOpen()) {   // an open font or size list takes Esc, the arrows and Enter
-        if (vk == VK_ESCAPE) {
-            Change(CH_TB, [] { TbClosePop(&g.tb); });
-            return;
-        }
-        if (vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT) {
-            int page = g.tb.rowsShown;
-            int step = vk == VK_UP ? -1 : vk == VK_DOWN ? 1 : vk == VK_PRIOR ? -page : page;
-            int from = g.tb.listSel >= 0 ? g.tb.listSel : g.tb.listScroll - (step > 0 ? 1 : 0);
-            Change(CH_TB, [&] { TbListSelect(&g.tb, from + step); });
-            return;
-        }
-        if (vk == VK_RETURN) {
-            g.eatReturn = true;
-            Change(CH_TB, [] {
-                if (g.tb.listSel >= 0) PickRow(g.tb.listSel);
-                TbClosePop(&g.tb);
-            });
-            return;
-        }
+    if (g.mode == MODE_WINDOW) {
+        RECT now;
+        int i = g.pick;
+        if (i < 0) i = Highlight(&now) ? WindowsHitTest(g.windows, g.windowCount, g.cursor) : dir > 0 ? -1 : g.windowCount;
+        if (g.windowCount > 0) g.pick = (i + dir + g.windowCount) % g.windowCount;
+    } else if (g.mode == MODE_REGION) {
+        const RECT& m = g.frames[Limit(MonitorIndexAt(g.cursor), 0, g.count - 1)].rc;
+        const int w = (m.right - m.left) / 4, h = (m.bottom - m.top) / 4;
+        SelectRect(RECT{ m.left + w, m.top + h, m.right - w, m.bottom - h });
     }
-    if (ctrl && !shift && (vk == 'B' || vk == 'I' || vk == 'U') && g.tb.textBar) {
-        Change(CH_TB, [&] {
-            bool& flag = vk == 'B' ? g.text.bold : vk == 'I' ? g.text.italic : g.text.underline;
-            flag = !flag;
-            RestyleText();
-        });
-        return;
-    }
-    if (g.editingText) {
-        // Characters arrive as WM_CHAR. Esc drops the text; Ctrl+C and Ctrl+S keep it.
-        if (vk == VK_ESCAPE) Change(0, [] { DiscardLive(); });
-        else if (ctrl && (vk == 'C' || vk == 'S')) Change(CH_TB, [] { CommitText(); });
-        if (g.editingText || !ctrl) return;
-    }
-    if (g.grab != GRAB_NONE) {   // mid-drag only Esc counts
-        if (vk == VK_ESCAPE) Finish(OVERLAY_CANCEL);
-        return;
-    }
+}
+
+static void Escape()
+{
+    if (g.fly.p.up && g.grab == GRAB_NONE) CloseFlyout();
+    else if (g.typed.text && g.focusId) SetFocusItem(ON_NONE, UI_NONE);   // back to typing
+    else if (g.typed.text) DiscardLive();
+    else Finish(OVERLAY_CANCEL);
+}
+
+static void OnKey(HWND hwnd, WPARAM vk)
+{
+    const bool ctrl = Down(VK_CONTROL) && !Down(VK_MENU), shift = Down(VK_SHIFT);   // Alt Gr types characters
+    g.ateKey = true;
     if (vk == VK_ESCAPE) {
-        if (g.tb.pop != POP_NONE) Change(CH_TB, [] { TbClosePop(&g.tb); });
-        else if (g.bar.menuOpen) Change(CH_BAR, [] { BarCloseMenu(&g.bar); });
-        else Finish(OVERLAY_CANCEL);
-    } else if (ctrl && vk == 'C' && Finished()) {
-        Act(OVERLAY_COPY);   // Finish from the keyboard; Enter does not finish
-    } else if (ctrl && vk == 'S' && Finished()) {
-        Act(shift ? OVERLAY_SAVE_AS : OVERLAY_SAVE);
-    } else if (ctrl && (vk == 'Y' || (vk == 'Z' && shift))) {
-        Change(CH_TB, [] { Undo(true); });
-    } else if (ctrl && vk == 'Z') {
-        Change(CH_TB, [] { Undo(false); });
-    } else if ((vk == VK_DELETE || vk == VK_BACK) && g.picked >= 0) {
-        Change(CH_TB, [] { DeletePicked(); });
-    } else if (ctrl || g.pressed) {
+        Escape();
         return;
-    } else if (vk >= VK_LEFT && vk <= VK_DOWN) {   // left, up, right, down
-        if (Finished()) NudgeSelection(vk == VK_LEFT ? -1 : vk == VK_RIGHT, vk == VK_UP ? -1 : vk == VK_DOWN, shift);
+    }
+    if (g.grab != GRAB_NONE) return;   // mid-drag only Esc counts
+    if (BarKey(vk)) return;
+    const bool textBar = Finished() && Ui().inkFor == TOOL_TEXT;
+    if (ctrl && !shift && textBar && (vk == 'B' || vk == 'I' || vk == 'U')) {
+        const bool open = g.fly.p.up;
+        Press(vk == 'B' ? UI_BOLD : vk == 'I' ? UI_ITALIC : UI_UNDERLINE);
+        g.fly.p.up = open;
+        return;
+    }
+    if (g.typed.text) {
+        if (TextKey(hwnd, vk, ctrl, shift)) return;
+        if (!ctrl || (vk != 'C' && vk != 'S')) {
+            g.ateKey = false;   // it arrives as WM_CHAR
+            return;
+        }
+        CommitText();   // the copied or saved picture has the text in it
+    }
+    const int dx = vk == VK_LEFT ? -1 : vk == VK_RIGHT, dy = vk == VK_UP ? -1 : vk == VK_DOWN;
+    if (g.pressed) {
+        return;
+    } else if (ctrl && vk == 'C') {
+        if (Finished()) Act(OVERLAY_COPY);   // Finish from the keyboard; Enter does not finish
+    } else if (ctrl && vk == 'S') {
+        if (Finished()) Act(shift ? OVERLAY_SAVE_AS : OVERLAY_SAVE);
+    } else if (ctrl && (vk == 'Y' || vk == 'Z')) {
+        Undo(vk == 'Y' || shift);
+    } else if ((vk == VK_DELETE || vk == VK_BACK) && Finished()) {
+        const int i = g.picked;
+        Unpick();
+        if (i >= 0) DocDelete(&g.doc, i);
+        else if (vk == VK_DELETE) ClearSelection();
+    } else if (dx || dy) {
+        const int by = ctrl ? 10 : 1;
+        if (Finished()) NudgeSelection(dx * by, dy * by, shift);
+        else KeyboardSelect(dx + dy);
+    } else if (ctrl) {
+        return;
+    } else if (vk == VK_RETURN) {
+        RECT r;
+        if (!Finished() && Highlight(&r)) SelectRect(r);
     } else if (vk >= '1' && vk <= (WPARAM)('1' + g.s->paletteCount)) {   // the last digit is the custom color
-        Change(CH_TB, [&] {
-            g.colorIndex = (int)(vk - '1');
-            Restyle(true, false);
-        });
+        SetColor((int)(vk - '1'));
     } else if (vk == 'R' || vk == 'W' || vk == 'F') {
-        // R, W, F: the mode bar buttons from the keyboard.
-        int seg = vk == 'R' ? BAR_REGION : vk == 'W' ? BAR_WINDOW : BAR_FULLSCREEN;
-        const RECT& r = g.bar.seg[seg];
-        BarClick(POINT{ (r.left + r.right) / 2, (r.top + r.bottom) / 2 });
-        Change(CH_BAR, [] { g.bar.hover = BarHitTest(&g.bar, g.cursor); });
+        Press(vk == 'R' ? UI_REGION : vk == 'W' ? UI_WINDOW : UI_FULL);
     } else {
         int tool = vk == 'V' ? TOOL_SELECT : -1;
         for (int i = 0; i < ToolCount() && tool < 0; i++)
             if ((WPARAM)ToolAt(i)->Key() == vk) tool = ToolAt(i)->Id();
-        if (tool >= 0) Change(CH_TB, [&] { SetTool(tool); });
+        if (tool >= 0) SetTool(tool);
+        else g.ateKey = false;
     }
 }
 
 static void OnWheel(int delta)
 {
-    if (ListOpen() && PtInRect(&g.tb.popBox, g.cursor)) {
-        Change(CH_TB, [&] {
-            TbListScroll(&g.tb, delta > 0 ? -3 : 3);
-            int part = TbPopHit(&g.tb, g.cursor);
-            g.tb.listHover = part >= POPHIT_ROW ? part - POPHIT_ROW : -1;
-        });
+    g.wheel += delta;   // a precise touchpad sends parts of a notch
+    const int notches = g.wheel / WHEEL_DELTA;
+    g.wheel -= notches * WHEEL_DELTA;
+    if (!notches) return;
+    if (ListOpen() && PtInRect(&g.fly.p.box, g.cursor)) {
+        g.fly.first = Limit(g.fly.first - 3 * notches, 0, g.fly.total - g.fly.rows);
+        g.flyNew = true;
         return;
     }
     if (!Finished()) return;
-    // With text, the wheel steps the font size through the size list.
-    if (g.tb.textBar && (g.tool == TOOL_TEXT || g.editingText || TbHitTest(&g.tb, g.cursor) == TB_FONT_SIZE ||
-                         (StyleTarget() && StyleTarget()->tool == TOOL_TEXT))) {
-        int size = TbSizeStep(g.text.size, delta > 0 ? 1 : -1);
+    if (Ui().inkFor == TOOL_TEXT) {   // the size list, step by step
+        int size = g.text.size;
+        for (int i = 0; i < abs(notches); i++) size = SizeStep(size, notches);
         if (size == g.text.size) return;
-        Change(CH_TB, [&] {
-            g.text.size = size;
-            RestyleText();
-        });
+        g.text.size = size;
+        RestyleText();
         return;
     }
     // 1 px steps up to 10, 2 px up to 20, 4 px above: the slider's range in about 25 notches.
     int w = g.widthPx;
-    if (delta > 0) w += w < 10 ? 1 : w < 20 ? 2 : 4;
-    else w -= w <= 10 ? 1 : w <= 20 ? 2 : 4;
-    if (w < kMinStrokeWidth) w = kMinStrokeWidth;
-    if (w > kMaxStrokeWidth) w = kMaxStrokeWidth;
-    if (w == g.widthPx) return;
-    Change(CH_TB, [&] {
-        g.widthPx = w;
-        Restyle(false, true);
-    });
+    for (int i = 0; i < abs(notches); i++) {
+        if (notches > 0) w += w < 10 ? 1 : w < 20 ? 2 : 4;
+        else w -= w <= 10 ? 1 : w <= 20 ? 2 : 4;
+    }
+    SetWidth(w);
 }
 
-static LPCWSTR CursorFor(POINT p)
+static void OnRightClick(POINT p)
 {
-    if (g.grab == GRAB_POP || TbPopHit(&g.tb, p) != POPHIT_OUTSIDE) return IDC_ARROW;
-    if (OverBar(p) || TbContains(&g.tb, p)) return IDC_ARROW;
-    int h = g.grab == GRAB_HANDLE ? g.handle : SelHandleAt(p);
-    if (h >= 0 && g.grab != GRAB_DRAW && g.grab != GRAB_MOVE && g.grab != GRAB_SHAPE_HANDLE) {
-        static const LPCWSTR kSize[8] = { IDC_SIZENWSE, IDC_SIZENS, IDC_SIZENESW, IDC_SIZEWE,
-                                          IDC_SIZENWSE, IDC_SIZENS, IDC_SIZENESW, IDC_SIZEWE };
-        return kSize[h];
+    const Item* it;
+    if (g.pressed || g.grab != GRAB_NONE || BarAt(p, &it)) return;
+    if (g.fly.p.up) CloseFlyout();
+    else if (g.typed.text) CommitText();
+    else if (g.picked >= 0) Unpick();
+    else if (g.hasSel) ClearSelection();
+    else Finish(OVERLAY_CANCEL);
+}
+
+// ---- the pointer ----
+
+// A white cross with a dark outline: Windows' own inverts what is under it and disappears on gray.
+static HCURSOR MakeCross(UINT dpi)
+{
+    wchar_t own[MAX_PATH] = L"";
+    DWORD size = sizeof(own);
+    RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Cursors", L"Crosshair", RRF_RT_REG_SZ, nullptr, own, &size);
+    const HCURSOR system = LoadCursorW(nullptr, IDC_CROSS);
+    if (own[0]) return system;   // the user chose one
+    const int base = Limit((int)LiteRegDword(L"Control Panel\\Cursors", L"CursorBaseSize", 32), 32, 256);
+    const int scale = MulDiv(base, (int)dpi, 32), arm = MulDiv(11, scale, 96), w = MulDiv(1, scale, 96), n = 2 * arm + w + 2;
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = n;
+    bi.bmiHeader.biHeight = -n;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP color = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0), mask = CreateBitmap(n, n, 1, 1, nullptr);
+    HCURSOR cross = nullptr;
+    if (color && mask) {
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++) {
+                const int c = arm + 1;   // the cross' first row and column
+                const bool line = (x >= c && x < c + w && y > 0 && y < n - 1) || (y >= c && y < c + w && x > 0 && x < n - 1);
+                const bool edge = (x >= c - 1 && x <= c + w) || (y >= c - 1 && y <= c + w);
+                ((DWORD*)bits)[y * n + x] = line ? 0xFFFFFFFF : edge ? 0xB0000000 : 0;
+            }
+        ICONINFO info = { FALSE, (DWORD)(arm + 1 + (w - 1) / 2), (DWORD)(arm + 1 + (w - 1) / 2), mask, color };
+        cross = CreateIconIndirect(&info);
     }
-    if (g.grab == GRAB_MOVE) return IDC_SIZEALL;
-    if (g.grab == GRAB_DRAW || g.grab == GRAB_SHAPE_HANDLE) return IDC_CROSS;
-    if (Finished() && PtInRect(&g.sel, p)) {
-        if (g.tool == TOOL_SELECT) {
-            if (ShapeHandleAt(p) >= 0) return IDC_CROSS;
-            return DocHitTest(&g.doc, p, HandleHalfAt(p) + 2) >= 0 ? IDC_SIZEALL : IDC_ARROW;
-        }
-        return g.tool == TOOL_TEXT ? IDC_IBEAM : IDC_CROSS;
+    if (color) DeleteObject(color);
+    if (mask) DeleteObject(mask);
+    return cross ? cross : system;
+}
+
+static HCURSOR CursorFor(POINT p)
+{
+    const Item* it;
+    LPCWSTR id = IDC_ARROW;
+    bool cross = false;
+    if (g.grab == GRAB_ITEM || g.downId || (g.grab == GRAB_NONE && !g.pressed && (BarAt(p, &it) || g.fly.p.up))) {
+        id = IDC_ARROW;
+    } else if (g.grab == GRAB_TEXT || (g.typed.text && PtInRect(&g.typed.text->bounds, p))) {
+        id = IDC_IBEAM;
+    } else if (g.grab == GRAB_MOVE || g.grab == GRAB_SELECTION) {
+        id = IDC_SIZEALL;
+    } else if (g.grab == GRAB_DRAW) {
+        cross = true;
+    } else if (const int h = g.grab == GRAB_HANDLE ? g.handle : g.grab ? -1 : SelHandleAt(p); h >= 0) {
+        static const LPCWSTR kSize[4] = { IDC_SIZENWSE, IDC_SIZENS, IDC_SIZENESW, IDC_SIZEWE };
+        id = kSize[h % 4];
+    } else if (Finished() && PtInRect(&g.sel, p)) {
+        const int k = g.tool == TOOL_SELECT ? g.grab == GRAB_SHAPE_HANDLE ? g.handle : ShapeHandleAt(p) : -1;
+        if (k >= 0) id = g.doc.shapes[g.picked].tool == TOOL_ARROW ? IDC_CROSS : k % 2 ? IDC_SIZENESW : IDC_SIZENWSE;
+        else if (g.tool == TOOL_SELECT) id = IDC_SIZEALL;
+        else if (g.tool == TOOL_TEXT) id = IDC_IBEAM;
+        else cross = true;
+    } else {
+        cross = g.mode == MODE_REGION || g.dragging;
     }
-    return (g.mode == MODE_REGION || g.dragging) ? IDC_CROSS : IDC_HAND;
+    if (!cross) return LoadCursorW(nullptr, id);
+    const int m = Limit(MonitorIndexAt(p), 0, g.count - 1);
+    if (!g.win[m].cross) g.win[m].cross = MakeCross(g.frames[m].dpi);
+    return g.win[m].cross;
+}
+
+// ---- screen readers ----
+
+long AccessCount(HWND hwnd)
+{
+    long n = 0;
+    for (int on = ON_CAPTURE; on <= ON_FLYOUT; on++) {
+        const Panel* p = PanelOf(on);
+        for (int i = 0; p->up && !g.done && g.win[p->monitor].hwnd == hwnd && i < p->count; i++) n += p->items[i].id != 0;
+    }
+    return n;
+}
+
+static const Item* AccessItemAt(HWND hwnd, long child, int* on)
+{
+    for (*on = ON_CAPTURE; *on <= ON_FLYOUT; ++*on) {
+        const Panel* p = PanelOf(*on);
+        for (int i = 0; p->up && !g.done && g.win[p->monitor].hwnd == hwnd && i < p->count; i++)
+            if (p->items[i].id && !--child) return &p->items[i];
+    }
+    return nullptr;
+}
+
+bool AccessGet(HWND hwnd, long child, AccessItem* out)
+{
+    int on;
+    const Item* it = AccessItemAt(hwnd, child, &on);
+    if (!it) return false;
+    ZeroMemory(out, sizeof(*out));
+    out->r = it->r;
+    lstrcpynW(out->name, ItemName(*it), ARRAYSIZE(out->name));
+    const bool slider = it->look == LOOK_SLIDER || it->look == LOOK_HUE || it->look == LOOK_SPECTRUM;
+    const bool choice = (it->id >= UI_TOOL && it->id < UI_SCREEN) || it->id == UI_REGION || it->id == UI_WINDOW || it->id == UI_FULL;
+    const bool toggle = it->id == UI_BOLD || it->id == UI_ITALIC || it->id == UI_UNDERLINE;
+    out->role = slider ? ROLE_SYSTEM_SLIDER : it->id >= UI_ROW ? ROLE_SYSTEM_LISTITEM : it->look == LOOK_ROW ? ROLE_SYSTEM_MENUITEM
+              : choice ? ROLE_SYSTEM_RADIOBUTTON : toggle ? ROLE_SYSTEM_CHECKBUTTON : it->look == LOOK_COMBO ? ROLE_SYSTEM_COMBOBOX
+              : it->opens ? ROLE_SYSTEM_BUTTONMENU : ROLE_SYSTEM_PUSHBUTTON;
+    if (it->look == LOOK_COMBO) lstrcpynW(out->value, it->text, ARRAYSIZE(out->value));
+    else if (it->look == LOOK_SLIDER) lstrcpynW(out->value, it->keys, ARRAYSIZE(out->value));
+    else if (it->look == LOOK_HUE) wsprintfW(out->value, L"%d", (int)g.fly.hue);
+    else if (it->look == LOOK_SPECTRUM) wsprintfW(out->value, L"%d, %d", (int)(g.fly.sat * 100 + .5f), (int)(g.fly.val * 100 + .5f));
+    else lstrcpynW(out->keys, it->keys, ARRAYSIZE(out->keys));
+    out->state = STATE_SYSTEM_FOCUSABLE | (it->off ? STATE_SYSTEM_UNAVAILABLE : 0) | (it->opens ? STATE_SYSTEM_HASPOPUP : 0);
+    if (it->on) out->state |= it->id >= UI_ROW ? STATE_SYSTEM_SELECTED : STATE_SYSTEM_CHECKED;
+    return true;
+}
+
+long AccessFocus(HWND hwnd)
+{
+    int on;
+    const Item* it;
+    for (long c = 1; g.focusId && (it = AccessItemAt(hwnd, c, &on)) != nullptr; c++)
+        if (on == g.focusOn && it->id == g.focusId) return c;
+    return 0;
+}
+
+static const UINT WM_PRESS = WM_APP + 1;   // wParam: UI_*. A screen reader must not wait for a dialog to close
+
+void AccessPress(HWND hwnd, long child)
+{
+    int on;
+    const Item* it = AccessItemAt(hwnd, child, &on);
+    if (it && !it->off) PostMessageW(hwnd, WM_PRESS, (WPARAM)it->id, 0);
+}
+
+// ---- windows ----
+
+static OverlayWindow* FromHwnd(HWND hwnd)
+{
+    for (int i = 0; i < g.count; i++)
+        if (g.win[i].hwnd == hwnd) return &g.win[i];
+    return nullptr;
+}
+
+static BOOL CALLBACK SameMonitor(HMONITOR, HDC, LPRECT r, LPARAM left)
+{
+    for (int i = 0; i < g.count; i++)
+        if (EqualRect(&g.frames[i].rc, r)) --*(int*)left;
+    return TRUE;
+}
+
+// The pictures are safe, but the windows no longer fit: a finished selection is copied, not lost.
+static void OnDisplayChange()
+{
+    int left = g.count;
+    EnumDisplayMonitors(nullptr, nullptr, SameMonitor, (LPARAM)&left);
+    if (!left && GetSystemMetrics(SM_CMONITORS) == g.count) return;   // a new color format or refresh rate
+    LogError(L"the monitors changed during the capture");
+    if (g.exporting) return;
+    if (Finished()) {
+        Finish(OVERLAY_CONFIRM);
+        return;
+    }
+    Finish(OVERLAY_CANCEL);
+    NotifyUser(L"No screenshot", L"The monitors changed during the capture.");
+}
+
+static void PlaceInputMethod(HWND hwnd)
+{
+    typedef HIMC(WINAPI* GetFn)(HWND);
+    typedef BOOL(WINAPI* SetFn)(HIMC, LPCOMPOSITIONFORM);
+    typedef BOOL(WINAPI* ReleaseFn)(HWND, HIMC);
+    HMODULE dll = GetModuleHandleW(L"imm32.dll");
+    GetFn get = dll ? (GetFn)(void*)GetProcAddress(dll, "ImmGetContext") : nullptr;
+    SetFn set = dll ? (SetFn)(void*)GetProcAddress(dll, "ImmSetCompositionWindow") : nullptr;
+    ReleaseFn release = dll ? (ReleaseFn)(void*)GetProcAddress(dll, "ImmReleaseContext") : nullptr;
+    HIMC ime = get && set && release && g.typed.text ? get(hwnd) : nullptr;
+    if (!ime) return;
+    const RECT k = g.typed.caretRect(g.typed.caret);
+    COMPOSITIONFORM f = { CFS_POINT, { k.left, k.top }, {} };
+    ScreenToClient(hwnd, &f.ptCurrentPos);
+    set(ime, &f);
+    release(hwnd, ime);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     OverlayWindow* w = FromHwnd(hwnd);
+    if (g.done && msg != WM_PAINT) return DefWindowProcW(hwnd, msg, wp, lp);
+    POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };   // for the mouse messages that have a client position
+    if (w) {
+        p.x += w->frame->rc.left;
+        p.y += w->frame->rc.top;
+    }
     switch (msg) {
     case WM_ERASEBKGND:
         return 1;
@@ -1571,76 +2439,70 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (w) Paint(w);
         else ValidateRect(hwnd, nullptr);
         return 0;
+    case WM_GETOBJECT:
+        if (const LRESULT r = w ? AccessObject(hwnd, wp, lp) : 0) return r;
+        break;
     case WM_SETCURSOR:
-        if (LOWORD(lp) == HTCLIENT) {
-            SetCursor(LoadCursorW(nullptr, CursorFor(g.cursor)));
+        if (LOWORD(lp) == HTCLIENT && !g.exporting) {
+            POINT at;
+            if (GetCursorPos(&at)) SetCursor(CursorFor(at));
             return TRUE;
         }
         break;
     case WM_LBUTTONDOWN:
-    case WM_LBUTTONDBLCLK: {
-        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-        if (w) { p.x += w->frame->rc.left; p.y += w->frame->rc.top; }
-        // Double-click confirms with the Select tool, on an empty part of the selection.
-        // With a drawing tool a double-click draws.
-        if (msg == WM_LBUTTONDBLCLK && Finished() && g.tool == TOOL_SELECT && !OverBar(p) &&
-            !TbContains(&g.tb, p) && PtInRect(&g.sel, p) && SelHandleAt(p) < 0 &&
-            DocHitTest(&g.doc, p, HandleHalfAt(p) + 2) < 0) {
-            Finish(OVERLAY_CONFIRM);
-            return 0;
-        }
-        OnMouseDown(hwnd, p);
+    case WM_LBUTTONDBLCLK:
+        SetCapture(hwnd);
+        OnMouseDown(p, msg == WM_LBUTTONDBLCLK);
         return 0;
-    }
     case WM_MOUSEMOVE:
-    case WM_LBUTTONUP: {
-        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-        if (w) { p.x += w->frame->rc.left; p.y += w->frame->rc.top; }
+    case WM_LBUTTONUP:
         // Clamp to the desktop so a drag past the edge stops at the last pixel.
-        if (p.x < g.bounds.left) p.x = g.bounds.left;
-        if (p.y < g.bounds.top) p.y = g.bounds.top;
-        if (p.x > g.bounds.right - 1) p.x = g.bounds.right - 1;
-        if (p.y > g.bounds.bottom - 1) p.y = g.bounds.bottom - 1;
+        p.x = Limit(p.x, g.bounds.left, g.bounds.right - 1);
+        p.y = Limit(p.y, g.bounds.top, g.bounds.bottom - 1);
         if (msg == WM_MOUSEMOVE) {
             OnMouseMove(p);
         } else {
             OnMouseUp(p);
-            ReleaseCapture();
+            if (GetCapture() == hwnd) ReleaseCapture();
         }
         return 0;
-    }
     case WM_CAPTURECHANGED:
         // Capture taken away mid-press: a selection drag is dropped, a shape is finished.
+        g.downId = g.grab == GRAB_ITEM ? g.downId : UI_NONE;
         if (g.grab != GRAB_NONE) GrabUp(g.cursor);
-        else if (g.pressed) Change(0, [] { ClearSelection(); });
+        else if (g.pressed) ClearSelection();
         return 0;
     case WM_RBUTTONUP:
-        if (g.pressed || g.grab != GRAB_NONE) return 0;
-        if (g.bar.menuOpen) Change(CH_BAR, [] { BarCloseMenu(&g.bar); });
-        else if (g.editingText) Change(CH_TB, [] { CommitText(); });
-        else if (g.picked >= 0) Change(0, [] { Unpick(); });
-        else if (g.hasSel) Change(0, [] { g.hasSel = false; });
-        else Finish(OVERLAY_CANCEL);
+        OnRightClick(p);
         return 0;
     case WM_MOUSEWHEEL:
-        OnWheel(GET_WHEEL_DELTA_WPARAM(wp));
+        if (g.grab == GRAB_NONE && !g.pressed) OnWheel(GET_WHEEL_DELTA_WPARAM(wp));
         return 0;
     case WM_KEYDOWN:
-        OnKey(wp);
+        OnKey(hwnd, wp);
         return 0;
     case WM_CHAR:
         OnChar((wchar_t)wp);
         return 0;
+    case WM_IME_STARTCOMPOSITION:
+        PlaceInputMethod(hwnd);
+        break;
+    case WM_PRESS:
+        Press((int)wp);
+        return 0;
     case WM_DISPLAYCHANGE:
-        // The frames no longer match the screen layout.
-        LogError(L"display changed during capture, cancelled");
-        Finish(OVERLAY_CANCEL);
+        OnDisplayChange();
         return 0;
     case WM_DPICHANGED:
         return 0;   // the window keeps its monitor rectangle in physical pixels
     case WM_CLOSE:
         Finish(OVERLAY_CANCEL);
         return 0;
+    }
+    if (LiteLookChanged(msg, wp, lp)) {
+        LiteLookLoad(LITE_MODE_APP, &g_look);
+        for (Panel* q : kPanels) q->stale = q->stalePlate = true;
+        Invalidate(g.bounds);
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -1674,15 +2536,10 @@ static int TakeForeground(HWND hwnd)
     return 0;
 }
 
-static HFONT ReadoutFont(UINT dpi)
-{
-    return LiteUiFont(dpi, 12, FW_SEMIBOLD);
-}
-
-OverlayAction OverlayRun(const OverlayInput* in, OverlayResult* out)
+// The state and the paint buffers, without any window.
+static bool Setup(const OverlayInput* in)
 {
     ZeroMemory(&g, sizeof(g));
-    ZeroMemory(out, sizeof(*out));
     g.frames = in->frames;
     g.count = in->count;
     g.windows = in->windows;
@@ -1690,115 +2547,146 @@ OverlayAction OverlayRun(const OverlayInput* in, OverlayResult* out)
     g.s = in->settings;
     g.exportNow = in->exportNow;
     g.exportCtx = in->exportCtx;
+    g.others = in->others;
     g.mode = in->startMode;
-    SetRectEmpty(&g.bounds);
-    UINT maxDpi = 96;
+    g.picked = g.pick = g.typedIndex = -1;
+    g.capture.monitor = -1;
+    g.pillT = g.glideT = 1;
     for (int i = 0; i < g.count; i++) {
-        UnionRect(&g.bounds, &g.bounds, &g.frames[i].rc);
-        if (g.frames[i].dpi > maxDpi) maxDpi = g.frames[i].dpi;
+        const RECT& r = g.frames[i].rc;
+        UnionRect(&g.bounds, &g.bounds, &r);
+        if (r.right - r.left > g.bandW) g.bandW = r.right - r.left;
+        g.win[i].frame = &g.frames[i];
     }
-    BarInit(&g.bar, g.s->theme);
-    TbInit(&g.tb, g.s);
+    GetCursorPos(&g.cursor);
+    LiteLookLoad(LITE_MODE_APP, &g_look);
     ToolsInit(g.s);
-    g.handleHalf = MulDiv(4, (int)maxDpi, 96);
-    g.picked = -1;
     g.tool = (g.s->defaultTool == TOOL_SELECT || ToolById(g.s->defaultTool)) ? g.s->defaultTool : TOOL_PEN;
     g.colorIndex = g.s->defaultColorIndex < g.s->paletteCount ? g.s->defaultColorIndex : 0;
     g.widthPx = g.s->widths[g.s->defaultWidthIndex];
     g.customColor = in->customColor & 0xFFFFFF;
     g.text = in->textStyle;
     if (g.text.size < 6 || g.text.size > 200) g.text.size = g.s->fontSize;
+    g.dim = (int)((1 - g.s->dimOpacity) * 256 + .5f);
 
-    HDC screen = GetDC(nullptr);
-    g.bandDC = CreateCompatibleDC(screen);
-    g.blackDC = CreateCompatibleDC(screen);
-    ReleaseDC(nullptr, screen);
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth = 1;
-    bi.bmiHeader.biHeight = 1;
+    bi.bmiHeader.biWidth = g.bandW;
+    bi.bmiHeader.biHeight = -kBand;
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
-    void* bits;
-    g.black = g.blackDC ? CreateDIBSection(g.blackDC, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;   // zeroed: black
-    if (!g.bandDC || !g.blackDC || !g.black) {
-        LogError(L"overlay GDI setup failed");
-        OverlayDestroy();
-        return OVERLAY_FAILED;
-    }
-    g.blackOld = SelectObject(g.blackDC, g.black);
-    g.pillBrush = CreateSolidBrush(RgbToColorref(g.bar.pal.solidBack));
-    g.lightBrush = CreateSolidBrush(RGB(255, 255, 255));
-    g.darkBrush = CreateSolidBrush(RGB(0x20, 0x20, 0x20));
+    void* bits = nullptr;
+    g.bandDC = CreateCompatibleDC(nullptr);
+    g.bandBmp = g.bandDC ? CreateDIBSection(g.bandDC, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (g.bandBmp) g.bandOld = SelectObject(g.bandDC, g.bandBmp);
+    g.band = (DWORD*)bits;
+    g.mask = (BYTE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)g.bandW * kBand);
+    return g.band && g.mask;
+}
 
-    HINSTANCE inst = GetModuleHandleW(nullptr);
+static bool MakeWindow(int i)
+{
+    const RECT& r = g.frames[i].rc;
+    // Layered, so that the compositor can fade the dimmed picture in without another paint.
+    HWND h = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, kClass, L"LiteSnip", WS_POPUP, r.left, r.top,
+                             r.right - r.left, r.bottom - r.top, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    g.win[i].hwnd = h;
+    if (!h) {
+        LogError(L"overlay window %d failed (%lu)", i, GetLastError());
+        return false;
+    }
+    BOOL off = TRUE;
+    DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off));
+    return true;
+}
+
+static void ShowMonitor(int i)
+{
+    OverlayWindow& w = g.win[i];
+    if (!w.frame->img.px || w.shown) return;
+    // Cloaked while the first frame is drawn, so no empty window ever reaches the screen.
+    w.fade = g_look.animations ? .15f : 1.f;
+    Opacity(&w, w.fade);
+    Cloak(w.hwnd, TRUE);
+    ShowWindow(w.hwnd, SW_SHOWNOACTIVATE);
+    UpdateWindow(w.hwnd);
+    Cloak(w.hwnd, FALSE);
+    w.shown = true;
+}
+
+// The other monitors, and then the keyboard: a change of the foreground would alter what is still to be grabbed.
+static int ShowOthers(int first)
+{
+    g.others = nullptr;
+    for (int i = 0; i < g.count; i++) ShowMonitor(i);
+    InputMethod(false);
+    const int step = TakeForeground(g.win[first].hwnd);
+    SetFocus(g.win[first].hwnd);
+    return step;
+}
+
+static void Loop(int first, int* foregroundStep)
+{
+    LARGE_INTEGER t0, t, f;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    bool moving = false;
+    while (!g.done) {
+        MSG m;
+        for (int n = 0; n < 64 && !g.done && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE); n++) {
+            g.ateKey = false;
+            DispatchMessageW(&m);
+            if (!g.ateKey) TranslateMessage(&m);   // a character only from a key that did nothing else
+        }
+        if (g.done) break;
+        if (g.others && WaitForSingleObject(g.others, 0) == WAIT_OBJECT_0) *foregroundStep = ShowOthers(first);
+        QueryPerformanceCounter(&t);
+        const double now = (t.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart, passed = now - g.now;
+        g.now = now;
+        moving = Tick(moving ? (float)passed : 0);
+        PaintNow();
+        if (GetCapture() || moving) SetCursor(CursorFor(g.cursor));
+        if (moving) {
+            if (SUCCEEDED(DwmFlush())) continue;   // one step per frame of the screen
+            Sleep(1);
+            continue;
+        }
+        MsgWaitForMultipleObjectsEx(g.others ? 1 : 0, &g.others, UntilDue(), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+}
+
+OverlayAction OverlayRun(const OverlayInput* in, OverlayResult* out)
+{
+    ZeroMemory(out, sizeof(*out));
+    bool ok = Setup(in);
+    if (!ok) LogError(L"overlay GDI setup failed");
     WNDCLASSW wc = {};
     wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
-    wc.hInstance = inst;
+    wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = nullptr;   // WM_SETCURSOR picks it
     wc.lpszClassName = kClass;
     RegisterClassW(&wc);
-
     g.prevForeground = GetForegroundWindow();
-    // The window under the cursor takes keyboard focus and shows the mode bar.
-    GetCursorPos(&g.cursor);
-    int focus = MonitorIndexAt(g.cursor);
-    if (focus < 0) focus = 0;
-    for (int i = 0; i < g.count; i++) {
-        OverlayWindow& w = g.win[i];
-        w.frame = &g.frames[i];
-        const RECT& rc = g.frames[i].rc;
-        w.frameDC = CreateCompatibleDC(g.bandDC);
-        w.frameOld = w.frameDC ? SelectObject(w.frameDC, g.frames[i].img.dib) : nullptr;
-        w.font = ReadoutFont(g.frames[i].dpi);
-        w.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kClass, L"LiteSnip", WS_POPUP, rc.left, rc.top,
-                                 rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, inst, nullptr);
-        if (!w.hwnd || !w.frameOld || !w.font) {
-            LogError(L"overlay window %d failed (%lu)", i, GetLastError());
-            OverlayDestroy();
-            return OVERLAY_FAILED;
-        }
-        BOOL off = TRUE;
-        DwmSetWindowAttribute(w.hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off));
+    for (int i = 0; ok && i < g.count; i++) ok = MakeWindow(i);
+    ok = ok && (!in->waitFirst || in->waitFirst());
+    if (!ok) {
+        OverlayDestroy();
+        return OVERLAY_FAILED;
     }
-    PlaceBar(focus);
-    g.bar.hover = BarHitTest(&g.bar, g.cursor);
-    g.readout = ReadoutBox();
-
-    // Cloaked while the first frame is drawn, so no empty window ever reaches the screen.
-    for (int i = 0; i < g.count; i++) {
-        Cloak(g.win[i].hwnd, TRUE);
-        ShowWindow(g.win[i].hwnd, SW_SHOWNOACTIVATE);
-        UpdateWindow(g.win[i].hwnd);
-    }
-    for (int i = 0; i < g.count; i++) Cloak(g.win[i].hwnd, FALSE);
-    out->foregroundStep = TakeForeground(g.win[focus].hwnd);
-    SetFocus(g.win[focus].hwnd);
-    DwmFlush();   // returns after the compositor has shown the uncloaked windows
+    // The window under the cursor comes first and takes the keyboard focus.
+    const int first = in->waitFirst ? in->first : Limit(MonitorIndexAt(g.cursor), 0, g.count - 1);
+    ShowMonitor(first);
+    DwmFlush();   // returns after the compositor has shown the window
     QueryPerformanceCounter(&out->shown);
-    g.measuring = true;
-
-    MSG m;
-    while (!g.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
-        TranslateMessage(&m);
-        DispatchMessageW(&m);
-    }
+    if (!g.others) out->foregroundStep = ShowOthers(first);
+    g.ready = true;
+    Loop(first, &out->foregroundStep);
     FillResult(out);
     out->paints = g.paints;
     out->paintTicks = g.paintTicks;
     out->paintMaxTicks = g.paintMaxTicks;
     return g.action;
-}
-
-static void FillResult(OverlayResult* out)
-{
-    out->selection = g.sel;
-    out->mode = g.mode;
-    out->customColor = g.customColor;
-    out->textStyle = g.text;
-    out->shapes = g.doc.shapes;
-    out->shapeCount = g.doc.count;
 }
 
 HWND OverlayOwnerWindow()
@@ -1815,49 +2703,34 @@ HWND OverlayWindowAt(POINT p)
 void OverlayReleaseGraphics()
 {
     EffectReset();   // the frames go next; cached blur pixels are not needed for the export
-    for (int i = 0; i < g.count; i++) {
-        OverlayWindow& w = g.win[i];
-        if (w.frameDC) {
-            if (w.frameOld) SelectObject(w.frameDC, w.frameOld);   // the frame DIB can be freed after this
-            DeleteDC(w.frameDC);
-        }
-        if (w.font) DeleteObject(w.font);
-        w.frameDC = nullptr;
-        w.frameOld = nullptr;
-        w.font = nullptr;
-    }
-    BarFree(&g.bar);
-    TbFree(&g.tb);
+    for (Panel* p : kPanels) LayerFree(&p->layer);
+    PanelShutdown();
+    ToolbarFree();
     if (g.mask) HeapFree(GetProcessHeap(), 0, g.mask);
-    g.mask = nullptr;
-    g.maskCap = 0;
-    if (g.band) {
+    if (g.bandBmp) {
         SelectObject(g.bandDC, g.bandOld);
-        DeleteObject(g.band);
-    }
-    if (g.black) {
-        SelectObject(g.blackDC, g.blackOld);
-        DeleteObject(g.black);
+        DeleteObject(g.bandBmp);
     }
     if (g.bandDC) DeleteDC(g.bandDC);
-    if (g.blackDC) DeleteDC(g.blackDC);
-    if (g.pillBrush) DeleteObject(g.pillBrush);
-    if (g.lightBrush) DeleteObject(g.lightBrush);
-    if (g.darkBrush) DeleteObject(g.darkBrush);
-    g.band = g.black = nullptr;
-    g.bandDC = g.blackDC = nullptr;
-    g.pillBrush = g.lightBrush = g.darkBrush = nullptr;
+    g.mask = nullptr;
+    g.band = nullptr;
+    g.bandBmp = nullptr;
+    g.bandDC = nullptr;
 }
 
 void OverlayDestroy()
 {
     OverlayReleaseGraphics();
+    g.done = true;
+    g.typed.close();
     DocFree(&g.doc);
     ShapeFree(&g.live);
-    ShapeFree(&g.pickedBefore);
+    ShapeFree(&g.before);
     ToolsShutdown();
     for (int i = 0; i < g.count; i++) {
         if (g.win[i].hwnd) DestroyWindow(g.win[i].hwnd);
+        if (g.win[i].cross) DestroyCursor(g.win[i].cross);
         g.win[i].hwnd = nullptr;
+        g.win[i].cross = nullptr;
     }
 }

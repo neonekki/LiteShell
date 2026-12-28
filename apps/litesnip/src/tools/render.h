@@ -4,8 +4,8 @@
 #include "tools/tool.h"
 
 // img holds the virtual-screen rectangle that starts at origin; shapes are clipped to it.
-// Works in bands of rows, so the extra memory is one band. Returns false when GDI or
-// memory fails; img may then be partly drawn.
+// Alpha stays as it is. Returns false when any shape could not be drawn as it should be: img may then show
+// what a blur was meant to hide, so it must not be copied or saved.
 bool RenderShapes(const Shape* shapes, int count, Image* img, POINT origin);
 
 // Draws the shapes that touch c->clip, in order. c->source is the captured screen. A blur

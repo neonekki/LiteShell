@@ -18,23 +18,34 @@ struct MonitorFrame {
     RECT rc;            // monitor rectangle in virtual-screen pixels
     UINT dpi;           // effective DPI, 96 = 100%
     bool primary;
-    Image img;          // rc-sized copy of the screen
+    float hdrWhite;     // 0 on an SDR monitor; on an HDR one, how bright SDR white is there (1 = 80 nits)
+    HMONITOR mon;
+    Image img;          // rc-sized copy of the screen; px is null until it is grabbed, and stays null when that failed
 };
 
 const int kMaxMonitors = 16;
 
-// One capture method. v1 ships GDI; DXGI Desktop Duplication can be added later
-// without touching the overlay.
-class ICaptureBackend {
-public:
-    // Grabs every monitor. Returns the number of frames filled, 0 on failure.
-    virtual int GrabAll(MonitorFrame* out, int max, bool includeCursor) = 0;
-};
+// One capture at a time on the whole PC. Null: another process has the screen.
+HANDLE CaptureLock();
+void CaptureUnlock(HANDLE lock);
 
-ICaptureBackend* GdiCaptureBackend();
-
+// The grab runs on a thread of its own, the monitor under the cursor first, so the overlay can show that one
+// while the others are still being grabbed. Call order:
+//   1. CaptureStart     fills rc, dpi and primary of every frame at once and starts the thread. Returns the number of
+//                       monitors, 0 on failure. *first is the index of the monitor under the cursor
+//   2.                  create the windows and fonts meanwhile; show nothing yet
+//   3. CaptureWaitFirst waits until frames[*first].img is there. False: it could not be grabbed
+//   4.                  show that monitor's window. Take the foreground only after step 5: a change of focus closes
+//                       open menus and recolors title bars on monitors that are not grabbed yet
+//   5. CaptureOthers    a handle that becomes signaled, and stays so, when every monitor was tried. Wait on it with
+//                       MsgWaitForMultipleObjects. Leave out a monitor whose img.px is null
+// frames must stay in place until CaptureOthers is signaled.
+//
 // Frames come out in a fixed order: the primary monitor first, then left to right, then
-// top to bottom. Monitor numbers ({monitor}, and the Fullscreen list in Phase 3) follow it.
+// top to bottom. Monitor numbers ({monitor}, and the Fullscreen list) follow it.
+int CaptureStart(MonitorFrame* frames, int max, bool includeCursor, int* first);
+bool CaptureWaitFirst();
+HANDLE CaptureOthers();
 
 void FramesFree(MonitorFrame* frames, int count);
 

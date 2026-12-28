@@ -1,10 +1,9 @@
-// Bloatless Raycast core for LiteStart Bar:
-// System Commands, Quicklinks, Local Script Commands, Process Manager, and Async File Preview.
+// System commands, the process list and the file preview.
 #include "litestart.h"
+#include "appearance.h"
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <psapi.h>
-#include <shellapi.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <algorithm>
@@ -16,18 +15,6 @@
 #include <memory>
 #include <mutex>
 #include <set>
-#include <sstream>
-#include <thread>
-#include <nlohmann/json.hpp>
-
-using json = nlohmann::json;
-
-static std::string ToUtf8(std::wstring_view s) {
-  if (s.empty()) return {};
-  std::string out(WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0, nullptr, nullptr), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), out.data(), int(out.size()), nullptr, nullptr);
-  return out;
-}
 
 static std::wstring FromUtf8(std::string_view s) {
   if (s.empty()) return {};
@@ -36,25 +23,10 @@ static std::wstring FromUtf8(std::string_view s) {
   return out;
 }
 
-static std::wstring Trim(std::wstring_view s) {
-  const size_t a = s.find_first_not_of(L" \t\r\n");
-  if (a == s.npos) return {};
-  const size_t b = s.find_last_not_of(L" \t\r\n");
-  return std::wstring(s.substr(a, b - a + 1));
-}
-
 static std::wstring LowerStr(std::wstring_view s) {
   std::wstring out(s);
   CharLowerBuffW(out.data(), DWORD(out.size()));
   return out;
-}
-
-static std::wstring AppDataDir() {
-  PWSTR p = nullptr;
-  std::wstring dir;
-  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) dir = std::wstring(p) + L"\\LiteStart";
-  CoTaskMemFree(p);
-  return dir;
 }
 
 std::wstring FormatSize(uint64_t bytes) {
@@ -68,23 +40,19 @@ std::wstring FormatSize(uint64_t bytes) {
   return std::format(L"{:.2f} {}", v, kUnits[u]);
 }
 
-// ---- System Commands
+// ---- system commands
 
 std::vector<SysCmd> const& SystemCommands() {
   static const std::vector<SysCmd> cmds = {
-      {L"search_files", L"Search Files", L"Search local files and folders with live preview", L"file finder browse folder documents", L"\xE8B7", true},
-      {L"kill_process", L"Kill Process", L"Inspect and terminate running apps and processes", L"task manager quit end stop ram memory cpu", L"\xE711", true},
-      {L"create_quicklink", L"Create Quicklink", L"Add a custom URL or folder shortcut with optional {query}", L"bookmark shortcut link add new url", L"\xE710", true},
-      {L"manage_quicklinks", L"Manage Quicklinks", L"View, edit, or delete saved Quicklinks", L"bookmarks shortcuts links edit delete", L"\xE71B", true},
-      {L"open_settings", L"LiteStart Settings", L"Configure layout, theme, motion, and search options", L"preferences config options theme appearance", L"\xE713", true},
-      {L"toggle_theme", L"Toggle Dark / Light Mode", L"Switch Windows between Dark and Light appearance", L"dark mode light mode theme appearance color", L"\xE793", false},
-      {L"empty_trash", L"Empty Recycle Bin", L"Permanently delete items in the Recycle Bin", L"trash bin garbage clear delete", L"\xE74D", false},
-      {L"vol_mute", L"Mute / Unmute Volume", L"Toggle system audio mute", L"sound audio silence quiet speaker", L"\xE74F", false},
-      {L"vol_up", L"Volume Up", L"Increase system volume by 10%", L"sound audio louder speaker", L"\xE995", false},
-      {L"vol_down", L"Volume Down", L"Decrease system volume by 10%", L"sound audio quieter speaker", L"\xE993", false},
-      {L"restart_explorer", L"Restart Explorer", L"Restart the Windows taskbar and shell", L"taskbar shell refresh explorer.exe", L"\xE72C", false},
-      {L"open_scripts", L"Open Scripts Folder", L"Open your local Script Commands folder in Explorer", L"script commands folder bat ps1 py", L"\xE838", false},
-      {L"reload_all", L"Reload Scripts & Quicklinks", L"Refresh local scripts and quicklinks immediately", L"refresh rescan scripts quicklinks", L"\xE777", false},
+      {L"search_files", L"Find files", L"Files and folders, with a preview", L"search browse documents folder", L"\xE8B7", true},
+      {L"kill_process", L"End process", L"Stops a program that hangs or runs in the background", L"kill quit stop task manager memory cpu", L"\xE711", true, true},
+      {L"open_settings", L"Start settings", L"Opens LiteShell Hub", L"preferences options litestart liteshell", L"\xE713", true},
+      {L"toggle_theme", L"Switch between light and dark", L"Changes Windows' colors", L"dark mode light mode theme", L"\xE793"},
+      {L"empty_trash", L"Empty Recycle Bin", L"Deletes what is in it for good", L"trash bin clear delete", L"\xE74D", false, true},
+      {L"vol_mute", L"Mute or unmute", L"Turns the sound off or on", L"sound volume silent speaker", L"\xE74F"},
+      {L"vol_up", L"Volume up", L"10% louder", L"sound louder speaker", L"\xE995"},
+      {L"vol_down", L"Volume down", L"10% quieter", L"sound quieter speaker", L"\xE993"},
+      {L"restart_explorer", L"Restart Explorer", L"Restarts the taskbar and closes folder windows", L"shell explorer.exe", L"\xE72C"},
   };
   return cmds;
 }
@@ -96,40 +64,38 @@ static bool AdjustVolume(int mode, std::wstring& msg) {  // 0 mute toggle, +1 up
   if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.put()))) ||
       FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, dev.put())) ||
       FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, vol.put_void()))) {
-    msg = L"No audio output device found";
+    msg = L"No speakers or headphones are connected";
     return false;
   }
   if (mode == 0) {
     BOOL muted = FALSE;
-    if (FAILED(vol->GetMute(&muted))) return msg = L"Could not read mute state", false;
+    if (FAILED(vol->GetMute(&muted))) return msg = L"Could not change the volume", false;
     vol->SetMute(!muted, nullptr);
-    msg = !muted ? L"Audio muted" : L"Audio unmuted";
+    msg = !muted ? L"Sound off" : L"Sound on";
     return true;
   }
   float level = 0.f;
-  if (FAILED(vol->GetMasterVolumeLevelScalar(&level))) return msg = L"Could not read volume", false;
+  if (FAILED(vol->GetMasterVolumeLevelScalar(&level))) return msg = L"Could not change the volume", false;
   level = std::clamp(std::round((level + (mode > 0 ? .1f : -.1f)) * 20.f) / 20.f, 0.f, 1.f);
   vol->SetMute(FALSE, nullptr);
   vol->SetMasterVolumeLevelScalar(level, nullptr);
-  msg = std::format(L"Volume: {}%", int(std::lround(level * 100.f)));
+  msg = std::format(L"Volume {}%", int(std::lround(level * 100.f)));
   return true;
 }
 
 static bool ToggleWindowsTheme(std::wstring& msg) {
   HKEY key{};
   if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, nullptr, 0,
-                      KEY_READ | KEY_WRITE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
-    msg = L"Could not update theme registry";
+                      KEY_WRITE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+    msg = L"Could not change Windows' colors";
     return false;
   }
-  DWORD cur = 0, sz = sizeof cur;
-  RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, nullptr, reinterpret_cast<BYTE*>(&cur), &sz);
-  const DWORD next = cur ? 0u : 1u;
+  const DWORD next = LiteWindowsLight(LITE_MODE_APP) ? 0 : 1;
   RegSetValueExW(key, L"AppsUseLightTheme", 0, REG_DWORD, reinterpret_cast<BYTE const*>(&next), sizeof next);
   RegSetValueExW(key, L"SystemUsesLightTheme", 0, REG_DWORD, reinterpret_cast<BYTE const*>(&next), sizeof next);
   RegCloseKey(key);
   SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, LPARAM(L"ImmersiveColorSet"), SMTO_ABORTIFHUNG, 500, nullptr);
-  msg = next ? L"Switched to Light Mode" : L"Switched to Dark Mode";
+  msg = next ? L"Light mode is on" : L"Dark mode is on";
   return true;
 }
 
@@ -145,7 +111,7 @@ static bool RestartExplorerShell(std::wstring& msg) {
   }
   Sleep(250);
   ShellExecuteW(nullptr, nullptr, L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
-  msg = L"Explorer restarted";
+  msg = L"Explorer was restarted";
   return true;
 }
 
@@ -156,9 +122,9 @@ std::wstring RunSystemCommand(std::wstring const& id, bool* ok) {
     success = ToggleWindowsTheme(msg);
   } else if (id == L"empty_trash") {
     const HRESULT hr = SHEmptyRecycleBinW(nullptr, nullptr, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
-    if (SUCCEEDED(hr)) msg = L"Recycle Bin emptied";
-    else if (hr == E_UNEXPECTED) msg = L"Recycle Bin is already empty";
-    else success = false, msg = L"Could not empty Recycle Bin";
+    if (SUCCEEDED(hr)) msg = L"The Recycle Bin is empty now";
+    else if (hr == E_UNEXPECTED) msg = L"The Recycle Bin was already empty";
+    else success = false, msg = L"Could not empty the Recycle Bin";
   } else if (id == L"vol_mute") {
     success = AdjustVolume(0, msg);
   } else if (id == L"vol_up") {
@@ -171,304 +137,11 @@ std::wstring RunSystemCommand(std::wstring const& id, bool* ok) {
     success = false;
     msg = L"Unknown command";
   }
-  if (ok) *ok = success;
+  *ok = success;
   return msg;
 }
 
-// ---- Quicklinks
-
-std::wstring QuicklinksFilePath() {
-  const std::wstring dir = AppDataDir();
-  return dir.empty() ? L"" : dir + L"\\quicklinks.json";
-}
-
-bool QuicklinkHasQuery(std::wstring_view link) {
-  return link.find(L"{query}") != link.npos || link.find(L"{argument}") != link.npos;
-}
-
-std::wstring ExpandQuicklink(std::wstring const& link, std::wstring_view arg) {
-  const bool url = link.starts_with(L"http://") || link.starts_with(L"https://");
-  const std::wstring rep = url ? UrlEncodeText(arg) : std::wstring(arg);
-  std::wstring out = link;
-  for (std::wstring_view token : {std::wstring_view(L"{query}"), std::wstring_view(L"{argument}")}) {
-    for (size_t at = 0; (at = out.find(token, at)) != out.npos;) {
-      out.replace(at, token.size(), rep);
-      at += rep.size();
-    }
-  }
-  return out;
-}
-
-static std::vector<Quicklink> DefaultQuicklinks() {
-  return {
-      {L"ql_google", L"Search Google", L"https://www.google.com/search?q={query}", L"g"},
-      {L"ql_github", L"Search GitHub", L"https://github.com/search?q={query}", L"gh"},
-      {L"ql_youtube", L"Search YouTube", L"https://www.youtube.com/results?search_query={query}", L"yt"},
-      {L"ql_wiki", L"Search Wikipedia", L"https://en.wikipedia.org/wiki/Special:Search?search={query}", L"w"},
-  };
-}
-
-std::vector<Quicklink> LoadQuicklinks() {
-  const std::wstring file = QuicklinksFilePath();
-  if (file.empty()) return DefaultQuicklinks();
-  if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) {
-    auto defs = DefaultQuicklinks();
-    SaveQuicklinks(defs);
-    return defs;
-  }
-  std::ifstream in(file, std::ios::binary);
-  if (!in) return {};
-  try {
-    const json j = json::parse(in);
-    std::vector<Quicklink> out;
-    auto const& arr = j.is_array() ? j : (j.contains("quicklinks") ? j.at("quicklinks") : json::array());
-    int n = 0;
-    for (auto const& it : arr) {
-      if (!it.is_object()) continue;
-      Quicklink q;
-      q.name = FromUtf8(it.value("name", std::string()));
-      q.link = FromUtf8(it.value("link", std::string()));
-      q.alias = FromUtf8(it.value("alias", std::string()));
-      q.id = FromUtf8(it.value("id", std::string()));
-      if (q.id.empty()) q.id = L"ql_" + std::to_wstring(++n);
-      if (!q.name.empty() && !q.link.empty()) out.push_back(std::move(q));
-    }
-    return out;
-  } catch (...) {
-    return {};
-  }
-}
-
-void SaveQuicklinks(std::vector<Quicklink> const& links) {
-  const std::wstring dir = AppDataDir();
-  if (dir.empty()) return;
-  CreateDirectoryW(dir.c_str(), nullptr);
-  json arr = json::array();
-  for (auto const& q : links) {
-    json item{{"id", ToUtf8(q.id)}, {"name", ToUtf8(q.name)}, {"link", ToUtf8(q.link)}};
-    if (!q.alias.empty()) item["alias"] = ToUtf8(q.alias);
-    arr.push_back(std::move(item));
-  }
-  const std::wstring file = dir + L"\\quicklinks.json", tmp = file + L".tmp";
-  {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    out << arr.dump(2);
-    if (!out.flush()) return;
-  }
-  MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-}
-
-// ---- Script Commands
-
-std::wstring ScriptsFolderPath(std::wstring const& customDir) {
-  if (!customDir.empty()) return customDir;
-  const std::wstring dir = AppDataDir();
-  return dir.empty() ? L"" : dir + L"\\scripts";
-}
-
-void EnsureScriptsFolder(std::wstring const& customDir) {
-  const std::wstring dir = ScriptsFolderPath(customDir);
-  if (dir.empty()) return;
-  CreateDirectoryW(AppDataDir().c_str(), nullptr);
-  CreateDirectoryW(dir.c_str(), nullptr);
-  const std::wstring readme = dir + L"\\README.txt";
-  if (GetFileAttributesW(readme.c_str()) == INVALID_FILE_ATTRIBUTES) {
-    std::ofstream out(readme, std::ios::binary | std::ios::trunc);
-    out << "LiteStart Script Commands\r\n"
-           "=========================\r\n"
-           "Drop .bat, .cmd, .ps1, or .py files into this folder to run them from Bar.\r\n\r\n"
-           "Optional header comments (first 20 lines, @litestart.* or @raycast.*):\r\n"
-           "  # @litestart.title Flush DNS Cache\r\n"
-           "  # @litestart.mode compact       (terminal | silent | compact | fullOutput)\r\n"
-           "  # @litestart.description Clears the local DNS resolver cache\r\n"
-           "  # @litestart.alias dns\r\n"
-           "  # @litestart.argument1 Hostname\r\n";
-  }
-}
-
-static ScriptCmd ParseScriptHeaders(std::wstring const& path, std::wstring const& stem, std::string_view content) {
-  ScriptCmd cmd;
-  cmd.id = L"script:" + LowerStr(path);
-  cmd.title = stem;
-  cmd.path = path;
-  cmd.mode = ScriptMode::Terminal;
-
-  std::istringstream ss{std::string(content)};
-  std::string line;
-  for (int i = 0; i < 20 && std::getline(ss, line); ++i) {
-    std::wstring w = Trim(FromUtf8(line));
-    if (w.empty()) continue;
-    // Strip comment prefixes (#, ::, REM, //)
-    if (w.starts_with(L"#")) w = Trim(w.substr(1));
-    else if (w.starts_with(L"::")) w = Trim(w.substr(2));
-    else if (w.starts_with(L"//")) w = Trim(w.substr(2));
-    else if (w.size() >= 4 && LowerStr(w.substr(0, 4)) == L"rem ") w = Trim(w.substr(4));
-    else continue;
-
-    std::wstring_view tag;
-    if (w.starts_with(L"@raycast.")) tag = std::wstring_view(w).substr(9);
-    else if (w.starts_with(L"@litestart.")) tag = std::wstring_view(w).substr(11);
-    else continue;
-
-    const size_t sp = tag.find_first_of(L" \t:");
-    if (sp == tag.npos) continue;
-    const std::wstring key = LowerStr(tag.substr(0, sp));
-    std::wstring val = Trim(tag.substr(sp + 1));
-    if (val.empty()) continue;
-
-    if (key == L"title") cmd.title = val;
-    else if (key == L"description") cmd.desc = val;
-    else if (key == L"alias") cmd.alias = val;
-    else if (key == L"mode") {
-      const std::wstring m = LowerStr(val);
-      if (m == L"silent") cmd.mode = ScriptMode::Silent;
-      else if (m == L"compact") cmd.mode = ScriptMode::Compact;
-      else if (m == L"fulloutput" || m == L"full") cmd.mode = ScriptMode::FullOutput;
-      else cmd.mode = ScriptMode::Terminal;
-    } else if (key == L"argument1") {
-      if (val.starts_with(L"{")) {
-        try {
-          const json j = json::parse(ToUtf8(val));
-          cmd.argPlaceholder = FromUtf8(j.value("placeholder", std::string("Argument")));
-        } catch (...) {
-          cmd.argPlaceholder = L"Argument";
-        }
-      } else {
-        cmd.argPlaceholder = val;
-      }
-    }
-  }
-  return cmd;
-}
-
-std::vector<ScriptCmd> LoadScripts(std::wstring const& customDir) {
-  std::vector<ScriptCmd> out;
-  const std::wstring dir = ScriptsFolderPath(customDir);
-  if (dir.empty()) return out;
-  WIN32_FIND_DATAW fd;
-  HANDLE h = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-  if (h == INVALID_HANDLE_VALUE) return out;
-  do {
-    if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN)) continue;
-    std::wstring name = fd.cFileName;
-    const size_t dot = name.rfind(L'.');
-    if (dot == name.npos || dot == 0) continue;
-    const std::wstring ext = LowerStr(name.substr(dot));
-    if (ext != L".bat" && ext != L".cmd" && ext != L".ps1" && ext != L".py") continue;
-    const std::wstring full = dir + L"\\" + name;
-    std::ifstream in(full, std::ios::binary);
-    std::string head(4096, '\0');
-    if (in) {
-      in.read(head.data(), std::streamsize(head.size()));
-      head.resize(size_t(in.gcount()));
-    } else {
-      head.clear();
-    }
-    out.push_back(ParseScriptHeaders(full, name.substr(0, dot), head));
-  } while (FindNextFileW(h, &fd));
-  FindClose(h);
-  std::sort(out.begin(), out.end(), [](ScriptCmd const& a, ScriptCmd const& b) {
-    return CompareStringOrdinal(a.title.c_str(), -1, b.title.c_str(), -1, TRUE) == CSTR_LESS_THAN;
-  });
-  return out;
-}
-
-static std::wstring QuoteArg(std::wstring_view s) {
-  std::wstring out = L"\"";
-  size_t slashes = 0;
-  for (wchar_t c : s) {
-    if (c == L'"') out.append(slashes + 1, L'\\');
-    slashes = c == L'\\' ? slashes + 1 : 0;
-    out += c;
-  }
-  return out.append(slashes, L'\\') + L'"';
-}
-
-static std::wstring BuildScriptCommandLine(ScriptCmd const& cmd, std::wstring const& arg, bool keepOpen) {
-  const size_t dot = cmd.path.rfind(L'.');
-  const std::wstring ext = dot == cmd.path.npos ? L"" : LowerStr(cmd.path.substr(dot));
-  const std::wstring qPath = QuoteArg(cmd.path);
-  const std::wstring qArg = arg.empty() ? L"" : L" " + QuoteArg(arg);
-  if (ext == L".ps1") {
-    return std::wstring(L"powershell.exe ") + (keepOpen ? L"-NoExit " : L"") +
-           L"-NoProfile -ExecutionPolicy Bypass -File " + qPath + qArg;
-  }
-  if (ext == L".py") {
-    if (keepOpen) return L"cmd.exe /k python " + qPath + qArg;
-    return L"python " + qPath + qArg;
-  }
-  // .bat / .cmd
-  return std::wstring(keepOpen ? L"cmd.exe /k " : L"cmd.exe /c ") + L"\"" + qPath + qArg + L"\"";
-}
-
-void RunScriptAsync(ScriptCmd cmd, std::wstring arg, HWND hwnd, UINT doneMsg) {
-  if (cmd.mode == ScriptMode::Terminal) {
-    std::wstring cmdline = BuildScriptCommandLine(cmd, arg, true);
-    STARTUPINFOW si{sizeof si};
-    PROCESS_INFORMATION pi{};
-    const size_t slash = cmd.path.find_last_of(L"\\/");
-    const std::wstring cwd = slash == cmd.path.npos ? L"" : cmd.path.substr(0, slash);
-    if (CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE, nullptr,
-                       cwd.empty() ? nullptr : cwd.c_str(), &si, &pi)) {
-      CloseHandle(pi.hThread);
-      CloseHandle(pi.hProcess);
-    }
-    return;
-  }
-  std::thread([cmd = std::move(cmd), arg = std::move(arg), hwnd, doneMsg]() mutable {
-    auto res = std::make_unique<ScriptRunResult>();
-    res->title = cmd.title;
-    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-    HANDLE rPipe = nullptr, wPipe = nullptr;
-    if (!CreatePipe(&rPipe, &wPipe, &sa, 0)) {
-      res->output = L"Could not create output pipe";
-      if (PostMessageW(hwnd, doneMsg, 0, LPARAM(res.get()))) res.release();
-      return;
-    }
-    SetHandleInformation(rPipe, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW si{sizeof si};
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = wPipe;
-    si.hStdError = wPipe;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    PROCESS_INFORMATION pi{};
-    std::wstring cmdline = BuildScriptCommandLine(cmd, arg, false);
-    const size_t slash = cmd.path.find_last_of(L"\\/");
-    const std::wstring cwd = slash == cmd.path.npos ? L"" : cmd.path.substr(0, slash);
-    const BOOL started = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                                        cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
-    CloseHandle(wPipe);
-    if (!started) {
-      CloseHandle(rPipe);
-      res->output = L"Could not launch script";
-      if (PostMessageW(hwnd, doneMsg, 0, LPARAM(res.get()))) res.release();
-      return;
-    }
-    std::string raw;
-    char buf[4096];
-    DWORD got = 0;
-    while (ReadFile(rPipe, buf, sizeof buf, &got, nullptr) && got > 0) {
-      if (raw.size() < 65536) raw.append(buf, std::min<size_t>(got, 65536 - raw.size()));
-    }
-    CloseHandle(rPipe);
-    WaitForSingleObject(pi.hProcess, 15000);
-    GetExitCodeProcess(pi.hProcess, &res->exitCode);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    res->ok = res->exitCode == 0;
-    res->output = FromUtf8(raw);
-    // Extract last non-empty line for compact mode toast
-    std::wistringstream wss(res->output);
-    std::wstring ln;
-    while (std::getline(wss, ln)) {
-      ln = Trim(ln);
-      if (!ln.empty()) res->compactLine = ln;
-    }
-    if (PostMessageW(hwnd, doneMsg, WPARAM(cmd.mode), LPARAM(res.get()))) res.release();
-  }).detach();
-}
-
-// ---- Process Manager
+// ---- processes
 
 std::vector<ProcInfo> LoadProcesses(int iconPx) {
   std::set<DWORD> windowed;
@@ -530,23 +203,35 @@ std::vector<ProcInfo> LoadProcesses(int iconPx) {
   return out;
 }
 
-bool KillProcessByPid(DWORD pid, std::wstring* err) {
-  if (pid <= 4 || pid == GetCurrentProcessId()) {
-    if (err) *err = L"Protected process";
-    return false;
+std::vector<Result> SearchProcesses(std::vector<ProcInfo> const& procs, std::wstring_view query) {
+  std::vector<Result> out;
+  for (const bool window : {true, false}) {
+    const size_t first = out.size();
+    for (auto const& p : procs) {
+      size_t at = 0;
+      const int m = query.empty() ? 0 : MatchQuery(p.name, query, &at);
+      const std::wstring pid = std::to_wstring(p.pid);
+      if (p.hasWindow != window || (m < 0 && !pid.starts_with(query))) continue;
+      if (out.size() == first) out.push_back({Kind::Section, window ? L"Apps" : L"Background processes"});
+      Result r{Kind::Process, p.name, L"Process " + pid, pid, p.icon, at, m == 0 || m == 1 ? query.size() : 0};
+      r.badge = p.memBytes ? FormatSize(p.memBytes) : L"";
+      r.confirm = true;
+      out.push_back(std::move(r));
+    }
   }
-  HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-  if (!h) {
-    if (err) *err = L"Access denied (try elevated)";
-    return false;
-  }
-  const BOOL ok = TerminateProcess(h, 1);
-  CloseHandle(h);
-  if (!ok && err) *err = L"Failed to terminate process";
-  return ok != FALSE;
+  return out;
 }
 
-// ---- Async File Preview & Metadata
+DWORD KillProcessByPid(DWORD pid) {
+  if (pid <= 4 || pid == GetCurrentProcessId()) return ERROR_ACCESS_DENIED;
+  const HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+  if (!h) return GetLastError();
+  const DWORD error = TerminateProcess(h, 1) ? 0 : GetLastError();
+  CloseHandle(h);
+  return error;
+}
+
+// ---- file preview
 
 static bool HasExt(std::wstring_view path, wchar_t const* list) {
   const size_t dot = path.rfind(L'.'), slash = path.find_last_of(L"\\/");
@@ -561,14 +246,14 @@ static std::wstring ReadTextSnippet(std::wstring const& path) {
   std::string raw(2048, '\0');
   in.read(raw.data(), std::streamsize(raw.size()));
   raw.resize(size_t(in.gcount()));
-  if (raw.empty()) return L"(Empty file)";
+  if (raw.empty()) return L"This file is empty";
   std::wstring text;
   if (raw.size() >= 2 && uint8_t(raw[0]) == 0xFF && uint8_t(raw[1]) == 0xFE) {
     text.assign(reinterpret_cast<wchar_t const*>(raw.data() + 2), (raw.size() - 2) / 2);
   } else {
     size_t off = (raw.size() >= 3 && uint8_t(raw[0]) == 0xEF && uint8_t(raw[1]) == 0xBB && uint8_t(raw[2]) == 0xBF) ? 3 : 0;
     for (size_t i = off; i < raw.size(); ++i)
-      if (raw[i] == '\0') return L"(Binary file)";
+      if (raw[i] == '\0') return {};
     text = FromUtf8(std::string_view(raw).substr(off));
   }
   // Normalize CRLF and cap to ~18 lines
@@ -651,7 +336,7 @@ void RequestFilePreview(HWND hwnd, UINT msg, std::wstring path, unsigned gen, in
         p->sizeText = p->isDir ? L"Folder" : FormatSize(bytes);
         p->modifiedText = FormatDate(fad.ftLastWriteTime);
       }
-      if (!p->isDir) {
+      if (!p->isDir && !(fad.dwFileAttributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) {  // that one is in the cloud: reading it would download it
         if (HasExt(path, L" .png .jpg .jpeg .gif .bmp .webp .ico .tif .tiff ")) {
           p->isImage = true;
           p->thumb = LoadImageThumb(path, 360);
@@ -672,56 +357,4 @@ void RequestFilePreview(HWND hwnd, UINT msg, std::wstring path, unsigned gen, in
       if (!superseded && PostMessageW(hwnd, msg, gen, LPARAM(p.get()))) p.release();
     }
   }).detach();
-}
-
-// ---- File Helpers
-
-bool MoveToRecycleBin(std::wstring const& path) {
-  std::wstring dbl = path;
-  dbl.push_back(L'\0');
-  dbl.push_back(L'\0');
-  SHFILEOPSTRUCTW op{};
-  op.wFunc = FO_DELETE;
-  op.pFrom = dbl.c_str();
-  op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
-  return SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
-}
-
-void OpenInTerminal(std::wstring const& path) {
-  const DWORD attr = GetFileAttributesW(path.c_str());
-  std::wstring dir = path;
-  if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-    const size_t slash = path.find_last_of(L"\\/");
-    if (slash != path.npos) dir = path.substr(0, slash);
-  }
-  wchar_t found[MAX_PATH];
-  if (SearchPathW(nullptr, L"wt.exe", nullptr, MAX_PATH, found, nullptr)) {
-    const std::wstring args = L"-d " + QuoteArg(dir);
-    ShellExecuteW(nullptr, nullptr, found, args.c_str(), dir.c_str(), SW_SHOWNORMAL);
-    return;
-  }
-  ShellExecuteW(nullptr, nullptr, L"powershell.exe", nullptr, dir.c_str(), SW_SHOWNORMAL);
-}
-
-// ---- Self-check
-
-int RaycastSelfCheck() {
-  int failed = 0;
-  auto check = [&](bool ok) {
-    if (!ok) ++failed, LOG(L"raycast self-check failed");
-  };
-  check(!SystemCommands().empty());
-  check(QuicklinkHasQuery(L"https://github.com/search?q={query}"));
-  check(!QuicklinkHasQuery(L"C:\\Users\\neon\\Documents"));
-  check(ExpandQuicklink(L"https://github.com/search?q={query}", L"c++ d2d") == L"https://github.com/search?q=c%2B%2B%20d2d");
-  check(ExpandQuicklink(L"C:\\Projects\\{query}", L"LiteShell") == L"C:\\Projects\\LiteShell");
-  check(FormatSize(512) == L"512 B" && FormatSize(1536) == L"1.50 KB" && FormatSize(5 * 1024 * 1024) == L"5.00 MB");
-  const auto sc = ParseScriptHeaders(L"C:\\scripts\\flush.ps1", L"flush",
-                                     "# @raycast.title Flush DNS\n"
-                                     "# @raycast.mode compact\n"
-                                     "# @litestart.alias dns\n"
-                                     "# @raycast.description Clear DNS cache\n"
-                                     "# @raycast.argument1 {\"type\":\"text\",\"placeholder\":\"Host\"}\n");
-  check(sc.title == L"Flush DNS" && sc.mode == ScriptMode::Compact && sc.alias == L"dns" && sc.desc == L"Clear DNS cache" && sc.argPlaceholder == L"Host");
-  return failed;
 }

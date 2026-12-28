@@ -10,10 +10,9 @@ enum LogLevel { LOG_OFF = 0, LOG_ERROR = 1, LOG_DEBUG = 2 };
 enum CaptureMode { MODE_REGION = 0, MODE_WINDOW = 1, MODE_FULLSCREEN = 2 };
 enum FullscreenTarget { FS_CURRENT_MONITOR = 0, FS_ALL = 1 };
 enum ToolId { TOOL_PEN = 0, TOOL_RECTANGLE, TOOL_ARROW, TOOL_TEXT, TOOL_BLUR, TOOL_SELECT };
-enum BlurMode { BLUR_PIXELATE = 0, BLUR_GAUSSIAN = 1 };
+enum BlurMode { BLUR_MOSAIC = 0, BLUR_GAUSSIAN = 1 };
 enum ImageFormat { FORMAT_PNG = 0, FORMAT_JPG = 1, FORMAT_BMP = 2 };
 enum ConflictMode { CONFLICT_APPEND_NUMBER = 0 };
-enum Theme { THEME_SYSTEM = 0, THEME_DARK = 1, THEME_LIGHT = 2 };
 enum BarStyle { BAR_SOLID = 0, BAR_BLUR = 1 };
 enum ToolbarPosition { TOOLBAR_AUTO = 0, TOOLBAR_BELOW = 1, TOOLBAR_ABOVE = 2 };
 
@@ -29,7 +28,6 @@ struct Settings {
 
     // [general]
     bool enabled;
-    bool startWithWindows;
     int logLevel;
 
     // [hotkey]
@@ -63,7 +61,6 @@ struct Settings {
     bool closeAfterCopy;
     bool closeAfterSave;
     bool showToast;
-    int toastDurationMs;
     bool playSound;
     bool openFolderAfterSave;
 
@@ -82,7 +79,6 @@ struct Settings {
     int clipboardFormats;            // CLIP_* bits, never 0
 
     // [ui]
-    int theme;
     int barStyle;                    // BAR_*
     int toolbarPosition;
 };

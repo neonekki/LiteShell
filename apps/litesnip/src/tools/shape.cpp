@@ -37,17 +37,6 @@ bool ShapeAppendText(Shape* s, const wchar_t* t, int n)
     return true;
 }
 
-void ShapeBackspace(Shape* s)
-{
-    if (s->len <= 0) return;
-    s->len--;
-    // A surrogate pair goes as one character.
-    if (s->len > 0 && s->text[s->len] >= 0xDC00 && s->text[s->len] <= 0xDFFF && s->text[s->len - 1] >= 0xD800 &&
-        s->text[s->len - 1] <= 0xDBFF)
-        s->len--;
-    s->text[s->len] = 0;
-}
-
 bool ShapeCopy(Shape* dst, const Shape* src)
 {
     *dst = *src;

@@ -17,7 +17,7 @@ The goal of the beta: every surface passes as Microsoft's own, nothing runs whil
 | Install location | `C:\Program Files\LiteShell\` for all users. Settings per user under `%APPDATA%\<App>\` |
 | Installers | One suite installer; each app is a component. No standalone installers or daemons |
 | Explorer DLLs | Two: `LiteHook.dll` (Start, loaded by LiteStart) and `TaskbarLiteTap.dll` (taskbar, loaded by LiteBar), each on its own |
-| Versions | Per app, plus a suite version for the Hub and the installer |
+| Versions | One version for the whole suite, in `installer/version.h`. `LiteHook.dll` has its own number |
 | Repo | One public monorepo, `neonekki/LiteShell`, with the history of the three former repos |
 | License | PolyForm Noncommercial 1.0.0 (decided 2026-12-21; earlier versions were MIT with a credit line) |
 | Windows | Windows 11 22H2 (build 22621) or later, x64. Windows 10 was dropped with the beta |
@@ -58,7 +58,7 @@ The goal of the beta: every surface passes as Microsoft's own, nothing runs whil
 ```
 LiteShell.exe (Lited)  resident, unelevated, one hidden top-level window
   |- tray icon, Run value, LiteSnip capture hotkey, commands from the Hub
-  |- waits on LiteStart's process handle; restarts it after a crash, at most 3 times a minute
+  |- waits on LiteStart's process handle; restarts it after a crash, at most 3 times in half an hour
   |- TaskbarCreated -> runs LiteBar again
   `- children
        LiteStart\LiteShell.exe   resident; hooks explorer with LiteHook.dll, again after TaskbarCreated

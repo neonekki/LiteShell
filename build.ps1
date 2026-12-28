@@ -34,6 +34,9 @@ Start-Part LiteStart $start @(
     "start `"`" /wait `"$startBin\LiteStart.exe`" -selftest"   # its exit code is the number of failed checks
     "$cl /std:c++20 /DSHGetKnownFolderPath=TestKnownFolder /Ithird_party /Fo`"$tests\\`" /Fe`"$tests\prefs_test.exe`" tests\prefs_test.cpp prefs.cpp `"$ini`" ole32.lib"
     "`"$tests\prefs_test.exe`" `"$tests\prefs`""
+    "$cl /std:c++20 /Fo`"$tests\\`" /Fe`"$tests\hook_test.exe`" tests\hook_test.cpp user32.lib /link /NOIMPLIB /NOEXP"
+    "mkdir `"$tests\hook`""
+    "`"$tests\hook_test.exe`" `"$tests\hook`""
 )
 Start-Part LiteSnip "$root\apps\litesnip" 'call .\build.cmd'   # Lited too, and the unit tests
 Start-Part LiteBar "$root\apps\litebar" @(

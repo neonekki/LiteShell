@@ -21,7 +21,7 @@ enum LiteSnipCommand {
     LITESNIP_CMD_DISABLE = 3,      // set [general] enabled=false and disarm the hotkey. Returns 1
     LITESNIP_CMD_GET_STATUS = 4,   // returns the status value below
     LITESNIP_CMD_QUIT = 5,         // clean exit, returns 1 before the window closes
-    LITESNIP_CMD_CAPTURE = 6,      // reserved, not in v1. Returns 0
+    LITESNIP_CMD_CAPTURE = 6,      // starts a capture. Returns 1, or 0 when LiteSnip is off or not installed
     LITESNIP_CMD_GET_VERSION = 7,  // returns (major << 16) | (minor << 8) | patch
     // LiteShell: the other apps Lited runs. The Hub sends these. Each returns 1.
     LITED_CMD_START_ON = 8,        // LiteStart -enable (it asks for admin), then it runs as Lited's child
@@ -57,7 +57,7 @@ enum LiteSnipStatusFlags {
     LITESNIP_STATUS_RUNNING = 0x0001,           // always set when the daemon answers
     LITESNIP_STATUS_ENABLED = 0x0002,           // [general] enabled is true
     LITESNIP_STATUS_HOTKEY_ACTIVE = 0x0004,     // a hotkey press will start a capture
-    LITESNIP_STATUS_TAKEOVER_ACTIVE = 0x0008,   // the Win+Shift+S keyboard hook is installed
+    LITESNIP_STATUS_TAKEOVER_ACTIVE = 0x0008,   // Win+Shift+S is taken from Windows, by LiteHook.dll or a keyboard hook
     LITESNIP_STATUS_SETTINGS_WARNING = 0x0010,  // settings.ini had unreadable or invalid values
     LITESNIP_STATUS_STARTUP_REGISTERED = 0x0020,// the HKCU Run entry exists
     LITED_STATUS_START_ENABLED = 0x0040,        // LiteStart's [general] enabled is true

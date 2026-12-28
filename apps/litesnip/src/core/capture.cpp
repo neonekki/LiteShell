@@ -1,5 +1,7 @@
 #include "core/capture.h"
 #include <shellscalingapi.h>
+#include "common/protocol.h"
+#include "core/hdr.h"
 
 bool ImageAlloc(Image* img, int w, int h)
 {
@@ -29,13 +31,55 @@ void FramesFree(MonitorFrame* frames, int count)
     for (int i = 0; i < count; i++) ImageFree(&frames[i].img);
 }
 
-// ---- GDI backend ----
+HANDLE CaptureLock()
+{
+    HANDLE lock = CreateMutexW(nullptr, FALSE, LITESNIP_CAPTURE_MUTEX);
+    if (lock && GetLastError() == ERROR_ALREADY_EXISTS) {   // Lited looks whether it exists, too
+        CloseHandle(lock);
+        return nullptr;
+    }
+    return lock;
+}
+
+void CaptureUnlock(HANDLE lock)
+{
+    CloseHandle(lock);
+}
+
+// ---- grab ----
 
 struct EnumCtx {
     MonitorFrame* out;
     int max;
     int count;
 };
+
+// How bright SDR white is on a monitor that shows HDR now (1 = 80 nits), 0 for every other monitor.
+static float HdrWhite(const wchar_t* device)
+{
+    static DISPLAYCONFIG_PATH_INFO paths[kMaxMonitors];
+    static DISPLAYCONFIG_MODE_INFO modes[kMaxMonitors * 4];
+    UINT32 np = ARRAYSIZE(paths), nm = ARRAYSIZE(modes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths, &nm, modes, nullptr) != ERROR_SUCCESS) return 0;
+    for (UINT32 i = 0; i < np; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src = {};
+        src.header = { DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(src), paths[i].sourceInfo.adapterId,
+                       paths[i].sourceInfo.id };
+        if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS || lstrcmpiW(src.viewGdiDeviceName, device)) continue;
+        const LUID adapter = paths[i].targetInfo.adapterId;
+        const UINT32 id = paths[i].targetInfo.id;
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color = {};
+        color.header = { DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof(color), adapter, id };
+        // Enabled with "wide color enforced" is automatic color management, which GDI reads correctly.
+        if (DisplayConfigGetDeviceInfo(&color.header) != ERROR_SUCCESS || !color.advancedColorEnabled || color.wideColorEnforced)
+            return 0;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL white = {};
+        white.header = { DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(white), adapter, id };
+        const bool known = DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS && white.SDRWhiteLevel > 0;
+        return known ? white.SDRWhiteLevel / 1000.0f : 2.5f;   // 200 nits, about Windows' own default
+    }
+    return 0;
+}
 
 static BOOL CALLBACK EnumMon(HMONITOR mon, HDC, LPRECT rc, LPARAM lp)
 {
@@ -44,10 +88,15 @@ static BOOL CALLBACK EnumMon(HMONITOR mon, HDC, LPRECT rc, LPARAM lp)
     MonitorFrame& f = c->out[c->count++];
     ZeroMemory(&f, sizeof(f));
     f.rc = *rc;
+    f.mon = mon;
     UINT dy = 96;
     if (FAILED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &f.dpi, &dy))) f.dpi = 96;
-    MONITORINFO mi = { sizeof(mi) };
-    f.primary = GetMonitorInfoW(mon, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY);
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+        f.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        f.hdrWhite = HdrWhite(mi.szDevice);
+    }
     return TRUE;
 }
 
@@ -82,54 +131,89 @@ static void SortMonitors(MonitorFrame* f, int n)
         }
 }
 
-class GdiCapture : public ICaptureBackend {
-public:
-    int GrabAll(MonitorFrame* out, int max, bool includeCursor) override
-    {
-        EnumCtx ctx = { out, max, 0 };
-        EnumDisplayMonitors(nullptr, nullptr, EnumMon, (LPARAM)&ctx);
-        SortMonitors(out, ctx.count);
-        HDC screen = GetDC(nullptr);
-        HDC mem = CreateCompatibleDC(screen);
-        int ok = 0;
-        for (int i = 0; i < ctx.count; i++) {
-            MonitorFrame& f = out[i];
-            int w = f.rc.right - f.rc.left, h = f.rc.bottom - f.rc.top;
-            BITMAPINFO bi = {};
-            bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-            bi.bmiHeader.biWidth = w;
-            bi.bmiHeader.biHeight = -h;   // top-down
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            void* bits = nullptr;
-            HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-            if (!dib) continue;
-            HGDIOBJ old = SelectObject(mem, dib);
-            // CAPTUREBLT includes layered windows (tooltips, menus, some app overlays).
-            BOOL blt = BitBlt(mem, 0, 0, w, h, screen, f.rc.left, f.rc.top, SRCCOPY | CAPTUREBLT);
-            if (blt && includeCursor) DrawCursor(mem, f.rc);
-            SelectObject(mem, old);
-            if (!blt) {
-                DeleteObject(dib);
-                continue;
-            }
-            f.img.w = w;
-            f.img.h = h;
-            f.img.px = (DWORD*)bits;
-            f.img.dib = dib;
-            if (ok != i) out[ok] = f;
-            ok++;
-        }
-        DeleteDC(mem);
-        ReleaseDC(nullptr, screen);
-        return ok;
-    }
-};
-
-ICaptureBackend* GdiCaptureBackend()
+static bool Grab(MonitorFrame* f, bool includeCursor)
 {
-    static GdiCapture gdi;
-    return &gdi;
+    int w = f->rc.right - f->rc.left, h = f->rc.bottom - f->rc.top;
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;   // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP dib = mem ? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    bool ok = false;
+    if (dib) {
+        HGDIOBJ old = SelectObject(mem, dib);
+        // GDI cannot read HDR: it returns a washed-out picture. It is still better than none when the HDR way fails.
+        ok = f->hdrWhite > 0 && HdrGrab(f->mon, f->hdrWhite, (DWORD*)bits, w, h);
+        // CAPTUREBLT includes layered windows (tooltips, menus, some app overlays).
+        if (!ok) ok = BitBlt(mem, 0, 0, w, h, screen, f->rc.left, f->rc.top, SRCCOPY | CAPTUREBLT) != FALSE;
+        if (ok && includeCursor) DrawCursor(mem, f->rc);
+        SelectObject(mem, old);
+    }
+    if (mem) DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    if (!ok) {
+        if (dib) DeleteObject(dib);
+        return false;
+    }
+    f->img.w = w;
+    f->img.h = h;
+    f->img.dib = dib;
+    f->img.px = (DWORD*)bits;
+    return true;
+}
+
+struct Capture {
+    MonitorFrame* frames;
+    int count, first;
+    bool includeCursor;
+    HANDLE firstDone, thread;
+};
+static Capture g_capture;
+
+static DWORD WINAPI GrabThread(void*)
+{
+    const Capture& c = g_capture;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    Grab(&c.frames[c.first], c.includeCursor);
+    GdiFlush();
+    SetEvent(c.firstDone);
+    for (int i = 0; i < c.count; i++)
+        if (i != c.first) Grab(&c.frames[i], c.includeCursor);
+    GdiFlush();
+    return 0;
+}
+
+int CaptureStart(MonitorFrame* frames, int max, bool includeCursor, int* first)
+{
+    EnumCtx ctx = { frames, max, 0 };
+    EnumDisplayMonitors(nullptr, nullptr, EnumMon, (LPARAM)&ctx);
+    SortMonitors(frames, ctx.count);
+    *first = 0;
+    POINT p;
+    if (GetCursorPos(&p))
+        for (int i = 0; i < ctx.count; i++)
+            if (PtInRect(&frames[i].rc, p)) *first = i;
+    if (!ctx.count) return 0;
+    g_capture = { frames, ctx.count, *first, includeCursor, CreateEventW(nullptr, TRUE, FALSE, nullptr), nullptr };
+    if (!g_capture.firstDone) return 0;
+    g_capture.thread = CreateThread(nullptr, 0, GrabThread, nullptr, 0, nullptr);
+    return g_capture.thread ? ctx.count : 0;
+}
+
+bool CaptureWaitFirst()
+{
+    WaitForSingleObject(g_capture.firstDone, INFINITE);
+    return g_capture.frames[g_capture.first].img.px != nullptr;
+}
+
+HANDLE CaptureOthers()
+{
+    return g_capture.thread;
 }
 
 // ---- crop ----
@@ -137,19 +221,21 @@ ICaptureBackend* GdiCaptureBackend()
 bool FramesCrop(const MonitorFrame* frames, int count, RECT r, Image* out)
 {
     if (!ImageAlloc(out, r.right - r.left, r.bottom - r.top)) return false;
+    size_t n = (size_t)out->w * out->h, covered = 0;
     for (int i = 0; i < count; i++) {
         const MonitorFrame& f = frames[i];
         RECT part;
-        if (!IntersectRect(&part, &r, &f.rc)) continue;
+        if (!f.img.px || !IntersectRect(&part, &r, &f.rc)) continue;
         int w = part.right - part.left;
+        covered += (size_t)w * (part.bottom - part.top);
         for (int y = part.top; y < part.bottom; y++) {
             const DWORD* src = f.img.px + (size_t)(y - f.rc.top) * f.img.w + (part.left - f.rc.left);
             DWORD* dst = out->px + (size_t)(y - r.top) * out->w + (part.left - r.left);
-            CopyMemory(dst, src, (size_t)w * 4);
+            for (int x = 0; x < w; x++) dst[x] = src[x] | 0xFF000000u;
         }
     }
-    size_t n = (size_t)out->w * out->h;
-    for (size_t i = 0; i < n; i++) out->px[i] |= 0xFF000000u;
+    if (covered < n)
+        for (size_t i = 0; i < n; i++) out->px[i] |= 0xFF000000u;
     return true;
 }
 

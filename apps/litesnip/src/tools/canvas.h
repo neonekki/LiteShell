@@ -17,8 +17,10 @@ public:
     // inside it, so the overlay and the export (which has only the crop) agree.
     virtual RECT Bounds() const = 0;
     // Changes whenever Read would return other pixels for the same rectangle. The effect
-    // cache keys on it together with the source's address.
+    // cache keys on it together with Identity.
     virtual unsigned long long Revision() const { return 0; }
+    virtual const void* Identity() const { return this; }   // a short-lived source names the one it wraps
+    virtual bool Failed() const { return false; }           // true after a Read that could not get everything
 };
 
 struct Canvas {
@@ -31,6 +33,8 @@ struct Canvas {
     int maskX, maskY, maskW;
     RECT used;          // part of the mask written since the last CanvasFill
     const PixelSource* source;   // screen pixels for the blur tool; null where none is available
+    float soft, drop;   // CanvasInk's shadow: how far edges fade out, and how far everything sits lower. 0: crisp
+    bool failed;        // a shape could not be drawn as it should be. The picture must not leave then
 };
 
 // Sets up c. mask must hold (clip width * clip height) bytes and be zeroed. Returns false
@@ -42,23 +46,36 @@ bool CanvasClip(Canvas* c, const RECT& r);
 
 // Coverage builders. Coordinates are pixel edges: the pixel (x, y) spans x..x+1, its center is x+0.5.
 void CanvasSegment(Canvas* c, float x0, float y0, float x1, float y1, float halfWidth);   // round caps
+void CanvasTaper(Canvas* c, float x0, float y0, float x1, float y1, float halfWidth0, float halfWidth1);
 void CanvasDisc(Canvas* c, float cx, float cy, float r);
-void CanvasPolygon(Canvas* c, const float* xy, int n);                                     // convex, any winding
+void CanvasPolygon(Canvas* c, const float* xy, int n, float round = 0);                    // any winding, may be concave;
+                                                                                           // round: radius of the corners
 void CanvasRoundRect(Canvas* c, float l, float t, float r, float b, float radius);         // filled
 void CanvasRoundRectStroke(Canvas* c, float l, float t, float r, float b, float radius, float width); // inside edges
-void CanvasDropShadow(Canvas* c, float l, float t, float r, float b, float radius, float spread, float offsetY); // outside only
-void CanvasRectStroke(Canvas* c, float l, float t, float r, float b, float halfWidth);     // square corners,
-                                                                                           // centered on the edges
+void CanvasMask(Canvas* c, const BYTE* alpha, const RECT& r);                              // ready-made coverage of r
+
 // Blends the built coverage in color (0xRRGGBB) at alpha 0..255, then clears the mask.
 void CanvasFill(Canvas* c, DWORD rgb, int alpha = 255);
 // Same, with the color of each pixel taken from img, which holds the virtual-screen
 // rectangle imgRect. Coverage outside imgRect is cleared without drawing.
 void CanvasFillImage(Canvas* c, const DWORD* img, const RECT& imgRect);
 
+// Fills what build draws, on a soft shadow that keeps it readable on any ground: dark under light colors, light under
+// dark ones. size: the width of the stroke, or what stands for it.
+const int kShadowReach = 8;   // the most a shadow adds around a shape, for its bounds
+DWORD ShadowColor(DWORD rgb);
+const int kShadowAlpha = 77;  // 30%
+template <class Build> void CanvasInk(Canvas* c, DWORD rgb, float size, Build build)
+{
+    c->soft = size < 16.0f ? 2.0f + size * 0.25f : 6.0f;
+    c->drop = 1.0f;
+    build();
+    CanvasFill(c, ShadowColor(rgb), kShadowAlpha);
+    c->soft = c->drop = 0.0f;
+    build();
+    CanvasFill(c, rgb);
+}
+
 DWORD HsvToRgb(float h, float s, float v);                 // 0..360, 0..1, 0..1 to 0xRRGGBB
 void RgbToHsv(DWORD rgb, float* h, float* s, float* v);
 
-inline DWORD RgbToColorref(DWORD rgb)
-{
-    return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
-}
