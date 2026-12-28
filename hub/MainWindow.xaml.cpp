@@ -205,7 +205,7 @@ namespace winrt::LiteShellHub::implementation
         AppBar().BackRequested([this](TitleBar const&, IInspectable const&) { if (!m_back.empty()) Go(m_back.back(), L"", true); });
         RootGrid().SizeChanged([this](IInspectable const&, SizeChangedEventArgs const& e) {
             const double width = e.NewSize().Width;
-            Search().Width(std::clamp(width - 330, 170., 420.));
+            Search().Width(std::clamp(width - 330, 170., 515.));
         });
         auto key = [this](Windows::System::VirtualKey k, Windows::System::VirtualKeyModifiers m, auto act) {
             Input::KeyboardAccelerator a;

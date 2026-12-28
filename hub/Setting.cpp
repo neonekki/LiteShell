@@ -358,6 +358,7 @@ void HubPage::MakeControl(Setting& s)
         // The pictures need the card's whole width.
         GridView view;
         view.SelectionMode(ListViewSelectionMode::Single);
+        view.Margin({ 0, 0, -8, -8 });   // the tiles' own distance
         ScrollViewer::SetVerticalScrollMode(view, ScrollMode::Disabled);
         ScrollViewer::SetVerticalScrollBarVisibility(view, ScrollBarVisibility::Disabled);
         std::vector<std::wstring> values;

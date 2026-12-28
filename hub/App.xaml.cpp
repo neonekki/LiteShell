@@ -2,6 +2,8 @@
 #include "App.xaml.h"
 #include "MainWindow.xaml.h"
 #include "appid.h"
+#include <restrictederrorinfo.h>
+#include <roerrorapi.h>
 
 #if __has_include("App.xaml.g.cpp")
 #include "App.xaml.g.cpp"
@@ -80,6 +82,12 @@ namespace winrt::LiteShellHub::implementation
             wchar_t text[600];
             swprintf_s(text, L"unhandled hr=0x%08X %.500s", unsigned(e.Exception().value), e.Message().c_str());
             Log(text);
+            com_ptr<IRestrictedErrorInfo> info; GetRestrictedErrorInfo(info.put());
+            Log(info ? L"TEMP info" : L"TEMP no info");
+            if (info) { BSTR a{}, b{}, c{}; HRESULT h{}; info->GetErrorDetails(&a, &h, &b, &c); swprintf_s(text, L"TEMP %08X %.200s | %.200s | %.100s", unsigned(h), a ? a : L"", b ? b : L"", c ? c : L""); Log(text);
+              if (auto s = info.try_as<ILanguageExceptionStackBackTrace>()) { ULONG_PTR f[60]; ULONG n = 0; s->GetStackBackTrace(60, f, &n);
+                for (ULONG i = 0; i < n; ++i) { HMODULE m{}; wchar_t name[MAX_PATH] = L"?"; GetModuleHandleExW(6, LPCWSTR(f[i]), &m); GetModuleFileNameW(m, name, MAX_PATH); swprintf_s(text, L"TEMP  %.100s+0x%zX", wcsrchr(name, L'\\') ? wcsrchr(name, L'\\') + 1 : name, size_t(f[i]) - size_t(m)); Log(text); } } else Log(L"TEMP no stack"); }
+            { void* f[62]; USHORT n = CaptureStackBackTrace(0, 62, f, nullptr); for (USHORT i = 0; i < n; ++i) { HMODULE m{}; wchar_t name[MAX_PATH] = L"?"; GetModuleHandleExW(6, LPCWSTR(f[i]), &m); GetModuleFileNameW(m, name, MAX_PATH); swprintf_s(text, L"TEMP  here %.100s+0x%zX", wcsrchr(name, L'\\') ? wcsrchr(name, L'\\') + 1 : name, size_t(f[i]) - size_t(m)); Log(text); } }
             e.Handled(true);
         });
     }

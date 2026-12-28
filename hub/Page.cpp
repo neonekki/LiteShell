@@ -31,12 +31,9 @@ HubPage::HubPage(int id, std::wstring const& title) : id(id)
     root.Children().Append(heading);
     root.Children().Append(m_message);
     root.Children().Append(scroll);
-    root.SizeChanged([heading, bar = m_message, body = body](IInspectable const&, SizeChangedEventArgs const& a) {
-        const double side = a.NewSize().Width < 640 ? 16 : 36;
-        heading.Margin({ side, 12, side, 16 });
-        bar.Margin({ side, 0, side, 12 });
-        body.Margin({ side, 0, side, 32 });
-    });
+    heading.Margin({ 26, 12, 26, 16 });
+    m_message.Margin({ 26, 0, 26, 12 });
+    body.Margin({ 26, 0, 26, 32 });
 }
 
 void HubPage::Group(std::wstring const& title)

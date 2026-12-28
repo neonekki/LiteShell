@@ -133,7 +133,7 @@ static void AddScreenshots(HubPage& page)
 {
     page.AddPreview(Scene::Screenshot);
     AddSwitch(page, kScreenshots, L"Use LiteShell for screenshots");
-    const Card take = MakeCard(L"E722", L"Take a screenshot now", L"", MakeButton(L"Take a screenshot", [] {
+    const Card take = MakeCard(L"E722", L"Take a screenshot now", L"", MakeButton(L"Capture", [] {
         OnWorker([] {
             if (Lited(LITESNIP_CMD_CAPTURE)) return;
             // Lited is not running, or does not know the command yet.

@@ -146,6 +146,7 @@ SettingsExpander MakeExpander(std::wstring const& glyph, std::wstring const& tit
     e.header = MakeInside(glyph, title, description, nullptr);
     e.header.grid.MinHeight(66);
     e.header.grid.Padding({ 0, 10, 0, 10 });
+    e.header.grid.Margin({ -1, 0, 0, 0 });   // in line with the cards above and below
     e.rows = StackPanel();
     e.root = Expander();
     e.root.Style(Named(L"SettingsExpander"));

@@ -72,9 +72,6 @@
       <IgnoreSpecificDefaultLibraries Condition="'$(Configuration)'=='Release'">libucrt.lib;%(IgnoreSpecificDefaultLibraries)</IgnoreSpecificDefaultLibraries>
       <AdditionalOptions Condition="'$(Configuration)'=='Release'">/DEFAULTLIB:ucrt.lib %(AdditionalOptions)</AdditionalOptions>
     </Link>
-    <Manifest>
-      <EnableDpiAwareness>PerMonitorV2</EnableDpiAwareness>
-    </Manifest>
   </ItemDefinitionGroup>
 
   <ItemGroup>
@@ -159,6 +156,7 @@
 
   <ItemGroup>
     <ResourceCompile Include="hub.rc" />
+    <Manifest Include="app.manifest" />
   </ItemGroup>
 
   <ItemGroup>

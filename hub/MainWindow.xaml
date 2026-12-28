@@ -3,7 +3,7 @@
     x:Class="LiteShellHub.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="LiteShell Hub"><!-- Lited finds an open Hub by this title -->
+    Title="LiteShell Hub"><!-- setup finds an open Hub by this title, and TitleBar sets it again -->
     <Grid x:Name="RootGrid">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -15,7 +15,7 @@
                 Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
                 Visibility="Collapsed" />
 
-        <TitleBar x:Name="AppBar" Title="LiteShell" IsBackButtonVisible="True" IsBackButtonEnabled="False">
+        <TitleBar x:Name="AppBar" Title="LiteShell Hub" IsBackButtonVisible="True" IsBackButtonEnabled="False">
             <AutoSuggestBox x:Name="Search"
                             Width="360"
                             AutomationProperties.Name="Find a setting"
@@ -30,7 +30,9 @@
                         IsPaneToggleButtonVisible="False"
                         IsSettingsVisible="False"
                         IsTitleBarAutoPaddingEnabled="False"
-                        OpenPaneLength="280">
+                        CompactModeThresholdWidth="820"
+                        ExpandedModeThresholdWidth="820"
+                        OpenPaneLength="300"><!-- as Windows Settings: the whole pane, or a button for it -->
             <NavigationView.MenuItems>
                 <NavigationViewItem Content="Home">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE80F;" /></NavigationViewItem.Icon>
