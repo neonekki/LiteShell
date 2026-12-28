@@ -3,7 +3,7 @@
 //
 // One thread, one hidden top-level window, blocked in MsgWaitForMultipleObjects. No polling.
 // It owns the one tray icon and the one start-with-Windows entry ("LiteShell", present while any
-// app is on), arms LiteSnip's capture hotkey, keeps LiteStart.exe running as its child (started
+// app is on), arms LiteSnip's capture hotkey (hotkey.h), keeps LiteStart.exe running as its child (started
 // again after a crash), and runs TaskbarLite.exe --apply at start and after Explorer restarts.
 // Children (LiteStart, captures, TaskbarLite) group under "LiteShell" in Task Manager.
 //
@@ -15,12 +15,15 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <windowsx.h>
 #include "common/log.h"
 #include "common/paths.h"
 #include "common/protocol.h"
 #include "common/settings.h"
+#include "appearance.h"
 #include "apps.h"
 #include "appid.h"
+#include "crashes.h"
 #include "hotkey.h"
 #include "startup.h"
 #include "tray.h"
@@ -43,19 +46,35 @@ struct DaemonState {
     DWORD standbyPid;
     HANDLE goEvent;      // LITESNIP_STANDBY_EVENT_FMT with this pid
     UINT openStartMsg;   // LITED_OPEN_START_MESSAGE from LiteHook.dll
-    int startCrashes;    // LiteStart crashes in the last minute
-    ULONGLONG firstCrash;
+    UINT snipMsg;        // LITED_SNIP_MESSAGE from LiteHook.dll
+    ULONGLONG started;
+    DWORD explorer;      // process id of the Explorer that got LiteBar's look
+
+    CrashHistory startCrashes;
+    bool startGaveUp;    // it crashed too often; the user was told
+    bool startStopping;  // told to turn off and exit
+    bool startAgain;     // turned on again before it was gone
+    HANDLE startSettings;// change in LiteStart's settings folder, while an admin prompt decides about turning it on
+
     bool applyPending;   // kTaskbarApplyTimer is running
+    int notifyPage;      // where a click on the last notification leads
+    int hubPage;         // the Hub that is starting now, and since when
+    ULONGLONG hubStarted;
+    wchar_t tip[128];    // the tray icon's tooltip
+    LRESULT status;      // what the watcher was last told
+    HWND watcher;        // the Hub's window (LITED_CMD_WATCH)
 };
 static DaemonState g;
 
 static const wchar_t kTitle[] = L"LiteShell";
+static const int kAnyPage = -1;   // the Hub stays where it is
 static const UINT_PTR kStartRetryTimer = 1;
 static const UINT_PTR kTaskbarApplyTimer = 2;
 
 // ---- helpers ----
 
-static void Notify(DWORD flags, const wchar_t* fmt, ...)
+// page: what a click on it opens (LiteHubPage).
+static void Notify(DWORD flags, int page, const wchar_t* fmt, ...)
 {
     wchar_t text[1025];   // bounded by StringCchVPrintfW
     va_list a;
@@ -63,21 +82,40 @@ static void Notify(DWORD flags, const wchar_t* fmt, ...)
     StringCchVPrintfW(text, _countof(text), fmt, a);
     va_end(a);
     if (flags == NIIF_ERROR || flags == NIIF_WARNING) LogError(L"%s", text);
+    g.notifyPage = page;
     TrayBalloon(g.hwnd, flags, kTitle, text);
 }
 
-static void UpdateTray()
+static LRESULT Status();
+
+// After anything that can change the status: brings the tooltip up to date and tells the Hub.
+static void StatusChanged()
 {
-    wchar_t tip[128];
-    TrayState state;
+    const LRESULT status = Status();
+    wchar_t tip[128] = L"LiteShell";
     if (g.settings.enabled && !g.hotkeyActive) {
-        state = TRAY_WARNING;
-        StringCchPrintfW(tip, _countof(tip), L"LiteShell: %s unavailable", g.settings.hotkeyText);
+        StringCchPrintfW(tip, _countof(tip), L"LiteShell\n%s is not available", g.settings.hotkeyText);
+    } else if (g.startGaveUp && !(status & LITED_STATUS_START_RUNNING)) {
+        StringCchCatW(tip, _countof(tip), L"\nStart keeps closing");
     } else {
-        state = TRAY_OK;
-        StringCchCopyW(tip, _countof(tip), L"LiteShell");
+        const wchar_t* sep = L"\nRunning: ";
+        const struct { LRESULT flag; const wchar_t* name; } apps[] = {
+            { LITED_STATUS_START_RUNNING, L"Start" }, { LITED_STATUS_TASKBAR_ENABLED, L"Taskbar" }, { LITESNIP_STATUS_ENABLED, L"Screenshots" } };
+        for (const auto& app : apps)
+            if (status & app.flag) {
+                StringCchCatW(tip, _countof(tip), sep);
+                StringCchCatW(tip, _countof(tip), app.name);
+                sep = L", ";
+            }
     }
-    TraySetState(g.hwnd, state, tip);
+    if (lstrcmpW(tip, g.tip)) {
+        StringCchCopyW(g.tip, _countof(g.tip), tip);
+        TraySet(g.hwnd, tip);
+    }
+    if (status == g.status) return;
+    g.status = status;
+    if (g.watcher && !PostMessageW(g.watcher, RegisterWindowMessageW(LITED_CHANGED_MESSAGE), (WPARAM)status, 0))
+        g.watcher = nullptr;   // the Hub is gone
 }
 
 static void TrimWorkingSet()
@@ -122,24 +160,28 @@ static void ArmHotkey()
 
     const HotkeySpec* hk = &g.settings.hotkey;
     bool snip = IsWindowsSnipHotkey(hk);
-    bool takeover = snip && g.settings.takeoverWindowsHandler;
     DWORD err = 0;
-    HotkeyArmResult r = HotkeyArm(g.hwnd, hk, takeover, &err);
+    HotkeyArmResult r = HotkeyArm(g.hwnd, hk, snip && g.settings.takeoverWindowsHandler, &err);
     if (r == ARM_OK) {
         g.hotkeyActive = true;
-        LogDebug(L"hotkey %s armed (%s)", g.settings.hotkeyText, takeover ? L"keyboard hook" : L"RegisterHotKey");
+        LogDebug(L"hotkey %s armed (%s)", g.settings.hotkeyText, HotkeyHow());
     } else if (r == ARM_HOOK_FAILED) {
         g.lastError = LITESNIP_ERR_HOOK_FAILED;
-        Notify(NIIF_ERROR, L"Could not take over %s (error %lu). Choose Restart in the tray menu to try again.",
+        Notify(NIIF_ERROR, LITE_PAGE_SCREENSHOTS, L"%s could not be taken from Windows (error %lu). Choose Restart in the LiteShell menu to try again.",
                g.settings.hotkeyText, err);
     } else {
         g.lastError = LITESNIP_ERR_HOTKEY_TAKEN;
         if (snip)
-            Notify(NIIF_WARNING, L"Windows uses Win+Shift+S. Set takeover_windows_handler=true or pick another hotkey in settings.ini.");
+            Notify(NIIF_WARNING, LITE_PAGE_SCREENSHOTS, L"Windows uses Win+Shift+S. Turn on \"Take Win+Shift+S from Windows\", or choose another shortcut.");
         else
-            Notify(NIIF_WARNING, L"%s is already used by another program (error %lu). Close it, or pick another hotkey in settings.ini.",
-                   g.settings.hotkeyText, err);
+            Notify(NIIF_WARNING, LITE_PAGE_SCREENSHOTS, L"Another program uses %s. Close it, or choose another shortcut.", g.settings.hotkeyText);
     }
+}
+
+// Who delivers Win+Shift+S changes when LiteHook.dll comes to Explorer or leaves it, and when Explorer restarts.
+static void RearmSnipKey()
+{
+    if (g.settings.enabled && g.settings.takeoverWindowsHandler && IsWindowsSnipHotkey(&g.settings.hotkey)) ArmHotkey();
 }
 
 static void ApplyStartup();
@@ -154,7 +196,7 @@ static void LoadAndApply()
     if (!EnsureSettingsFile()) {
         g.lastError = LITESNIP_ERR_SETTINGS_WRITE;
         g.settingsWarning = true;
-        Notify(NIIF_WARNING, L"Could not create %s. LiteSnip uses default settings.", PathSettingsFile());
+        Notify(NIIF_WARNING, LITE_PAGE_SCREENSHOTS, L"The screenshot settings could not be created, so the defaults are used: %s", PathSettingsFile());
     }
 
     IniDoc doc;
@@ -167,20 +209,18 @@ static void LoadAndApply()
         if (rep.invalidCount) {
             g.lastError = LITESNIP_ERR_SETTINGS_INVALID;
             g.settingsWarning = true;
-            Notify(NIIF_WARNING, L"settings.ini has %d invalid value(s), defaults are used for them. First: %s",
-                   rep.invalidCount, rep.firstInvalid);
+            Notify(NIIF_WARNING, LITE_PAGE_SCREENSHOTS, L"Some screenshot settings are not valid, so their defaults are used. The first one is %s", rep.firstInvalid);
         }
         if (g.settings.schemaVersion > LITESNIP_SCHEMA_VERSION) {
             g.lastError = LITESNIP_ERR_SETTINGS_NEWER;
             g.settingsWarning = true;
-            Notify(NIIF_WARNING, L"settings.ini is from a newer LiteSnip (schema %d). Update LiteSnip; unknown settings are ignored.",
-                   g.settings.schemaVersion);
+            Notify(NIIF_WARNING, LITE_PAGE_SYSTEM, L"The screenshot settings come from a newer LiteShell. Update LiteShell to use all of them.");
         }
     } else if (lr != INI_MISSING) {
         g.lastError = LITESNIP_ERR_SETTINGS_UNREADABLE;
         g.settingsWarning = true;
-        Notify(NIIF_WARNING, L"settings.ini could not be read%s. LiteSnip uses default settings.",
-               lr == INI_BAD_ENCODING ? L" (not UTF-8)" : L"");
+        Notify(NIIF_WARNING, LITE_PAGE_SCREENSHOTS, L"The screenshot settings could not be read%s, so the defaults are used.",
+               lr == INI_BAD_ENCODING ? L" (the file is not UTF-8)" : L"");
     }
     IniFree(&doc);
     if (!AppsInstalled(L"LiteSnip")) g.settings.enabled = false;   // left out in setup; settings.ini keeps its value
@@ -190,7 +230,7 @@ static void LoadAndApply()
     ApplyStartup();
     ArmHotkey();
     EnsureStandby();
-    UpdateTray();
+    StatusChanged();
 }
 
 // The one Run value exists while any app is on. LiteSnip's start_with_windows is not used here.
@@ -198,7 +238,7 @@ static void ApplyStartup()
 {
     if (!StartupApply(g.settings.enabled || AppsStartEnabled() || AppsTaskbarEnabled())) {
         g.lastError = LITESNIP_ERR_STARTUP_KEY;
-        Notify(NIIF_WARNING, L"Could not update the start-with-Windows entry.");
+        Notify(NIIF_WARNING, LITE_PAGE_SYSTEM, L"LiteShell could not change whether it starts when you sign in.");
     }
 }
 
@@ -215,13 +255,12 @@ static void SetEnabled(bool on)
     IniFree(&doc);
     if (!saved) {
         g.lastError = LITESNIP_ERR_SETTINGS_WRITE;
-        Notify(NIIF_WARNING, L"Could not save enabled=%s to settings.ini. The change lasts until LiteSnip restarts.",
-               on ? L"true" : L"false");
+        Notify(NIIF_WARNING, LITE_PAGE_SCREENSHOTS, L"Screenshots are %s, but that could not be saved. It lasts until LiteShell restarts.", on ? L"on" : L"off");
     }
     ApplyStartup();
     ArmHotkey();
     EnsureStandby();
-    UpdateTray();
+    StatusChanged();
 }
 
 static LRESULT Status()
@@ -229,7 +268,7 @@ static LRESULT Status()
     LRESULT flags = LITESNIP_STATUS_RUNNING;
     if (g.settings.enabled) flags |= LITESNIP_STATUS_ENABLED;
     if (g.hotkeyActive) flags |= LITESNIP_STATUS_HOTKEY_ACTIVE;
-    if (HotkeyIsHooked()) flags |= LITESNIP_STATUS_TAKEOVER_ACTIVE;
+    if (HotkeyTakenOver()) flags |= LITESNIP_STATUS_TAKEOVER_ACTIVE;
     if (g.settingsWarning) flags |= LITESNIP_STATUS_SETTINGS_WARNING;
     if (StartupIsRegistered()) flags |= LITESNIP_STATUS_STARTUP_REGISTERED;
     if (AppsStartEnabled()) flags |= LITED_STATUS_START_ENABLED;
@@ -256,7 +295,7 @@ static HANDLE SpawnCapture(const wchar_t* args, DWORD* pid)
     if (!CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, 0, nullptr, PathExeDir(), &si, &pi)) {
         DWORD err = GetLastError();
         g.lastError = LITESNIP_ERR_SPAWN_FAILED;
-        Notify(NIIF_ERROR, L"Could not start LiteSnip (error %lu). Reinstall LiteSnip.", err);
+        Notify(NIIF_ERROR, LITE_PAGE_SYSTEM, L"Screenshots could not start (error %lu). Installing LiteShell again repairs them.", err);
         return nullptr;
     }
     CloseHandle(pi.hThread);
@@ -313,7 +352,7 @@ static void Trigger()
 }
 
 // LiteSnip.exe ended. It reports its own failures (exit code 1); a crash cannot, so the
-// daemon does: NTSTATUS error codes such as 0xC0000005. Killed processes (0xFFFFFFFF) are not crashes.
+// daemon does: NTSTATUS error codes such as 0xC0000005, and 0xE06D7363 for a C++ exception. Killed processes (0xFFFFFFFF) are not crashes.
 static void CaptureExited()
 {
     DWORD code = 0;
@@ -321,10 +360,11 @@ static void CaptureExited()
     CloseHandle(g.capture);
     g.capture = nullptr;
     EnsureStandby();
-    if (code >= 0xC0000000u && code <= 0xCFFFFFFFu) {
+    if (code >= 0xC0000000u && code != 0xFFFFFFFFu) {
         g.lastError = LITESNIP_ERR_CAPTURE_CRASHED;
-        Notify(NIIF_ERROR, L"LiteSnip closed unexpectedly (error 0x%08lX). The screenshot was not copied or saved.",
+        Notify(NIIF_ERROR, LITE_PAGE_SCREENSHOTS, L"The screenshot tool closed unexpectedly (error 0x%08lX). The screenshot was not copied or saved.",
                (unsigned long)code);
+        StatusChanged();
     } else {
         LogDebug(L"capture exited, code %lu", (unsigned long)code);
     }
@@ -350,7 +390,6 @@ static bool StartSelf()
     return true;
 }
 
-// Restart = release everything, start a fresh daemon, exit.
 // Closes LiteStart and waits for it, so the next Lited starts a fresh one as its own child.
 static void CloseStart()
 {
@@ -360,9 +399,10 @@ static void CloseStart()
     if (p && menu) WaitForSingleObject(p, 3000);
 }
 
+// Restart = release everything, start a fresh daemon, exit.
 static void Restart()
 {
-    HotkeyDisarm(g.hwnd);   // before the wait: a blocked keyboard hook delays every key in the session
+    HotkeyDisarm(g.hwnd);
     CloseStart();
     TrayRemove(g.hwnd);
     CloseHandle(g.instanceMutex);   // the new instance must be able to take it
@@ -373,136 +413,233 @@ static void Restart()
     }
     DWORD err = GetLastError();
     g.instanceMutex = CreateMutexW(nullptr, FALSE, LITESNIP_DAEMON_MUTEX);
-    TrayAdd(g.hwnd);
+    TraySet(g.hwnd);
     ArmHotkey();
     EnsureStandby();
-    UpdateTray();
-    Notify(NIIF_ERROR, L"Restart failed (error %lu). LiteShell keeps running.", err);
     if (AppsStartEnabled()) AppsStartLaunch(L"");
+    StatusChanged();
+    Notify(NIIF_ERROR, LITE_PAGE_SYSTEM, L"LiteShell could not restart (error %lu). It keeps running.", err);
 }
 
-static bool HubPresent()
+// Nothing restarts Lited, so it does that itself. Not in its first minute: a crash at start would come back forever.
+static LONG WINAPI Crashed(EXCEPTION_POINTERS*)
 {
-    wchar_t exe[MAX_PATH];
+    if (GetTickCount64() - g.started > 60000) {
+        HotkeyDisarm(g.hwnd);
+        TrayRemove(g.hwnd);
+        CloseHandle(g.instanceMutex);
+        StartSelf();
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void HubExe(wchar_t (&exe)[MAX_PATH])
+{
     StringCchPrintfW(exe, _countof(exe), L"%s\\Hub\\LiteShell.exe", PathExeDir());
-    return GetFileAttributesW(exe) != INVALID_FILE_ATTRIBUTES;
 }
 
-// Brings an open Hub forward. Starting a second one would load all of WinUI only to do the same.
-static bool FocusHub()
+// The window of an open Hub, or null.
+static HWND FindHub()
 {
-    HWND w = FindWindowW(L"WinUIDesktopWin32WindowClass", L"LiteShell Hub");
-    if (!w) return false;
-    DWORD pid = 0, n = MAX_PATH;
-    GetWindowThreadProcessId(w, &pid);
-    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!p) return false;
-    wchar_t exe[MAX_PATH];
-    const bool known = QueryFullProcessImageNameW(p, 0, exe, &n) != FALSE;
-    CloseHandle(p);
-    const wchar_t* name = known ? wcsrchr(exe, L'\\') : nullptr;
-    if (!name || lstrcmpiW(name + 1, L"LiteShell.exe")) return false;
-    if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
-    return SetForegroundWindow(w) != FALSE;
+    wchar_t want[MAX_PATH], exe[MAX_PATH];
+    HubExe(want);
+    for (HWND w = nullptr; (w = FindWindowExW(nullptr, w, L"WinUIDesktopWin32WindowClass", nullptr)) != nullptr;) {
+        DWORD pid = 0, n = MAX_PATH;
+        GetWindowThreadProcessId(w, &pid);
+        HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!p) continue;
+        const bool ours = QueryFullProcessImageNameW(p, 0, exe, &n) && !lstrcmpiW(exe, want);
+        CloseHandle(p);
+        if (ours) return w;
+    }
+    return nullptr;
 }
 
-// page: null for Home, or an app id (litestart, litesnip, litebar)
-static void OpenHub(const wchar_t* page = nullptr)
+// Moves an open Hub to the page and brings it forward, else starts it there. page: a LiteHubPage or kAnyPage.
+static void OpenHub(int page)
 {
-    if (!page && FocusHub()) return;
+    static const wchar_t* const kNames[] = { L"home", L"appearance", L"start", L"taskbar", L"screenshots", L"system" };
+    if (page < kAnyPage || page >= (int)_countof(kNames)) page = LITE_PAGE_HOME;
+    if (HWND w = FindHub()) {
+        if (page != kAnyPage) PostMessageW(w, RegisterWindowMessageW(LITE_HUB_PAGE_MESSAGE), page, 0);
+        if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
+        SetForegroundWindow(w);
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (now - g.hubStarted < 2000 && page == g.hubPage) return;   // a double click, or Enter on the icon, which Windows reports twice
     wchar_t exe[MAX_PATH], cmd[MAX_PATH + 40];
-    StringCchPrintfW(exe, _countof(exe), L"%s\\Hub\\LiteShell.exe", PathExeDir());
-    StringCchPrintfW(cmd, _countof(cmd), page ? L"\"%s\" --page %s" : L"\"%s\"", exe, page);
+    HubExe(exe);
+    StringCchPrintfW(cmd, _countof(cmd), page == kAnyPage ? L"\"%s\"" : L"\"%s\" --page %s", exe, page == kAnyPage ? L"" : kNames[page]);
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi;
     if (!CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, 0, nullptr, PathExeDir(), &si, &pi)) {
-        Notify(NIIF_WARNING, L"Could not start LiteShell Hub (error %lu).", GetLastError());
+        Notify(NIIF_WARNING, LITE_PAGE_HOME, L"The LiteShell window could not open (error %lu).", GetLastError());
         return;
     }
+    g.hubStarted = now;
+    g.hubPage = page;
     AllowSetForegroundWindow(pi.dwProcessId);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+}
+
+// ---- LiteStart ----
+
+static void StopWatchingStartSettings()
+{
+    if (g.startSettings) FindCloseChangeNotification(g.startSettings);
+    g.startSettings = nullptr;
+}
+
+// LiteStart writes its own on/off switch once its admin prompt is answered. Waiting for that write tells the Hub at once.
+static void WatchStartSettings()
+{
+    wchar_t dir[MAX_PATH];
+    if (g.startSettings || !ExpandEnvironmentStringsW(L"%APPDATA%\\LiteStart", dir, MAX_PATH) || !PathEnsureDir(dir)) return;
+    g.startSettings = FindFirstChangeNotificationW(dir, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+    if (g.startSettings == INVALID_HANDLE_VALUE) g.startSettings = nullptr;
+}
+
+static void StartSettingsWritten()
+{
+    if (AppsStartEnabled()) StopWatchingStartSettings();
+    else if (!FindNextChangeNotification(g.startSettings)) StopWatchingStartSettings();
+    ApplyStartup();
+    StatusChanged();
 }
 
 // LiteStart turns the stock Start menu off and on itself (it asks for admin), so Lited only
 // starts it with -enable, or tells it to turn off and exit.
 static void SetStart(bool on)
 {
+    const bool running = AppsStartProcess() && WaitForSingleObject(AppsStartProcess(), 0) == WAIT_TIMEOUT;
+    g.startAgain = on && running && g.startStopping;
     if (on) {
-        if (!AppsStartLaunch(L"-enable")) Notify(NIIF_ERROR, L"Could not start LiteStart.");
-    } else if (!AppsStartCommand(1) && !AppsStartLaunch(L"-disable")) {
-        Notify(NIIF_ERROR, L"Could not start LiteStart to turn it off.");
+        if (running) return;
+        g.startCrashes = {};
+        g.startGaveUp = false;
+        const bool enabled = AppsStartEnabled();
+        if (!enabled) WatchStartSettings();
+        if (!AppsStartLaunch(enabled ? L"" : L"-enable")) {
+            StopWatchingStartSettings();
+            Notify(NIIF_ERROR, LITE_PAGE_SYSTEM, L"Start could not be turned on. Installing LiteShell again repairs it.");
+        }
+    } else {
+        g.startStopping = AppsStartCommand(LITESTART_CMD_OFF);
+        if (!g.startStopping && !AppsStartLaunch(L"-disable")) Notify(NIIF_ERROR, LITE_PAGE_START, L"Start could not be turned off.");
     }
 }
 
 static void SetTaskbar(bool on)
 {
     if (!AppsSetTaskbarEnabled(on)) {
-        Notify(NIIF_WARNING, L"Could not save the LiteBar setting.");
+        Notify(NIIF_WARNING, LITE_PAGE_TASKBAR, L"The taskbar setting could not be saved.");
         return;
     }
-    if (on) AppsTaskbarRun(L"--apply");
-    else Notify(NIIF_INFO, L"LiteBar is off. The taskbar keeps its look until Explorer restarts or you sign out.");
+    if (AppsInstalled(L"LiteBar")) AppsTaskbarRun(on ? L"--apply" : L"--off");   // --off gives Windows' look back
     ApplyStartup();
 }
 
-// The tray menu stays short: every setting and on/off switch lives in the Hub.
-static void OnTrayMenu()
+// A dragged slider in the Hub sends many: one run per 150 ms.
+static void ApplyTaskbarSoon()
 {
-    HMENU m = CreatePopupMenu();
-    if (!m) return;
-    AppendMenuW(m, MF_STRING | (HubPresent() ? 0 : MF_GRAYED), IDM_HUB, L"Open LiteShell &Hub");
-    AppendMenuW(m, MF_STRING | (g.settings.enabled ? 0 : MF_GRAYED), IDM_CAPTURE, L"Take s&creenshot");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, IDM_RESTART, L"&Restart");
-    AppendMenuW(m, MF_STRING, IDM_QUIT, L"E&xit");
-    switch (TrayShowMenu(g.hwnd, m, g.settings.theme)) {
-    case IDM_HUB: OpenHub(); break;
+    if (!g.applyPending) g.applyPending = SetTimer(g.hwnd, kTaskbarApplyTimer, 150, nullptr) != 0;
+}
+
+static DWORD ExplorerPid()
+{
+    DWORD pid = 0;
+    if (HWND bar = FindWindowW(L"Shell_TrayWnd", nullptr)) GetWindowThreadProcessId(bar, &pid);
+    return pid;
+}
+
+// The tray menu stays short: every setting and on/off switch lives in the Hub.
+static void OnTrayMenu(POINT at)
+{
+    wchar_t hub[MAX_PATH];
+    HubExe(hub);
+    const TrayItem items[] = {
+        { IDM_HUB, 0, L"&LiteShell", L"", GetFileAttributesW(hub) == INVALID_FILE_ATTRIBUTES },
+        { IDM_CAPTURE, 0xF406, L"Take &screenshot", g.hotkeyActive ? g.settings.hotkeyText : L"", !g.settings.enabled },
+        { 0, 0, L"", L"" },
+        { IDM_RESTART, 0xE72C, L"&Restart", L"" },
+        { IDM_QUIT, 0xE711, L"E&xit", L"" },
+    };
+    switch (TrayMenu(g.hwnd, items, _countof(items), at)) {
+    case IDM_HUB: OpenHub(kAnyPage); break;
     case IDM_CAPTURE: Trigger(); break;
     case IDM_RESTART: Restart(); return;
-    case IDM_QUIT: HotkeyDisarm(g.hwnd); CloseStart(); DestroyWindow(g.hwnd); return;
+    case IDM_QUIT: SendMessageW(g.hwnd, WM_CLOSE, 0, 0); return;
     }
     TrimWorkingSet();   // the menu pulls in some pages; give them back
 }
 
-// LiteStart crashed: start it again after 1, 2, then 3 seconds; after 3 crashes in a minute, stop.
 static void StartCrashed()
 {
-    const ULONGLONG now = GetTickCount64();
-    if (now - g.firstCrash > 60000) g.startCrashes = 0, g.firstCrash = now;
-    if (++g.startCrashes > 3) {
-        Notify(NIIF_ERROR, L"LiteStart keeps closing unexpectedly, so it was not started again. Choose Restart to try again.");
-        return;
+    const int wait = CrashDelay(&g.startCrashes, GetTickCount64());
+    if (wait >= 0) {
+        g.startGaveUp = false;
+        SetTimer(g.hwnd, kStartRetryTimer, wait, nullptr);
+    } else if (!g.startGaveUp) {   // said once; the Win key still starts it, and so does turning it on again
+        g.startGaveUp = true;
+        Notify(NIIF_ERROR, LITE_PAGE_START, L"Start keeps closing unexpectedly, so it stays closed for now. Select this message to turn it on again.");
     }
-    SetTimer(g.hwnd, kStartRetryTimer, 1000u * g.startCrashes, nullptr);
+}
+
+static void StartExited()
+{
+    const bool crashed = AppsStartExited(), again = g.startAgain;
+    g.startStopping = g.startAgain = false;
+    StopWatchingStartSettings();
+    ApplyStartup();
+    if (again) SetStart(true);
+    else if (crashed && AppsStartEnabled()) StartCrashed();
+    StatusChanged();
 }
 
 // ---- commands from Toolkit ----
 
-static LRESULT HandleCommand(WPARAM cmd)
+static LRESULT DoCommand(WPARAM cmd, LPARAM arg)
 {
     LogDebug(L"command %u", (unsigned)cmd);
+    // These start programs. The answer is always 1, so the sender gets it before that.
+    if (cmd >= LITED_CMD_START_ON && cmd <= LITED_CMD_APPEARANCE) ReplyMessage(1);
     switch (cmd) {
     case LITESNIP_CMD_RELOAD: LoadAndApply(); return 1;
     case LITESNIP_CMD_ENABLE: SetEnabled(true); return 1;
     case LITESNIP_CMD_DISABLE: SetEnabled(false); return 1;
     case LITESNIP_CMD_GET_STATUS: return Status();
     case LITESNIP_CMD_QUIT: PostMessageW(g.hwnd, WM_CLOSE, 0, 0); return 1;
-    case LITED_CMD_START_ON: if (!AppsStartEnabled()) SetStart(true); return 1;
+    case LITED_CMD_START_ON: SetStart(true); return 1;
     case LITED_CMD_START_OFF: if (AppsStartEnabled()) SetStart(false); return 1;
-    case LITED_CMD_START_SETTINGS: return AppsStartCommand(2) ? 1 : 0;
+    case LITED_CMD_START_SETTINGS: OpenHub(LITE_PAGE_START); return 1;
     case LITED_CMD_TASKBAR_ON: SetTaskbar(true); return 1;
     case LITED_CMD_TASKBAR_OFF: SetTaskbar(false); return 1;
-    case LITED_CMD_TASKBAR_APPLY:   // a held spin button in the Hub sends many: one run per 150 ms
-        if (!g.applyPending) g.applyPending = SetTimer(g.hwnd, kTaskbarApplyTimer, 150, nullptr) != 0;
+    case LITED_CMD_TASKBAR_APPLY: ApplyTaskbarSoon(); return 1;
+    case LITED_CMD_OPEN_HUB: OpenHub((int)arg); return 1;
+    case LITED_CMD_APPEARANCE:   // Lited's menu reads it each time it opens
+        AppsStartCommand(LITESTART_CMD_RELOAD);
+        TraySet(g.hwnd);
+        ApplyTaskbarSoon();
         return 1;
+    case LITED_CMD_START_RELOAD: return AppsStartCommand(LITESTART_CMD_RELOAD);
+    case LITED_CMD_START_RESET_USED: return AppsStartCommand(LITESTART_CMD_RESET_USED);
+    case LITED_CMD_WATCH: g.watcher = IsWindow((HWND)arg) ? (HWND)arg : nullptr; return 1;
     case LITESNIP_CMD_GET_VERSION:
         return (LITESNIP_VERSION_MAJOR << 16) | (LITESNIP_VERSION_MINOR << 8) | LITESNIP_VERSION_PATCH;
     case LITESNIP_CMD_INTERNAL_ALREADY_RUNNING:
-        Notify(NIIF_INFO, L"LiteShell is already running. Press %s to take a screenshot.", g.settings.hotkeyText);
+        Notify(NIIF_INFO, LITE_PAGE_HOME, L"LiteShell is already running. Its icon is next to the clock.");
         return 1;
     default: return 0;   // includes the reserved CAPTURE
     }
+}
+
+static LRESULT HandleCommand(WPARAM cmd, LPARAM arg)
+{
+    const LRESULT result = DoCommand(cmd, arg);
+    if (cmd != LITESNIP_CMD_GET_STATUS) StatusChanged();
+    return result;
 }
 
 // Error text from LiteSnip.exe. The payload is copied and terminated before use.
@@ -514,7 +651,7 @@ static LRESULT OnNotify(const COPYDATASTRUCT* cd)
     n.text[255] = 0;
     DWORD flags = n.level == LITESNIP_NOTIFY_ERROR ? NIIF_ERROR
                 : n.level == LITESNIP_NOTIFY_WARNING ? NIIF_WARNING : NIIF_INFO;
-    Notify(flags, L"%s", n.text);
+    Notify(flags, LITE_PAGE_SCREENSHOTS, L"%s", n.text);
     return 1;
 }
 
@@ -522,23 +659,36 @@ static LRESULT OnNotify(const COPYDATASTRUCT* cd)
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (msg == g.commandMsg && msg) return HandleCommand(wp);
-    if (msg == g.taskbarCreatedMsg && msg) {   // Explorer restarted: the icon and the taskbar's look are gone
-        TrayAdd(hwnd);
-        UpdateTray();
-        if (AppsTaskbarEnabled()) AppsTaskbarRun(L"--apply");   // LiteStart hooks the new explorer itself
-        LogDebug(L"TaskbarCreated: tray icon added again");
+    if (msg == g.commandMsg && msg) return HandleCommand(wp, lp);
+    if (msg == g.taskbarCreatedMsg && msg) {   // Explorer restarted, or only the display scale changed
+        TraySet(hwnd);
+        RearmSnipKey();
+        const DWORD explorer = ExplorerPid();
+        if (explorer != g.explorer && AppsTaskbarEnabled()) AppsTaskbarRun(L"--apply");   // LiteStart hooks the new explorer itself
+        g.explorer = explorer;
+        StatusChanged();
         return 0;
     }
-    if (msg == g.openStartMsg && msg) {   // the Win key found no LiteStart menu
-        if (AppsStartEnabled()) AppsStartLaunch(L"-hooked -show");
+    if (msg == g.openStartMsg && msg) {   // the Win key found no LiteStart menu, or one that hangs
+        if (AppsStartEnabled()) {
+            AppsStartEndHung();
+            AppsStartLaunch(L"-hooked -show");
+            StatusChanged();
+        }
         return 0;
     }
+    if (msg == g.snipMsg && msg) {
+        if (wp) Trigger();
+        else RearmSnipKey(), StatusChanged();
+        return 0;
+    }
+    if (LiteLookChanged(msg, wp, lp) || msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) TraySet(hwnd);
     switch (msg) {
     case WM_TIMER:
         if (wp == kStartRetryTimer) {
             KillTimer(hwnd, kStartRetryTimer);
             if (AppsStartEnabled()) AppsStartLaunch(L"");
+            StatusChanged();
         } else if (wp == kTaskbarApplyTimer) {
             KillTimer(hwnd, kTaskbarApplyTimer);
             g.applyPending = false;
@@ -552,18 +702,32 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         Trigger();
         return 0;
     case WM_LITESNIP_TRAY:
-        if (LOWORD(lp) == WM_LBUTTONUP) OpenHub();   // left click: the Hub; right click: the short menu
-        else if (LOWORD(lp) == WM_RBUTTONUP) OnTrayMenu();
+        switch (LOWORD(lp)) {
+        case NIN_SELECT: case NIN_KEYSELECT: OpenHub(kAnyPage); break;
+        case WM_CONTEXTMENU: OnTrayMenu({ GET_X_LPARAM(wp), GET_Y_LPARAM(wp) }); break;
+        case NIN_BALLOONUSERCLICK:
+            if (g.startGaveUp && g.notifyPage == LITE_PAGE_START) SetStart(true), StatusChanged();
+            else OpenHub(g.notifyPage);
+            break;
+        }
         return 0;
+    case WM_MEASUREITEM:
+        TrayMeasureItem((MEASUREITEMSTRUCT*)lp);
+        return TRUE;
+    case WM_DRAWITEM:
+        TrayDrawItem((const DRAWITEMSTRUCT*)lp);
+        return TRUE;
     case WM_COPYDATA: {
         const COPYDATASTRUCT* cd = (const COPYDATASTRUCT*)lp;
         if (cd->dwData == LITESNIP_CMD_INTERNAL_NOTIFY) return OnNotify(cd);
-        return HandleCommand((WPARAM)cd->dwData);
+        return HandleCommand((WPARAM)cd->dwData, 0);
     }
-    case WM_SETTINGCHANGE:
-        if (!lp || lstrcmpiW((LPCWSTR)lp, L"ImmersiveColorSet") == 0) TrayRefreshTheme(hwnd);
-        return 0;
-    case WM_CLOSE:
+    case WM_POWERBROADCAST:   // Windows can drop a keyboard hook that was slow while the PC woke up
+        if (wp == PBT_APMRESUMEAUTOMATIC) RearmSnipKey();
+        return TRUE;
+    case WM_CLOSE:   // every way to quit ends here
+        HotkeyDisarm(hwnd);
+        CloseStart();
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -629,6 +793,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     g.commandMsg = RegisterWindowMessageW(LITESNIP_COMMAND_MESSAGE);
     g.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
     g.openStartMsg = RegisterWindowMessageW(LITED_OPEN_START_MESSAGE);
+    g.snipMsg = RegisterWindowMessageW(LITED_SNIP_MESSAGE);
+    g.started = GetTickCount64();
+    SetUnhandledExceptionFilter(Crashed);
 
     WNDCLASSW wc = {};
     wc.lpfnWndProc = WndProc;
@@ -643,33 +810,35 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
         return 1;
     }
 
-    TrayAdd(g.hwnd);
+    TraySet(g.hwnd);
     // First run for this user: the apps chosen in setup start out on (AppsSeedDefaults, defaults.ini).
     const bool firstShot = GetFileAttributesW(PathSettingsFile()) == INVALID_FILE_ATTRIBUTES;
     AppsSeedDefaults();
     LoadAndApply();
     bool shotDefault;
     if (firstShot && AppsDefault(L"litesnip", &shotDefault) && !shotDefault && g.settings.enabled) SetEnabled(false);
-    if (AppsStartEnabled() && !AppsStartLaunch(L"")) Notify(NIIF_ERROR, L"Could not start LiteStart.");
+    if (AppsStartEnabled() && !AppsStartLaunch(L"")) Notify(NIIF_ERROR, LITE_PAGE_SYSTEM, L"Start could not open. Installing LiteShell again repairs it.");
     if (AppsTaskbarEnabled()) AppsTaskbarRun(L"--apply");
+    g.explorer = ExplorerPid();
+    StatusChanged();
     TrimWorkingSet();
 
     // Messages, plus LiteStart and the capture process while they run. Idle, this blocks with no CPU.
     MSG m;
     bool done = false;
     while (!done) {
-        HANDLE wait[2];
+        HANDLE wait[3];
         DWORD n = 0;
         const HANDLE start = AppsStartProcess();
         if (start) wait[n++] = start;
         if (g.capture) wait[n++] = g.capture;
+        if (g.startSettings) wait[n++] = g.startSettings;
         DWORD r = MsgWaitForMultipleObjectsEx(n, wait, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (r < WAIT_OBJECT_0 + n) {
-            if (wait[r - WAIT_OBJECT_0] == start) {
-                if (AppsStartExited() && AppsStartEnabled()) StartCrashed();
-            } else {
-                CaptureExited();
-            }
+            const HANDLE signaled = wait[r - WAIT_OBJECT_0];
+            if (signaled == start) StartExited();
+            else if (signaled == g.capture) CaptureExited();
+            else StartSettingsWritten();
             continue;
         }
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {

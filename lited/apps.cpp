@@ -93,7 +93,7 @@ bool AppsStartLaunch(const wchar_t* args)
     if (HWND menu = FindWindowW(L"LiteStart.Menu", nullptr)) {   // already running: watch that one
         DWORD pid = 0;
         GetWindowThreadProcessId(menu, &pid);
-        g_start = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        g_start = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
         LogDebug(L"LiteStart already running, pid %lu, adopted", pid);
         return g_start != nullptr;
     }
@@ -118,10 +118,21 @@ bool AppsStartExited()
     return crashed;
 }
 
-bool AppsStartCommand(WPARAM cmd)
+bool AppsStartCommand(LiteStartCommand cmd)
 {
     HWND menu = FindWindowW(L"LiteStart.Menu", nullptr);
-    return menu && PostMessageW(menu, RegisterWindowMessageW(L"LiteStart.Command"), cmd, 0);
+    return menu && PostMessageW(menu, RegisterWindowMessageW(LITESTART_COMMAND_MESSAGE), cmd, 0);
+}
+
+void AppsStartEndHung()
+{
+    HWND menu = FindWindowW(L"LiteStart.Menu", nullptr);
+    if (!g_start || !menu || !IsHungAppWindow(menu)) return;
+    DWORD_PTR r;
+    if (SendMessageTimeoutW(menu, WM_NULL, 0, 0, SMTO_NORMAL, 1000, &r)) return;   // it was only busy
+    LogError(L"LiteStart does not answer, ending it");
+    TerminateProcess(g_start, 1);
+    WaitForSingleObject(g_start, 2000);
 }
 
 bool AppsTaskbarRun(const wchar_t* args)

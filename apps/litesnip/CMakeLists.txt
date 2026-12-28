@@ -65,7 +65,8 @@ target_include_directories(Lited PRIVATE res ${LITED_DIR})
 # changed icon or default settings file rebuilds the exe.
 set_source_files_properties(${LITED_DIR}/lited.rc PROPERTIES OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/res/LiteShell.ico;${CMAKE_CURRENT_SOURCE_DIR}/res/LiteShell-tray-dark.ico;${CMAKE_CURRENT_SOURCE_DIR}/res/LiteShell-tray-light.ico;${CMAKE_CURRENT_SOURCE_DIR}/res/settings.default.ini")
-target_link_libraries(Lited PRIVATE litesnip_common user32)
+target_link_libraries(Lited PRIVATE litesnip_common user32 gdi32 dwmapi shcore)
+add_executable(lited_tests ${LITED_DIR}/tests/lited_test.cpp)
 
 # Capture core: grab, crop, encode, clipboard, file names. No UI, so other tools can reuse it.
 add_library(litesnip_core STATIC
@@ -122,3 +123,4 @@ target_compile_definitions(litesnip_tests PRIVATE LITESNIP_SOURCE_DIR=L"${CMAKE_
 
 enable_testing()
 add_test(NAME unit COMMAND litesnip_tests)
+add_test(NAME lited COMMAND lited_tests)

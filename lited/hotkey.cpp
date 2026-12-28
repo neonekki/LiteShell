@@ -1,14 +1,16 @@
 #include "hotkey.h"
 
 // Marks key events LiteSnip injects itself, so the hook lets them through untouched.
-static const ULONG_PTR kInjectTag = 0x5049434F;   // "LITESHELL"
+static const ULONG_PTR kInjectTag = 0x4C495445;   // "LITE"
 // Unassigned virtual key. Pressing it between Win down and Win up stops Windows from
 // treating the Win release as a lone tap (which opens Start), and the same for Alt (menu bar).
 static const WORD kDummyVk = 0xE8;
 
 static HHOOK g_hook;
+static HANDLE g_thread;     // runs the hook; null when there is none
+static DWORD g_threadId, g_hookError;
 static HWND g_target;
-static bool g_registered;
+static bool g_registered, g_inExplorer;
 static UINT g_mods, g_vk;
 
 static bool g_swallowing;   // the trigger key went down inside the combo; swallow until it goes up
@@ -75,31 +77,73 @@ static LRESULT CALLBACK HookProc(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(g_hook, code, wp, lp);
 }
 
+// Windows holds back every key on the PC until this thread has looked at it, so it does nothing else.
+static DWORD WINAPI HookThread(void* ready)
+{
+    MSG m;
+    PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE);   // makes the queue that HotkeyDisarm posts to
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, HookProc, GetModuleHandleW(nullptr), 0);
+    g_hookError = g_hook ? 0 : GetLastError();
+    SetEvent((HANDLE)ready);
+    if (!g_hook) return 0;
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) {}
+    UnhookWindowsHookEx(g_hook);
+    g_hook = nullptr;
+    return 0;
+}
+
+static bool StartHook()
+{
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_swallowing = g_comboUsed = false;
+    g_hookError = 0;
+    if (ready) g_thread = CreateThread(nullptr, 64 * 1024, HookThread, ready, STACK_SIZE_PARAM_IS_A_RESERVATION, &g_threadId);
+    if (!g_thread) g_hookError = GetLastError();
+    else WaitForSingleObject(ready, INFINITE);
+    if (ready) CloseHandle(ready);
+    if (!g_hookError) return true;
+    if (g_thread) CloseHandle(g_thread);
+    g_thread = nullptr;
+    return false;
+}
+
 HotkeyArmResult HotkeyArm(HWND hwnd, const HotkeySpec* spec, bool takeover, DWORD* win32Error)
 {
     HotkeyDisarm(hwnd);
     *win32Error = 0;
+    if (RegisterHotKey(hwnd, LITESNIP_HOTKEY_ID, spec->mods | MOD_NOREPEAT, spec->vk)) {
+        g_registered = true;
+        return ARM_OK;
+    }
+    *win32Error = GetLastError();
+    if (!takeover) return ARM_TAKEN;
+    HWND bar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (bar && GetPropW(bar, LITEHOOK_SNIP_PROPERTY) && SetPropW(hwnd, LITED_SNIP_PROPERTY, (HANDLE)1)) {
+        g_inExplorer = true;
+        return ARM_OK;
+    }
     g_target = hwnd;
     g_mods = spec->mods;
     g_vk = spec->vk;
-    if (takeover) {
-        g_swallowing = g_comboUsed = false;
-        g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, HookProc, GetModuleHandleW(nullptr), 0);
-        if (!g_hook) { *win32Error = GetLastError(); return ARM_HOOK_FAILED; }
-        return ARM_OK;
-    }
-    if (!RegisterHotKey(hwnd, LITESNIP_HOTKEY_ID, spec->mods | MOD_NOREPEAT, spec->vk)) {
-        *win32Error = GetLastError();
-        return ARM_TAKEN;
-    }
-    g_registered = true;
-    return ARM_OK;
+    if (StartHook()) return ARM_OK;
+    *win32Error = g_hookError;
+    return ARM_HOOK_FAILED;
 }
 
 void HotkeyDisarm(HWND hwnd)
 {
-    if (g_hook) { UnhookWindowsHookEx(g_hook); g_hook = nullptr; }
-    if (g_registered) { UnregisterHotKey(hwnd, LITESNIP_HOTKEY_ID); g_registered = false; }
+    if (g_registered) UnregisterHotKey(hwnd, LITESNIP_HOTKEY_ID);
+    if (g_inExplorer) RemovePropW(hwnd, LITED_SNIP_PROPERTY);
+    if (g_thread) {
+        PostThreadMessageW(g_threadId, WM_QUIT, 0, 0);
+        WaitForSingleObject(g_thread, 1000);
+        CloseHandle(g_thread);
+        g_thread = nullptr;
+    }
+    g_registered = g_inExplorer = false;
 }
 
-bool HotkeyIsHooked() { return g_hook != nullptr; }
+bool HotkeyTakenOver() { return g_inExplorer || g_thread; }
+
+const wchar_t* HotkeyHow() { return g_registered ? L"RegisterHotKey" : g_inExplorer ? L"through LiteHook.dll" : L"keyboard hook"; }
