@@ -12,6 +12,7 @@ constexpr float kShadowRoom = 40;  // the shadow ends inside it: 8 down, and 2.7
 constexpr float kEdge = 12;        // between the panel and the screen's or the taskbar's edge
 
 static struct {
+  wuc::ContainerVisual body{nullptr};
   wuc::RectangleClip clip{nullptr};
   wuc::SpriteVisual shadow{nullptr}, material{nullptr};
   wuc::ShapeVisual border{nullptr};
@@ -152,16 +153,16 @@ void BuildPanel() {
   g.slide.Children().InsertAtTop(v.shadow);
 
   const float rad = PanelRadius();
-  auto body = Layer(g.slide);
+  v.body = Layer(g.slide);
   v.clip = g.comp.CreateRectangleClip();
   v.clip.TopLeftRadius({rad, rad}), v.clip.TopRightRadius({rad, rad});
   v.clip.BottomLeftRadius({rad, rad}), v.clip.BottomRightRadius({rad, rad});
-  body.Clip(v.clip);
+  v.body.Clip(v.clip);
   v.material = g.comp.CreateSpriteVisual();
   v.material.Brush(MaterialBrush());
-  body.Children().InsertAtTop(v.material);
-  g.back = Layer(body);
-  g.panel = Layer(body);
+  v.body.Children().InsertAtTop(v.material);
+  g.back = Layer(v.body);
+  g.panel = Layer(v.body);
   for (auto& page : g.pages) page = Layer(g.panel);
 
   v.border = g.comp.CreateShapeVisual();
@@ -196,7 +197,7 @@ void SizePanel(float w, float h, bool slide) {
     to(v.material, L"Size", float2{W, H});
     to(v.border, L"Size", float2{W, H});
     to(v.edge, L"Size", float2{W - v.px, H - v.px});
-    for (auto const& layer : {g.slide, g.back, g.panel, g.front, g.pages[0], g.pages[1]})
+    for (auto const& layer : {g.slide, v.body, g.back, g.panel, g.front, g.pages[0], g.pages[1]})
       if (layer) layer.Size({W, H});
   }, [slide, grows] {
     if (slide && !grows && g.shown) Fit();

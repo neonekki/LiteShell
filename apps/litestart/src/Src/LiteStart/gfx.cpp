@@ -306,7 +306,8 @@ Bitmap IconOf(IWICImagingFactory* wic, IShellItem* item, int px) {
     hbm = nullptr;
   }
   com_ptr<IWICBitmap> wb;
-  HRESULT hr = wic->CreateBitmapFromHBITMAP(hbm, nullptr, WICBitmapUsePremultipliedAlpha, wb.put());
+  // IShellItemImageFactory returns straight-alpha 32bpp DIBs; WICBitmapUseAlpha lets ToPbgra premultiply edges cleanly.
+  HRESULT hr = wic->CreateBitmapFromHBITMAP(hbm, nullptr, WICBitmapUseAlpha, wb.put());
   DeleteObject(hbm);
   return SUCCEEDED(hr) ? ToPbgra(wic, wb.get()) : nullptr;
 }
