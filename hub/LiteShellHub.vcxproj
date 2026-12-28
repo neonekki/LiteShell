@@ -33,7 +33,6 @@
     <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>
     <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
     <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
-    <WholeProgramOptimization Condition="'$(Configuration)'=='Release'">true</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
     <UseWinUI>true</UseWinUI>
     <WindowsPackageType>None</WindowsPackageType>
@@ -59,12 +58,19 @@
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
-      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;_UNICODE;UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>DISABLE_XAML_GENERATED_MAIN;WIN32_LEAN_AND_MEAN;NOMINMAX;_UNICODE;UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <ProcessorNumber>3</ProcessorNumber>
+      <!-- The hybrid CRT, as Microsoft's self-contained apps use it: the C++ runtime is in the exe, the C runtime is Windows'.
+           So no VC++ runtime DLLs ship beside the Hub. -->
+      <RuntimeLibrary Condition="'$(Configuration)'=='Release'">MultiThreaded</RuntimeLibrary>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>version.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>shell32.lib;comctl32.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <IgnoreSpecificDefaultLibraries Condition="'$(Configuration)'=='Release'">libucrt.lib;%(IgnoreSpecificDefaultLibraries)</IgnoreSpecificDefaultLibraries>
+      <AdditionalOptions Condition="'$(Configuration)'=='Release'">/DEFAULTLIB:ucrt.lib %(AdditionalOptions)</AdditionalOptions>
     </Link>
     <Manifest>
       <EnableDpiAwareness>PerMonitorV2</EnableDpiAwareness>
@@ -86,9 +92,16 @@
   <ItemGroup>
     <ClInclude Include="pch.h" />
     <ClInclude Include="App.xaml.h" />
+    <ClInclude Include="Cards.h" />
     <ClInclude Include="ExplorerService.h" />
+    <ClInclude Include="Look.h" />
     <ClInclude Include="MainWindow.xaml.h" />
+    <ClInclude Include="Page.h" />
+    <ClInclude Include="Preview.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="Search.h" />
+    <ClInclude Include="Suite.h" />
+    <ClInclude Include="Updater.h" />
   </ItemGroup>
 
   <ItemGroup>
@@ -96,8 +109,18 @@
       <PrecompiledHeader>Create</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="App.xaml.cpp" />
+    <ClCompile Include="Cards.cpp" />
     <ClCompile Include="ExplorerService.cpp" />
+    <ClCompile Include="Look.cpp" />
     <ClCompile Include="MainWindow.xaml.cpp" />
+    <ClCompile Include="Page.cpp" />
+    <ClCompile Include="Pages.cpp" />
+    <ClCompile Include="Preview.cpp" />
+    <ClCompile Include="Search.cpp" />
+    <ClCompile Include="Setting.cpp" />
+    <ClCompile Include="Suite.cpp" />
+    <ClCompile Include="SystemPage.cpp" />
+    <ClCompile Include="Updater.cpp" />
     <ClCompile Include="..\libs\litelib\ini.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -153,7 +176,7 @@
       <XamlRuntime>$(DefaultXamlRuntime)</XamlRuntime>
       <SubType>Designer</SubType>
     </Page>
-    <Page Include="Resources\DesignTokens.xaml">
+    <Page Include="Resources\Styles.xaml">
       <Generator>MSBuild:Compile</Generator>
       <XamlRuntime>$(DefaultXamlRuntime)</XamlRuntime>
       <SubType>Designer</SubType>
@@ -161,14 +184,4 @@
   </ItemGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
-
-  <!-- App-local VC++ runtime. The Hub links the dynamic CRT; shipping those DLLs beside it
-       is what lets the release folder start on a machine without the redistributable installed. -->
-  <Target Name="_CopyVCRuntime" AfterTargets="Build">
-    <ItemGroup>
-      <_VCRuntimeDll Include="$(VC_CppRuntimeFilesPath_x64)\Microsoft.VC*.CRT\*.dll" />
-    </ItemGroup>
-    <Error Condition="'@(_VCRuntimeDll)' == ''" Text="No VC++ runtime DLLs in $(VC_CppRuntimeFilesPath_x64). The Hub would not start on a PC without the redistributable." />
-    <Copy SourceFiles="@(_VCRuntimeDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
-  </Target>
 </Project>

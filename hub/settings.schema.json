@@ -1,0 +1,20 @@
+{
+  "id": "liteshell",
+  "name": "Appearance",
+  "description": "The look of Start, the taskbar, screenshots and this window.",
+  "file": "%APPDATA%\\LiteShell\\settings.ini",
+  "groups": [
+    { "title": "Theme", "items": [
+      { "section": "appearance", "key": "theme", "type": "tiles", "label": "Theme", "default": "windows",
+        "choices": [["windows", "Follow Windows"], ["oled", "OLED black"]] }
+    ]},
+    { "title": "Color and motion", "items": [
+      { "section": "appearance", "key": "accent", "type": "color", "label": "Accent color", "glyph": "E790", "description": "Made a little lighter or darker where text would be hard to read", "default": "windows", "auto": ["windows", "Windows accent"] },
+      { "section": "appearance", "key": "animations", "type": "bool", "label": "Animations", "glyph": "E805", "description": "Always off when Windows' animation effects are off", "default": "true" }
+    ]},
+    { "title": "Materials", "items": [
+      { "section": "hub", "key": "material", "type": "choice", "label": "This window", "glyph": "E737", "default": "mica",
+        "choices": [["mica", "Mica"], ["mica_alt", "Mica Alt"], ["acrylic", "Acrylic"], ["solid", "Solid"]] }
+    ]}
+  ]
+}

@@ -5,6 +5,7 @@
 IDR_SCHEMA_LITESTART RCDATA "..\\apps\\litestart\\settings.schema.json"
 IDR_SCHEMA_LITESNIP RCDATA "..\\apps\\litesnip\\settings.schema.json"
 IDR_SCHEMA_LITEBAR RCDATA "..\\apps\\litebar\\settings.schema.json"
+IDR_SCHEMA_LITESHELL RCDATA "settings.schema.json"
 
 #include <winver.h>
 #include "..\\installer\\version.h"

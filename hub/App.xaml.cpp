@@ -13,71 +13,79 @@
 using namespace winrt;
 using namespace Microsoft::UI::Xaml;
 
-std::wstring g_startPage = L"home";   // --page <app id>, from Lited's tray menu
-
-static void LogLine(const char* text)
-{
-    wchar_t path[MAX_PATH] = {};
-    if (!GetTempPathW(MAX_PATH, path) || wcscat_s(path, L"LiteShellHub.log") != 0) return;
-    HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    WriteFile(f, text, (DWORD)strlen(text), &written, nullptr);
-    CloseHandle(f);
-}
+int g_startPage = -1;   // LiteHubPage from --page, or -1 for the page of last time
 
 // Names the module and offset of a native crash, which XAML's UnhandledException never sees.
 static LONG WINAPI LogCrash(EXCEPTION_POINTERS* p)
 {
     const void* at = p->ExceptionRecord->ExceptionAddress;
     HMODULE module = nullptr;
-    char name[MAX_PATH] = "?";
+    wchar_t name[MAX_PATH] = L"?", text[400];
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            static_cast<LPCWSTR>(at), &module))
-        GetModuleFileNameA(module, name, MAX_PATH);
-    char buf[600];
-    sprintf_s(buf, "crash code=0x%08lX in %s +0x%zX\r\n", p->ExceptionRecord->ExceptionCode, name,
-              size_t(static_cast<const char*>(at) - reinterpret_cast<const char*>(module)));
-    LogLine(buf);
+        GetModuleFileNameW(module, name, MAX_PATH);
+    swprintf_s(text, L"crash code=0x%08lX in %s +0x%zX", p->ExceptionRecord->ExceptionCode, name,
+               size_t(static_cast<const char*>(at) - reinterpret_cast<const char*>(module)));
+    Log(text);
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// --page takes a LiteHubPage as its number or its name.
+static int PageFrom(const wchar_t* text)
+{
+    static const wchar_t* const kNames[] = { L"home", L"appearance", L"start", L"taskbar", L"screenshots", L"system" };
+    for (int i = 0; i < int(std::size(kNames)); ++i)
+        if (!_wcsicmp(text, kNames[i]) || (text[0] == L'0' + i && !text[1])) return i;
+    return -1;
+}
+
+// The window of the Hub that already runs, with the page to show. It may still be starting.
+static void HandOver()
+{
+    HWND w = nullptr;
+    for (int i = 0; i < 20 && !(w = FindWindowW(L"WinUIDesktopWin32WindowClass", L"LiteShell Hub")); ++i) Sleep(100);
+    if (!w) return;
+    if (g_startPage >= 0) PostMessageW(w, RegisterWindowMessageW(LITE_HUB_PAGE_MESSAGE), WPARAM(g_startPage), 0);
+    if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+    SetForegroundWindow(w);
+}
+
+// The generated entry point would load all of XAML before a second start notices the first.
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
+{
+    LiteSetAppId();   // one Task Manager group with the other LiteShell processes
+    SetUnhandledExceptionFilter(LogCrash);
+    int argc = 0;
+    if (wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        for (int i = 1; i + 1 < argc; ++i)
+            if (!_wcsicmp(argv[i], L"--page")) g_startPage = PageFrom(argv[i + 1]);
+        LocalFree(argv);
+    }
+    CreateMutexW(nullptr, FALSE, L"Local\\LiteShellHub");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HandOver();
+        return 0;
+    }
+    init_apartment(apartment_type::single_threaded);
+    Application::Start([](auto&&) { make<LiteShellHub::implementation::App>(); });
+    return 0;
 }
 
 namespace winrt::LiteShellHub::implementation
 {
     App::App()
     {
-        LiteSetAppId();   // one Task Manager group with the other LiteShell processes
-        SetUnhandledExceptionFilter(LogCrash);
         // An error in an event handler is logged and the Hub stays open.
-        UnhandledException([](IInspectable const&, UnhandledExceptionEventArgs const& e)
-        {
-            char buf[600];
-            if (sprintf_s(buf, "unhandled hr=0x%08X %ls\r\n", (unsigned)e.Exception().value, e.Message().c_str()) > 0)
-                LogLine(buf);
+        UnhandledException([](IInspectable const&, UnhandledExceptionEventArgs const& e) {
+            wchar_t text[600];
+            swprintf_s(text, L"unhandled hr=0x%08X %.500s", unsigned(e.Exception().value), e.Message().c_str());
+            Log(text);
             e.Handled(true);
         });
     }
 
     void App::OnLaunched(LaunchActivatedEventArgs const&)
     {
-        // One Hub: a second start brings the first one forward.
-        // shortcut: the second start's --page is dropped; pass it over if the tray menu needs it
-        CreateMutexW(nullptr, FALSE, L"Local\\LiteShellHub");
-        if (GetLastError() == ERROR_ALREADY_EXISTS) {
-            if (HWND w = FindWindowW(L"WinUIDesktopWin32WindowClass", L"LiteShell Hub")) {
-                ShowWindow(w, SW_RESTORE);
-                SetForegroundWindow(w);
-            }
-            Exit();
-            return;
-        }
-        int argc = 0;
-        if (wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
-            for (int i = 1; i + 1 < argc; ++i)
-                if (_wcsicmp(argv[i], L"--page") == 0) g_startPage = argv[i + 1];
-            LocalFree(argv);
-        }
         window = make<MainWindow>();
         window.Activate();
     }

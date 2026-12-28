@@ -1,0 +1,308 @@
+#include "pch.h"
+#include "Suite.h"
+
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <shlobj.h>
+
+using namespace winrt;
+namespace json = Windows::Data::Json;
+
+const HubApp kSuite = { L"liteshell", IDR_SCHEMA_LITESHELL, L"LiteShell.exe", 0, 0, 0, LITE_PAGE_APPEARANCE };
+const HubApp kStart = { L"litestart", IDR_SCHEMA_LITESTART, L"LiteStart\\LiteShell.exe", LITED_CMD_START_ON, LITED_CMD_START_OFF,
+                        LITED_STATUS_START_ENABLED, LITE_PAGE_START };
+const HubApp kTaskbar = { L"litebar", IDR_SCHEMA_LITEBAR, L"LiteBar\\LiteShell.exe", LITED_CMD_TASKBAR_ON, LITED_CMD_TASKBAR_OFF,
+                          LITED_STATUS_TASKBAR_ENABLED, LITE_PAGE_TASKBAR };
+const HubApp kScreenshots = { L"litesnip", IDR_SCHEMA_LITESNIP, L"LiteSnip\\LiteShell.exe", LITESNIP_CMD_ENABLE, LITESNIP_CMD_DISABLE,
+                              LITESNIP_STATUS_ENABLED, LITE_PAGE_SCREENSHOTS };
+
+// The Hub sits in <install>\Hub with its Windows App SDK files; the apps sit in <install>.
+std::wstring InstallDir()
+{
+    wchar_t p[MAX_PATH];
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    *wcsrchr(p, L'\\') = 0;
+    *wcsrchr(p, L'\\') = 0;
+    return p;
+}
+
+std::wstring ExpandPath(std::wstring const& path)
+{
+    std::wstring in = path;
+    static constexpr std::wstring_view kPictures = L"%PICTURES%";
+    if (_wcsnicmp(in.c_str(), kPictures.data(), kPictures.size()) == 0) {
+        PWSTR pictures = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &pictures))) in = pictures + in.substr(kPictures.size());
+        CoTaskMemFree(pictures);
+    }
+    wchar_t out[2048];
+    const DWORD n = ExpandEnvironmentStringsW(in.c_str(), out, _countof(out));
+    return n && n <= _countof(out) ? out : in;
+}
+
+std::wstring LogFile()
+{
+    wchar_t path[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, path);
+    return std::wstring(path) + L"LiteShellHub.log";
+}
+
+void Log(std::wstring const& text)
+{
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t stamp[32];
+    swprintf_s(stamp, L"%04u-%02u-%02u %02u:%02u:%02u.%03u ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    const std::string line = to_string(stamp + text + L"\r\n");
+    HANDLE f = CreateFileW(LogFile().c_str(), GENERIC_READ | FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(f, &size) && size.QuadPart > 256 * 1024) {   // start over instead of growing forever
+        CloseHandle(f);
+        f = CreateFileW(LogFile().c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return;
+    }
+    DWORD written = 0;
+    WriteFile(f, line.data(), DWORD(line.size()), &written, nullptr);
+    CloseHandle(f);
+}
+
+// ---- settings
+
+json::JsonObject Schema(HubApp const& app)
+{
+    static std::map<int, json::JsonObject> parsed;   // UI thread only
+    if (auto it = parsed.find(app.schema); it != parsed.end()) return it->second;
+    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(app.schema), MAKEINTRESOURCEW(10) /* RT_RCDATA */);
+    const char* data = static_cast<const char*>(LockResource(LoadResource(nullptr, r)));
+    return parsed.emplace(app.schema, json::JsonObject::Parse(to_hstring(std::string_view(data, SizeofResource(nullptr, r))))).first->second;
+}
+
+json::JsonObject SchemaItem(HubApp const& app, std::wstring const& section, std::wstring const& key)
+{
+    for (auto const& g : Schema(app).GetNamedArray(L"groups"))
+        for (auto const& i : g.GetObject().GetNamedArray(L"items"))
+            if (i.GetObject().GetNamedString(L"section") == section && i.GetObject().GetNamedString(L"key") == key) return i.GetObject();
+    return nullptr;
+}
+
+std::wstring SettingsFile(HubApp const& app)
+{
+    return ExpandPath(Schema(app).GetNamedString(L"file").c_str());
+}
+
+bool Installed(HubApp const& app)
+{
+    return GetFileAttributesW((InstallDir() + L"\\" + app.exe).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Lited knows best. Without it, the file is read as the apps read it: with no value only LiteSnip is on.
+bool AppOn(HubApp const& app, SuiteStatus const& status)
+{
+    if (!Installed(app)) return false;
+    if (status.lited) return (status.lited & app.flag) != 0;
+    return Settings(app).Bool(L"general", L"enabled", &app == &kScreenshots);
+}
+
+struct Change {
+    HubApp const* app;
+    std::wstring section, key, value;
+    std::function<void()> failed;
+    bool At(HubApp const& a, std::wstring const& s, std::wstring const& k) const { return app == &a && section == s && key == k; }
+};
+using Batch = std::vector<Change>;
+
+// Both on the UI thread only. A batch stays in g_writing until its file is written, so a page opened meanwhile shows the new values.
+static Batch g_waiting;
+static std::vector<std::shared_ptr<Batch>> g_writing;
+static Microsoft::UI::Dispatching::DispatcherQueueTimer g_saveTimer{ nullptr };
+
+Settings::Settings(HubApp const& app) : m_app(app)
+{
+    IniInit(&m_doc);
+    const IniLoadResult r = IniLoadFile(&m_doc, SettingsFile(app).c_str());
+    readable = r == INI_OK || r == INI_MISSING;
+}
+
+Settings::~Settings() { IniFree(&m_doc); }
+
+std::wstring Settings::Get(std::wstring const& section, std::wstring const& key, std::wstring const& fallback) const
+{
+    for (auto const& c : g_waiting)
+        if (c.At(m_app, section, key)) return c.value;
+    for (auto b = g_writing.rbegin(); b != g_writing.rend(); ++b)
+        for (auto const& c : **b)
+            if (c.At(m_app, section, key)) return c.value;
+    wchar_t v[2048];   // LiteStart reads its [search] lists up to 2047; a shorter buffer cut them and saved them cut
+    return IniGet(&m_doc, section.c_str(), key.c_str(), v, _countof(v)) ? v : fallback;
+}
+
+std::wstring Settings::Get(json::JsonObject const& item) const
+{
+    return Get(item.GetNamedString(L"section").c_str(), item.GetNamedString(L"key").c_str(), item.GetNamedString(L"default").c_str());
+}
+
+bool Settings::Bool(std::wstring const& section, std::wstring const& key, bool fallback) const
+{
+    const std::wstring v = Get(section, key, fallback ? L"true" : L"false");
+    return !_wcsicmp(v.c_str(), L"true") || (fallback && _wcsicmp(v.c_str(), L"false") != 0);
+}
+
+// On the worker. True when every change of this app is in its file.
+static bool WriteFile(HubApp const& app, std::wstring const& file, Batch const& batch)
+{
+    IniDoc doc;
+    IniInit(&doc);
+    const IniLoadResult r = IniLoadFile(&doc, file.c_str());
+    bool ok = r == INI_OK || r == INI_MISSING;
+    bool appearance = false, hotkey = false;
+    for (auto const& c : batch) {
+        if (c.app != &app) continue;
+        ok = ok && IniSet(&doc, c.section.c_str(), c.key.c_str(), c.value.c_str());
+        appearance |= c.section == L"appearance";
+        hotkey |= c.section == L"hotkey" || c.section == L"general";
+    }
+    if (ok) {
+        CreateDirectoryW(file.substr(0, file.rfind(L'\\')).c_str(), nullptr);
+        ok = IniSaveFile(&doc, file.c_str());
+    }
+    IniFree(&doc);
+    if (!ok) {
+        Log(L"could not save " + file);
+        return false;
+    }
+    if (&app == &kSuite && appearance) Lited(LITED_CMD_APPEARANCE);
+    if (&app == &kStart) Lited(LITED_CMD_START_RELOAD);
+    if (&app == &kTaskbar) Lited(LITED_CMD_TASKBAR_APPLY);
+    if (&app == &kScreenshots && hotkey) Lited(LITESNIP_CMD_RELOAD);   // a capture reads the rest itself
+    return true;
+}
+
+static void Flush()
+{
+    if (g_waiting.empty()) return;
+    auto batch = std::make_shared<Batch>(std::move(g_waiting));
+    g_waiting.clear();
+    g_writing.push_back(batch);
+    std::vector<std::pair<HubApp const*, std::wstring>> files;   // the paths come from the schema, which is the UI thread's
+    for (auto const* app : { &kSuite, &kStart, &kTaskbar, &kScreenshots })
+        if (std::any_of(batch->begin(), batch->end(), [app](Change const& c) { return c.app == app; })) files.emplace_back(app, SettingsFile(*app));
+    OnWorker([batch, files] {
+        std::vector<HubApp const*> failed;
+        for (auto const& [app, file] : files)
+            if (!WriteFile(*app, file, *batch)) failed.push_back(app);
+        OnUi([batch, failed] {
+            std::erase(g_writing, batch);
+            if (std::any_of(batch->begin(), batch->end(), [](Change const& c) { return c.app == &kSuite; })) SuiteSaved();
+            for (auto const& c : *batch)
+                if (c.failed && std::find(failed.begin(), failed.end(), c.app) != failed.end()) c.failed();
+        });
+    });
+}
+
+void Save(HubApp const& app, std::wstring const& section, std::wstring const& key, std::wstring const& value, std::function<void()> failed)
+{
+    std::erase_if(g_waiting, [&](Change const& c) { return c.At(app, section, key); });
+    g_waiting.push_back({ &app, section, key, value, std::move(failed) });
+    g_saveTimer.Start();   // again from zero: a dragged slider is one write
+}
+
+// ---- the worker
+
+static std::mutex g_lock;
+static std::condition_variable g_wake;
+static std::deque<std::function<void()>> g_jobs;
+static bool g_stop = false;
+static std::thread g_worker;
+static Microsoft::UI::Dispatching::DispatcherQueue g_ui{ nullptr };
+
+static void WorkerRun()
+{
+    std::unique_lock lock(g_lock);
+    for (;;) {
+        g_wake.wait(lock, [] { return g_stop || !g_jobs.empty(); });
+        if (g_jobs.empty()) return;
+        auto job = std::move(g_jobs.front());
+        g_jobs.pop_front();
+        lock.unlock();
+        job();
+        job = nullptr;
+        lock.lock();
+    }
+}
+
+void WorkerStart()
+{
+    g_ui = Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+    g_saveTimer = g_ui.CreateTimer();
+    g_saveTimer.Interval(std::chrono::milliseconds(150));
+    g_saveTimer.IsRepeating(false);
+    g_saveTimer.Tick([](auto&&, auto&&) { Flush(); });
+    g_worker = std::thread(WorkerRun);
+}
+
+void WorkerStop()
+{
+    g_saveTimer.Stop();
+    Flush();
+    {
+        std::lock_guard lock(g_lock);
+        g_stop = true;
+    }
+    g_wake.notify_one();
+    g_worker.join();
+}
+
+void OnWorker(std::function<void()> job)
+{
+    {
+        std::lock_guard lock(g_lock);
+        g_jobs.push_back(std::move(job));
+    }
+    g_wake.notify_one();
+}
+
+void OnUi(std::function<void()> job)
+{
+    g_ui.TryEnqueue([job = std::move(job)] {
+        if (!g_stop) job();
+    });
+}
+
+// ---- Lited
+
+static HWND LitedWindow() { return FindWindowW(LITESNIP_DAEMON_WINDOW_CLASS, nullptr); }
+
+LRESULT Lited(WPARAM command, LPARAM value)
+{
+    static const UINT message = RegisterWindowMessageW(LITESNIP_COMMAND_MESSAGE);
+    HWND h = LitedWindow();
+    DWORD_PTR r = 0;
+    return h && SendMessageTimeoutW(h, message, command, value, SMTO_ABORTIFHUNG, 3000, &r) ? LRESULT(r) : 0;
+}
+
+bool StartLited()
+{
+    if (LitedWindow()) return true;
+    const std::wstring dir = InstallDir(), exe = dir + L"\\LiteShell.exe";
+    std::wstring cmd = L"\"" + exe + L"\"";
+    STARTUPINFOW si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) return false;
+    WaitForInputIdle(pi.hProcess, 5000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return LitedWindow() != nullptr;
+}
+
+SuiteStatus ReadStatus(HWND watcher)
+{
+    SuiteStatus s;
+    Lited(LITED_CMD_WATCH, reinterpret_cast<LPARAM>(watcher));
+    s.lited = Lited(LITESNIP_CMD_GET_STATUS);
+    if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) s.bar = int(reinterpret_cast<INT_PTR>(GetPropW(tray, LITEBAR_STATE_PROPERTY)));
+    return s;
+}
