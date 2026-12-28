@@ -1,347 +1,293 @@
-// TaskbarLite.exe - LiteBar's engine. Lited runs it (--apply --lited) when LiteBar is turned on,
-// at login and after Explorer restarts; it applies the look from %APPDATA%\LiteBar\settings.ini
-// and exits. The LiteShell Hub edits that file.
+// TaskbarLite.exe: LiteBar's engine, installed as LiteBar\LiteShell.exe. Lited runs it; it does its work and exits.
 //
-// Windows 11 draws the taskbar in XAML, so two things are needed:
+//   --apply    make the taskbar look like %APPDATA%\LiteBar\settings.ini says (also without any switch)
+//   --off      put Windows' look back and take the DLL out of explorer
+//   --probe    log what TaskbarLiteTap.dll sees in explorer, change nothing, leave again
+//   --lited    who is asking; accepted, not needed
 //
-//  1) Window level: SetWindowCompositionAttribute -> transparent accent, so the taskbar window
-//     itself is per-pixel transparent (without it the cleared XAML area can paint opaque), plus
-//     DWMWA_BORDER_COLOR = none for the 1px frame border when the separator line is removed.
-//  2) XAML level: TaskbarLiteTap.dll (next to this exe) is loaded into explorer with a
-//     WH_CALLWNDPROC hook; from inside explorer it attaches to XAML diagnostics and styles the
-//     taskbar and the hover-preview background. See TaskbarLiteTap.cpp.
+// The look itself is drawn by TaskbarLiteTap.dll inside explorer. This program loads it there with a message hook. When it
+// is already there, it only gets a message.
 //
-// The only resident code is the event-driven TAP inside explorer: no timer, no polling, no extra process.
+// Crash guard: the record of a run (explorer's process) stays in the registry for 15 seconds. When that explorer crashes
+// meanwhile, LiteBar turns itself off, so a look that breaks explorer cannot do it twice.
 //
-// Writes a short log to %TEMP%\TaskbarLite.log so a failure can be diagnosed.
-
+// Exit codes: 0 done, 2 an older DLL is in explorer until it restarts, 3 failed, 4 explorer crashed.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <aclapi.h>
-#include <dwmapi.h>
-#include <sddl.h>
-#include <shellapi.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
+#include <tlhelp32.h>
 #include <wchar.h>
-
 #include "settings_ini.h"
+#include "tap.h"
 
-#ifndef DWMWA_BORDER_COLOR
-#define DWMWA_BORDER_COLOR 34
+#define LOG(...) LogLine(LOG_FILE, __VA_ARGS__)
+static const wchar_t kDll[] = L"TaskbarLiteTap.dll";
+
+// ---- talking to the user, through Lited's tray icon
+
+static void Notify(const wchar_t* text)
+{
+    LOG(L"told the user: %s", text);
+    LiteSnipNotify n = { LITESNIP_NOTIFY_WARNING };
+    lstrcpynW(n.text, text, _countof(n.text));
+    COPYDATASTRUCT cd = { LITESNIP_CMD_INTERNAL_NOTIFY, sizeof n, &n };
+    DWORD_PTR r;
+#ifdef LITEBAR_TEST
+    const HWND lited = FindWindowW(TAP_NAME(L"Lited"), nullptr);
+#else
+    const HWND lited = FindWindowW(LITESNIP_DAEMON_WINDOW_CLASS, nullptr);
 #endif
-#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
-#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
-#endif
-static const DWORD kColorNone = 0xFFFFFFFE;   // DWMWA_COLOR_NONE
-static const wchar_t* kReadyEventName = L"Local\\TaskbarLiteTapReady";
-static const WPARAM kTapPing = 0x54424C54;    // must match kTapPing in TaskbarLiteTap.cpp
-
-// Hover-preview backgrounds (shared with TaskbarLiteTap.cpp through settings.ini).
-enum
-{
-    kPreviewClear = 0,     // see-through
-    kPreviewGray = 1,      // Windows' own grey, left untouched
-    kPreviewColor = 2      // solid colour painted on the flyout background border
-};
-
-// Run modes.
-enum
-{
-    kModeLite = 0,         // apply, inject, exit
-    kModeFull = 1          // stay in the notification area
-};
-
-struct ACCENT_POLICY { int State; int Flags; unsigned Color; int Anim; };
-struct WCAD          { int Attr; void* Data; ULONG Size; };
-typedef BOOL (WINAPI* PFN_SWCA)(HWND, WCAD*);
-
-static void Log(const char* fmt, ...)
-{
-    char buf[400];
-    va_list a;
-    va_start(a, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, a);
-    va_end(a);
-
-    wchar_t path[MAX_PATH];
-    if (!GetTempPathW(MAX_PATH, path)) return;
-    if (wcscat_s(path, MAX_PATH, L"TaskbarLite.log") != 0) return;
-    HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
-    DWORD w;
-    WriteFile(f, buf, (DWORD)lstrlenA(buf), &w, nullptr);
-    WriteFile(f, "\r\n", 2, &w, nullptr);
-    CloseHandle(f);
+    if (lited) SendMessageTimeoutW(lited, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 5000, &r);
 }
 
-// --- settings (%APPDATA%\LiteBar\settings.ini, see settings_ini.h) ---------------------------
-static IniDoc g_ini;              // the file while ReadConfig runs
+// ---- the crash guard
 
-struct Config
-{
-    DWORD taskbarColor = 0x000000;
-    DWORD taskbarOpacity = 0;          // percent; 0 = fully clear
-    bool  removeSeparator = true;
-    DWORD previewMode = kPreviewGray;
-    DWORD previewColor = 0x000000;
-    DWORD previewOpacity = 100;
-    DWORD backgroundMode = kModeLite;
-    DWORD menuMode = 0;                // 0 = Windows default, 1 = colour
-    DWORD menuColor = 0x000000;
-    DWORD menuOpacity = 100;
+struct Record {
+    DWORD pid;
+    FILETIME started;
 };
+static const wchar_t kGuardKey[] = L"Software\\" TAP_NAME(L"Guard");   // volatile: gone after a sign-out, like the explorer it names
 
-static bool ReadDword(const wchar_t* name, DWORD* out) { return IniReadDword(&g_ini, name, out); }
+static bool SameRecord(const Record& a, const Record& b) { return a.pid == b.pid && !CompareFileTime(&a.started, &b.started); }
 
-static Config ReadConfigValues();
+static Record RecordOf(HANDLE process)
+{
+    Record r = { GetProcessId(process) };
+    FILETIME x, y, z;
+    GetProcessTimes(process, &r.started, &x, &y, &z);
+    return r;
+}
 
-static Config ReadConfig()
+static void WriteRecord(const Record* r)
+{
+    HKEY key;
+    if (!r) RegDeleteKeyW(HKEY_CURRENT_USER, kGuardKey);
+    else if (RegCreateKeyExW(HKEY_CURRENT_USER, kGuardKey, 0, nullptr, REG_OPTION_VOLATILE, KEY_WRITE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExW(key, L"explorer", 0, REG_BINARY, (const BYTE*)r, sizeof *r);
+        RegCloseKey(key);
+    }
+}
+
+static bool ReadRecord(Record* r)
+{
+    DWORD size = sizeof *r;
+    return RegGetValueW(HKEY_CURRENT_USER, kGuardKey, L"explorer", RRF_RT_REG_BINARY, nullptr, r, &size) == ERROR_SUCCESS && size == sizeof *r;
+}
+
+static void TurnOff()
 {
     wchar_t path[MAX_PATH];
-    IniInit(&g_ini);
-    if (SettingsFile(path, MAX_PATH)) IniLoadFile(&g_ini, path);   // missing or unreadable: defaults
-    Config c = ReadConfigValues();
-    IniFree(&g_ini);
-    return c;
-}
-
-static Config ReadConfigValues()
-{
-    Config c;
-    ReadDword(L"PreviewMode", &c.previewMode);
-
-    DWORD v = 0;
-    if (ReadDword(L"TaskbarColor", &v)) c.taskbarColor = v & 0xFFFFFF;
-    if (ReadDword(L"TaskbarOpacity", &v)) c.taskbarOpacity = v > 100 ? 100 : v;
-    if (ReadDword(L"RemoveSeparator", &v)) c.removeSeparator = v != 0;
-    if (ReadDword(L"PreviewColor", &v)) c.previewColor = v & 0xFFFFFF;
-    if (ReadDword(L"PreviewOpacity", &v)) c.previewOpacity = v > 100 ? 100 : v;
-    if (ReadDword(L"BackgroundMode", &v)) c.backgroundMode = v ? kModeFull : kModeLite;
-    if (ReadDword(L"MenuMode", &v)) c.menuMode = v == 1 ? 1 : 0;
-    if (ReadDword(L"MenuColor", &v)) c.menuColor = v & 0xFFFFFF;
-    if (ReadDword(L"MenuOpacity", &v)) c.menuOpacity = v > 100 ? 100 : v;
-
-    // Old versions only knew Clear and Default; unknown values map to Windows' grey.
-    if (c.previewMode != kPreviewClear && c.previewMode != kPreviewColor)
-        c.previewMode = kPreviewGray;
-    return c;
-}
-
-static bool WriteConfig(const Config& c)
-{
-    wchar_t dir[MAX_PATH], path[MAX_PATH];
-    if (!SettingsFolder(dir, MAX_PATH) || !SettingsFile(path, MAX_PATH)) return false;
-    CreateDirectoryW(dir, nullptr);
-
-    // Load the file as it is, so comments and keys a person added survive the write.
     IniDoc d;
     IniInit(&d);
-    const IniLoadResult loaded = IniLoadFile(&d, path);
-    if (loaded == INI_MISSING) IniLoadText(&d, kIniTemplate);
-    else if (loaded != INI_OK) { IniFree(&d); return false; }   // unreadable: never overwrite it
-
-    const DWORD sep = c.removeSeparator ? 1u : 0u;
-    const DWORD mode = c.previewMode == kPreviewClear || c.previewMode == kPreviewColor
-                           ? c.previewMode : kPreviewGray;
-    const DWORD bg = c.backgroundMode == kModeFull ? 1u : 0u;
-    bool ok = true;
-    ok = IniWriteDword(&d, L"TaskbarColor", c.taskbarColor) && ok;
-    ok = IniWriteDword(&d, L"TaskbarOpacity", c.taskbarOpacity) && ok;
-    ok = IniWriteDword(&d, L"RemoveSeparator", sep) && ok;
-    ok = IniWriteDword(&d, L"PreviewMode", mode) && ok;
-    ok = IniWriteDword(&d, L"PreviewColor", c.previewColor) && ok;
-    ok = IniWriteDword(&d, L"PreviewOpacity", c.previewOpacity) && ok;
-    ok = IniWriteDword(&d, L"BackgroundMode", bg) && ok;
-    ok = IniWriteDword(&d, L"MenuMode", c.menuMode) && ok;
-    ok = IniWriteDword(&d, L"MenuColor", c.menuColor) && ok;
-    ok = IniWriteDword(&d, L"MenuOpacity", c.menuOpacity) && ok;
-    ok = ok && IniSaveFile(&d, path);
+    if (BarSettingsFile(path, MAX_PATH) && IniLoadFile(&d, path) == INI_OK && IniSetBool(&d, L"general", L"enabled", false)) IniSaveFile(&d, path);
     IniFree(&d);
-    return ok;
+    WriteRecord(nullptr);
+    LOG(L"explorer crashed within 15 seconds of an apply: LiteBar is off");
+    for (int i = 0; i < 60 && !FindWindowW(TRAY_CLASS, nullptr); i++) Sleep(500);   // the message needs a taskbar to come from
+    Sleep(2000);
+    Notify(L"Explorer closed right after LiteBar changed the taskbar, so LiteBar is off. You can turn it on again in the LiteShell Hub.");
 }
 
-// --- taskbar ------------------------------------------------------------------------------------
-// Collect the main taskbar plus every secondary (multi-monitor) taskbar.
-static int CollectTaskbars(HWND* out, int max)
+// Waits until explorer has lived 15 seconds since the last apply. One process does this for all that ran meanwhile.
+static int Guard(HANDLE explorer)
 {
-    int n = 0;
-    HWND h = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (h && n < max) out[n++] = h;
-    h = nullptr;
-    while (n < max && (h = FindWindowExW(nullptr, h, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr)
-        out[n++] = h;
-    return n;
-}
-
-static void ApplyWindowLevel(HWND* bars, int count, bool removeSeparator)
-{
-    auto swca = (PFN_SWCA)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
-    if (!swca) Log("SetWindowCompositionAttribute missing");
-
-    for (int i = 0; i < count; i++)
-    {
-        if (swca)
-        {
-            ACCENT_POLICY ap = { 2 /*TRANSPARENTGRADIENT*/, 2, 0x00000000, 0 };
-            WCAD d = { 19 /*WCA_ACCENT_POLICY*/, &ap, sizeof(ap) };
-            if (!swca(bars[i], &d)) Log("SetWindowCompositionAttribute failed on %p", (void*)bars[i]);
+    const HANDLE one = CreateMutexW(nullptr, FALSE, L"Local\\" TAP_NAME(L"Guard"));
+    const HANDLE again = CreateEventW(nullptr, FALSE, FALSE, L"Local\\" TAP_NAME(L"GuardAgain"));
+    const HANDLE wait[] = { explorer, again };
+    for (;;) {
+        const DWORD got = WaitForSingleObject(one, 0);
+        if (got != WAIT_OBJECT_0 && got != WAIT_ABANDONED) {
+            SetEvent(again);
+            return 0;
         }
-        if (!removeSeparator) continue;      // keep the 1px window border as well
-
-        HRESULT hr = DwmSetWindowAttribute(bars[i], DWMWA_BORDER_COLOR, &kColorNone, sizeof(kColorNone));
-        if (FAILED(hr)) Log("DwmSetWindowAttribute border failed hr=0x%08X", (unsigned)hr);
+        DWORD r;
+        while ((r = WaitForMultipleObjects(2, wait, FALSE, 15000)) == WAIT_OBJECT_0 + 1) {}
+        DWORD code = 0;
+        // A crash ends with an NTSTATUS error. A restart from the Hub, Start or Task Manager ends with 0 or 1, PowerShell's with -1.
+        if (r == WAIT_OBJECT_0 && GetExitCodeProcess(explorer, &code) && code >= 0x80000000 && code != 0xFFFFFFFF) {
+            LOG(L"explorer ended with 0x%08X", code);
+            TurnOff();
+            ReleaseMutex(one);
+            return 4;
+        }
+        Record last;
+        const Record mine = RecordOf(explorer);
+        if (ReadRecord(&last) && SameRecord(last, mine)) WriteRecord(nullptr);
+        ReleaseMutex(one);
+        if (WaitForSingleObject(again, 0) != WAIT_OBJECT_0) return 0;   // an apply came in just now: go on for it
     }
 }
 
-// Loads the TAP once per process; the hook is installed again after every Explorer restart.
-static HMODULE g_tapMod = nullptr;
-
-// The taskbar's app menus (jump lists) live in ShellExperienceHost, an AppContainer process. It
-// can only load the TAP and read the settings when "ALL APPLICATION PACKAGES" may read them.
-static void GrantAppContainers(const wchar_t* object, SE_OBJECT_TYPE type, DWORD rights,
-                               DWORD inherit = NO_INHERITANCE)
+// True when an earlier apply was never confirmed and its explorer is gone: the guard was lost with it.
+static bool CrashedBefore()
 {
-    PSID sid = nullptr;
-    if (!ConvertStringSidToSidW(L"S-1-15-2-1", &sid)) return;
-
-    PACL oldDacl = nullptr, newDacl = nullptr;
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    DWORD rc = GetNamedSecurityInfoW(object, type, DACL_SECURITY_INFORMATION, nullptr, nullptr,
-                                     &oldDacl, nullptr, &sd);
-    if (rc == ERROR_SUCCESS)
-    {
-        EXPLICIT_ACCESSW ea = {};
-        ea.grfAccessPermissions = rights;
-        ea.grfAccessMode = GRANT_ACCESS;
-        ea.grfInheritance = inherit;
-        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-        ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
-        ea.Trustee.ptstrName = (LPWSTR)sid;
-        rc = SetEntriesInAclW(1, &ea, oldDacl, &newDacl);
-        if (rc == ERROR_SUCCESS)
-        {
-            rc = SetNamedSecurityInfoW((LPWSTR)object, type, DACL_SECURITY_INFORMATION, nullptr,
-                                       nullptr, newDacl, nullptr);
-            LocalFree(newDacl);
-        }
-        LocalFree(sd);
-    }
-    if (rc != ERROR_SUCCESS) Log("could not open %ls to app containers (%lu)", object, rc);
-    LocalFree(sid);
+    Record r;
+    if (!ReadRecord(&r)) return false;
+    const HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, r.pid);
+    const bool alive = p && WaitForSingleObject(p, 0) == WAIT_TIMEOUT && SameRecord(r, RecordOf(p));
+    if (p) CloseHandle(p);
+    if (alive) return false;
+    // A guard that still runs decides itself, from the exit code.
+    const HANDLE one = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\" TAP_NAME(L"Guard"));
+    if (one) CloseHandle(one);
+    return !one;
 }
 
-static bool LoadTap()
+// ---- the DLL in explorer
+
+// When the DLL was built, from its header in the memory of any process.
+static DWORD BuildMark(HANDLE process, const BYTE* module)
 {
-    if (g_tapMod) return true;
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS nt;
+    SIZE_T n;
+    if (!ReadProcessMemory(process, module, &dos, sizeof dos, &n) || dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    if (!ReadProcessMemory(process, module + dos.e_lfanew, &nt, sizeof nt, &n) || nt.Signature != IMAGE_NT_SIGNATURE) return 0;
+    return nt.FileHeader.TimeDateStamp;
+}
 
-    wchar_t dll[MAX_PATH];
-    DWORD n = GetModuleFileNameW(nullptr, dll, MAX_PATH);
-    if (!n || n >= MAX_PATH) { Log("GetModuleFileName failed"); return false; }
-    wchar_t* slash = wcsrchr(dll, L'\\');
-    if (!slash) return false;
-    slash[1] = 0;
-    if (wcscat_s(dll, MAX_PATH, L"TaskbarLiteTap.dll") != 0) return false;
+struct Loaded {
+    bool ours, other;   // this build, and any other build (NeonBar's DLL has the same file name)
+};
 
-    GrantAppContainers(dll, SE_FILE_OBJECT, GENERIC_READ | GENERIC_EXECUTE);
-    wchar_t cfgDir[MAX_PATH];   // settings.ini is replaced on every save, so the folder's grant is inherited
-    if (SettingsFolder(cfgDir, MAX_PATH) && (CreateDirectoryW(cfgDir, nullptr) || GetLastError() == ERROR_ALREADY_EXISTS))
-        GrantAppContainers(cfgDir, SE_FILE_OBJECT, GENERIC_READ, SUB_CONTAINERS_AND_OBJECTS_INHERIT);
+static Loaded FindDll(HANDLE explorer, DWORD mark)
+{
+    Loaded found = {};
+    HANDLE snap;
+    while ((snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetProcessId(explorer))) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_BAD_LENGTH) {}
+    if (snap == INVALID_HANDLE_VALUE) return { false, true };   // cannot tell: never risk a second copy
+    MODULEENTRY32W m = { sizeof m };
+    for (BOOL more = Module32FirstW(snap, &m); more; more = Module32NextW(snap, &m))
+        if (!lstrcmpiW(m.szModule, kDll)) (BuildMark(explorer, m.modBaseAddr) == mark ? found.ours : found.other) = true;
+    CloseHandle(snap);
+    return found;
+}
 
-    g_tapMod = LoadLibraryExW(dll, nullptr,
-                              LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-    if (!g_tapMod)
-    {
-        Log("LoadLibrary(TaskbarLiteTap.dll) failed (%lu)", GetLastError());
+static HWND TapWindow() { return FindWindowW(TAP_WINDOW_CLASS, nullptr); }
+
+// Asks the DLL to put everything back and leave. True once explorer let go of it.
+static bool Unload(HANDLE explorer, DWORD mark)
+{
+    if (const HWND w = TapWindow()) PostMessageW(w, TAP_UNLOAD, 0, 0);
+    for (int i = 0; i < 100; i++) {   // most often two rounds
+        const Loaded now = FindDll(explorer, mark);
+        if (!now.ours && !now.other) return true;
+        if (!TapWindow() && i > 20) return false;   // no window and still there: it is not going to leave
+        if (WaitForSingleObject(explorer, 50) == WAIT_OBJECT_0) return true;
+    }
+    return false;
+}
+
+// The DLL has to attach from inside explorer, on the taskbar's thread: a hook loads it there and a message starts it.
+static bool Inject(HMODULE dll, HWND tray, TapMode mode)
+{
+    const auto proc = (HOOKPROC)GetProcAddress(dll, "TapHookProc");
+    const HHOOK hook = proc ? SetWindowsHookExW(WH_CALLWNDPROC, proc, dll, GetWindowThreadProcessId(tray, nullptr)) : nullptr;
+    if (!hook) {
+        LOG(L"could not hook the taskbar (error %lu)", GetLastError());
         return false;
     }
-    if (!GetProcAddress(g_tapMod, "TapHookProc"))
-    {
-        Log("TapHookProc missing in TaskbarLiteTap.dll");
-        return false;
-    }
-    return true;
-}
-
-// Applies window-level transparency, then injects/refreshes the TAP. Safe to call repeatedly.
-static bool ApplyLook(const Config& cfg, bool waitForTaskbar)
-{
-    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
-    int waited = 0;
-    if (!tray && waitForTaskbar)
-    {
-        while (!(tray = FindWindowW(L"Shell_TrayWnd", nullptr)) && waited < 60)
-        {
-            Sleep(500);
-            waited++;
-        }
-        if (!tray) { Log("taskbar never appeared"); return false; }
-        Sleep(4000);   // fresh login: let the taskbar XAML finish loading
-    }
-    if (!tray) { Log("taskbar not found"); return false; }
-
-    HWND bars[16];
-    int barCount = CollectTaskbars(bars, 16);
-    Log("taskbars: %d", barCount);
-    ApplyWindowLevel(bars, barCount, cfg.removeSeparator);
-
-    if (!LoadTap()) return false;
-    auto hookProc = (HOOKPROC)GetProcAddress(g_tapMod, "TapHookProc");
-    if (!hookProc) return false;
-
-    HANDLE ready = CreateEventW(nullptr, FALSE /*auto-reset*/, FALSE, kReadyEventName);
-    if (!ready) { Log("CreateEvent failed (%lu)", GetLastError()); return false; }
-    while (WaitForSingleObject(ready, 0) == WAIT_OBJECT_0) {}   // drain a stale signal
-
-    DWORD pid = 0;
-    const DWORD tid = GetWindowThreadProcessId(tray, &pid);
-    Log("explorer pid %lu tid %lu", pid, tid);
-
-    HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, hookProc, g_tapMod, tid);
-    if (!hook)
-    {
-        Log("SetWindowsHookEx failed (%lu)", GetLastError());
-        CloseHandle(ready);
-        return false;
-    }
-
-    // A sent message makes explorer run the hook, which loads the DLL and attaches there. Each ping
-    // may attach anew (see TryStart), so they get further apart: 12 in about 28 seconds.
-    bool ok = false;
-    for (int i = 0; i < 12 && !ok; i++)
-    {
-        DWORD_PTR res = 0;
-        barCount = CollectTaskbars(bars, 16);   // a new explorer adds the other monitors' taskbars late
-        SendMessageTimeoutW(tray, WM_NULL, kTapPing, barCount, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &res);
-        if (WaitForSingleObject(ready, 700 + 300 * i) == WAIT_OBJECT_0) ok = true;
-    }
-
-    // The TAP pins the DLL in explorer; the hook has done its job either way.
+    DWORD_PTR r;
+    SendMessageTimeoutW(tray, WM_NULL, TAP_PING, mode, SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &r);
     UnhookWindowsHookEx(hook);
-    CloseHandle(ready);
-
-    // Re-apply the window level once more: attaching can make the shell touch its own accent.
-    ApplyWindowLevel(bars, barCount, cfg.removeSeparator);
-    Log(ok ? "tap attached" : "tap did NOT attach");
-    return ok;
+    return TapWindow() != nullptr;
 }
 
-static void ClearLog(void)
+// At sign-in the taskbar may not be there yet, or not have its XAML yet.
+static HWND WaitForTaskbar()
 {
-    wchar_t path[MAX_PATH];
-    if (!GetTempPathW(MAX_PATH, path)) return;
-    if (wcscat_s(path, MAX_PATH, L"TaskbarLite.log") != 0) return;
-    DeleteFileW(path);
+    HWND tray = nullptr;
+    for (int i = 0; i < 240; i++) {
+        tray = FindWindowW(TRAY_CLASS, nullptr);
+        if (tray && FindWindowExW(tray, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr)) return tray;
+        Sleep(250);
+    }
+    return tray;
 }
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
+static int Look(HMODULE dll, DWORD mark, HWND tray, HANDLE explorer)
 {
-    ClearLog();
-    Log("---- apply (pid %lu)", GetCurrentProcessId());
-    const Config cfg = ReadConfig();
-    const bool applied = ApplyLook(cfg, true);
-    Log("apply %s", applied ? "ok" : "failed");
-    return applied ? 0 : 3;
+    const HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, TAP_READY_EVENT);
+    if (!ready) return 3;
+    if (const HWND w = TapWindow()) {
+        PostMessageW(w, TAP_APPLY, 0, 0);
+        const bool done = WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0;
+        LOG(done ? L"applied again" : L"no answer from explorer");
+        return done ? 0 : 3;
+    }
+    for (int tries = 0; tries < 3; tries++) {
+        if (Inject(dll, tray, TAP_MODE_LOOK))
+            for (int i = 0; i < 50 && TapWindow(); i++)   // it leaves by itself when it cannot attach
+                if (WaitForSingleObject(ready, 100) == WAIT_OBJECT_0) {
+                    LOG(L"applied");
+                    return 0;
+                }
+        if (GetPropW(tray, LITEBAR_STATE_PROPERTY)) return 0;   // some of the taskbars are done; the DLL hears about the rest
+        LOG(L"try %d: the DLL did not find the taskbar", tries + 1);
+        if (!Unload(explorer, mark) || WaitForSingleObject(explorer, 0) == WAIT_OBJECT_0) break;
+    }
+    return 3;
+}
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR args, int)
+{
+    const bool off = wcsstr(args, L"--off") != nullptr, probe = wcsstr(args, L"--probe") != nullptr;
+    const HANDLE one = CreateMutexW(nullptr, FALSE, L"Local\\" TAP_NAME(L"Run"));
+    WaitForSingleObject(one, 90000);
+
+    wchar_t path[MAX_PATH + 32];
+    if (GetTempPathW(MAX_PATH, path)) DeleteFileW(lstrcatW(path, probe ? PROBE_FILE : LOG_FILE));
+    if (CrashedBefore()) {
+        TurnOff();
+        return 4;
+    }
+    const BarSettings s = BarSettingsLoad();
+    const bool wanted = probe || (!off && s.enabled && !s.WindowsLook());
+    const HWND tray = wanted ? WaitForTaskbar() : FindWindowW(TRAY_CLASS, nullptr);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(tray, &pid);
+    const HANDLE explorer = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
+    if (!explorer) {
+        LOG(L"no taskbar (error %lu)", GetLastError());
+        return wanted ? 3 : 0;
+    }
+
+    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    while (n && path[n - 1] != L'\\') n--;
+    lstrcpyW(path + n, kDll);
+    const HMODULE dll = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) LOG(L"could not load %s (error %lu)", path, GetLastError());
+    const DWORD mark = dll ? BuildMark(GetCurrentProcess(), (const BYTE*)dll) : 0;
+
+    // Another build is never mixed with this one: Windows would jump to this build's hook address in the other's code.
+    const Loaded there = FindDll(explorer, mark);
+    const bool clash = there.other || (there.ours && !TapWindow());
+    if (!wanted || clash || probe) {
+        const bool gone = Unload(explorer, mark);
+        if (!wanted) {
+            LOG(gone ? L"Windows' look is back" : L"an older DLL stays in explorer until it restarts");
+            RemovePropW(tray, LITEBAR_STATE_PROPERTY);
+            return gone ? 0 : 2;
+        }
+        if (!gone && FindDll(explorer, mark).other) {
+            LOG(L"an older DLL is in explorer: the new one starts after explorer restarts");
+            SetPropW(tray, LITEBAR_STATE_PROPERTY, (HANDLE)(INT_PTR)LITEBAR_STATE_NEEDS_RESTART);
+            return 2;
+        }
+    }
+    if (!dll) return 3;
+
+    const Record r = RecordOf(explorer);
+    WriteRecord(&r);
+    int result;
+    if (probe) {
+        result = Inject(dll, tray, TAP_MODE_PROBE) ? 0 : 3;
+        while (TapWindow() && WaitForSingleObject(explorer, 250) == WAIT_TIMEOUT) {}   // about 12 seconds
+    } else {
+        result = Look(dll, mark, tray, explorer);
+        if (result == 3 && WaitForSingleObject(explorer, 0) == WAIT_TIMEOUT)
+            Notify(L"LiteBar could not change the taskbar. Another taskbar tool, such as Windhawk or TranslucentTB, may be in the way.");
+    }
+    ReleaseMutex(one);
+    const int guard = Guard(explorer);
+    return guard ? guard : result;
 }
