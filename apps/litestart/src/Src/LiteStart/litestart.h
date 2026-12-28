@@ -95,6 +95,13 @@ enum class Power { Lock, SignOut, Sleep, Restart, ShutDown, Hibernate };
 void DoPower(Power p);
 bool PowerRestricted();  // group policy "Remove Shut Down, Restart, Sleep and Hibernate"
 bool CanHibernate();     // hibernation turned on (powercfg /hibernate on)
+struct PlaceItem {
+  std::wstring name, target;
+  wchar_t const* glyph = nullptr;
+  Bitmap icon;
+  bool sep = false;
+};
+std::vector<PlaceItem> LoadPlaces(int iconPx);
 std::wstring UserName();
 Bitmap UserPicture();
 
@@ -116,7 +123,7 @@ struct Result {
   wchar_t const* glyph = nullptr;
   bool confirm = false;        // ask before Run()
 };
-enum Chip { ChipAll, ChipApps, ChipFiles, ChipSettings };
+enum Chip { ChipAll, ChipApps, ChipFiles, ChipSettings, ChipCommands };
 // Calculator or path row, then matches by score, then files, then web. `files` come from FileSearch, `windows` from ListWindows.
 std::vector<Result> Search(std::wstring_view query, Chip chip, std::vector<Entry> const& apps, std::vector<Result> const& files,
                            std::vector<std::pair<std::wstring, uint64_t>> const& used = {},
@@ -134,7 +141,7 @@ std::vector<Entry> LoadTasks();
 void FileSearch(HWND hwnd, UINT msg, std::wstring query, unsigned gen, int iconPx, size_t maxResults = 6);
 std::vector<Result> LoadRecentFiles(size_t count, int iconPx);  // for the file view while nothing is typed; worker threads only
 // What Enter and the menu of a row do. Runs on a worker thread and posts msg, lParam = new Done, when it is done.
-enum class Act { Open, Admin, Location, Terminal, Recycle };  // Open: whatever the row's kind stands for, such as ending a process
+enum class Act { Open, Admin, Location, Terminal, Recycle, Uninstall, Close };  // Open: whatever the row's kind stands for, such as ending a process
 struct Done {
   Result r;
   Act act;

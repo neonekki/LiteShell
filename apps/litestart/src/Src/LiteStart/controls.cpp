@@ -1,6 +1,8 @@
 // Controls: highlights, lists with their scroll bar, tabs, buttons, the search box, and moving over them with mouse and keyboard.
 #include "ui.h"
 #include <cfloat>
+#include <dwmapi.h>
+#include <windows.ui.composition.interop.h>
 
 float3 Snap(float x, float y) { return {std::round(x * g.scale) / g.scale, std::round(y * g.scale) / g.scale, 0}; }
 
@@ -133,6 +135,7 @@ void List::Set(std::vector<Row> next, bool slide) {
   if (lit) g.over = newOver >= 0 ? Focus{this, newOver} : Focus{};
   scroll = std::clamp(scroll, 0.f, Most());
   SetNow(body, L"Offset", Snap(0, -scroll));
+  if (onScroll) onScroll(scroll);
   Ensure(scroll, scroll + ViewH(), slide);
   sel = -2;  // so Select moves the plate also when the number is the same
   Select(newSel, false);
@@ -151,6 +154,7 @@ void List::Scroll(float to, bool glide) {
   Ensure(std::min(was, scroll), std::max(was, scroll) + ViewH(), false);
   const float3 at = Snap(0, -scroll);
   glide ? Animate(body, L"Offset", std::nullopt, at, kEnter) : SetNow(body, L"Offset", at);
+  if (onScroll) onScroll(scroll);
   MoveThumb(glide);
 }
 
@@ -320,12 +324,14 @@ Hot& IconButton(wuc::ContainerVisual const& parent, D2D1_RECT_F r, wchar_t const
   return hot;
 }
 
-Hot& Button(wuc::ContainerVisual const& parent, D2D1_RECT_F r, std::wstring label, unsigned pages, int group, std::function<void()> act, bool accent) {
+Hot& Button(wuc::ContainerVisual const& parent, D2D1_RECT_F r, std::wstring label, unsigned pages, int group, std::function<void()> act, bool accent, bool critical) {
   const float w = r.right - r.left, h = r.bottom - r.top;
   Place(parent, Paint(w, h, [&](DC* dc) {
-          Fill(dc, {0, 0, w, h}, kRadius, accent ? Accent() : look.c.control);
-          Outline(dc, {0, 0, w, h}, kRadius, look.c.controlStroke);
-          Text(dc, label, Type::Body, {gap::s, 0, w - gap::s, h}, accent ? OnAccent() : look.c.text, Align::Center);
+          const unsigned bg = critical ? look.c.critical : accent ? Accent() : look.c.control;
+          const unsigned fg = critical ? 0xFFFFFFFFu : accent ? OnAccent() : look.c.text;
+          Fill(dc, {0, 0, w, h}, kRadius, bg);
+          Outline(dc, {0, 0, w, h}, kRadius, look.highContrast ? look.c.text : look.c.controlStroke);
+          Text(dc, label, Type::Body, {gap::s, 0, w - gap::s, h}, fg, Align::Center);
         }), r.left, r.top);
   return AddHot(r, std::move(label), pages, group, std::move(act));
 }
@@ -412,7 +418,21 @@ void BuildField(wuc::ContainerVisual const& parent, D2D1_RECT_F r, float radius,
   AddHot({r.left + 4, (r.top + r.bottom) / 2 - 16, r.left + 40, (r.top + r.bottom) / 2 + 16}, L"Back", kFind, 1, [] { SetView(View::Root); });
 }
 
-void DropControls() { s_field = {}, s_bar = s_drag = nullptr; }
+void ResizeField(D2D1_RECT_F r) {
+  if (!s_field.text) return;
+  const float oldW = s_field.r.right - s_field.r.left, newW = r.right - r.left, h = r.bottom - r.top;
+  s_field.r = r;
+  if (std::fabs(oldW - newW) > .5f) {
+    auto parent = s_field.text.Parent().as<wuc::ContainerVisual>();
+    Remove(s_field.text);
+    s_field.text = Paint(newW, h, [](DC*) {});
+    s_field.drawn.clear();
+    if (parent) Place(parent, s_field.text, r.left, r.top);
+    UpdateField();
+  }
+}
+
+void DropControls() { HideTooltip(), s_field = {}, s_bar = s_drag = nullptr; }
 
 static size_t Caret(DWORD a, DWORD b) { return g.selecting && b == g.selAnchor ? a : b; }  // the end of the selection the user is moving
 
@@ -488,12 +508,84 @@ void BuildFocus() {
   g.ringOut.v.Opacity(0), g.ringIn.v.Opacity(0);
 }
 
-bool Live(Hot const& h) {
-  if (g.menu.v) return size_t(&h - g.hots.data()) >= g.menu.first;
-  return !h.off && (h.pages >> Visible() & 1);
+// ---- lightweight Windows 11 tooltip in its own non-activating popup window
+
+static struct {
+  HWND hwnd{};
+  wuc::Desktop::DesktopWindowTarget target{nullptr};
+  std::wstring pendingText, shownText;
+  D2D1_RECT_F anchor{};
+} s_tip;
+
+void HideTooltip() {
+  KillTimer(g.hwnd, kTimerTip);
+  s_tip.pendingText.clear();
+  s_tip.shownText.clear();
+  if (s_tip.hwnd) ShowWindow(s_tip.hwnd, SW_HIDE);
 }
 
-bool Live(List const& l) { return !g.menu.v && l.page == Visible(); }
+static void ScheduleTooltip(Focus f) {
+  std::wstring tip;
+  D2D1_RECT_F r{};
+  if (f && !f.list && !g.ring && !MenuOpen() && size_t(f.i) < g.hots.size() && !g.hots[f.i].tooltip.empty()) {
+    tip = g.hots[f.i].tooltip;
+    r = g.hots[f.i].r;
+  }
+  if (tip.empty()) return HideTooltip();
+  if (tip == s_tip.shownText || tip == s_tip.pendingText) return;
+  HideTooltip();
+  s_tip.pendingText = std::move(tip);
+  s_tip.anchor = r;
+  UINT hoverMs = 400;
+  SystemParametersInfoW(SPI_GETMOUSEHOVERTIME, 0, &hoverMs, 0);
+  SetTimer(g.hwnd, kTimerTip, std::clamp<UINT>(hoverMs, 250, 900), nullptr);
+}
+
+void TooltipTimer() {
+  KillTimer(g.hwnd, kTimerTip);
+  if (s_tip.pendingText.empty() || !g.shown || MenuOpen() || !g.comp) return;
+  if (!s_tip.hwnd) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"LiteStart.Tooltip";
+    RegisterClassW(&wc);
+    s_tip.hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                                 wc.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, g.hwnd, nullptr, wc.hInstance, nullptr);
+    if (!s_tip.hwnd) return;
+    DWM_WINDOW_CORNER_PREFERENCE round = DWMWCP_ROUND;
+    DwmSetWindowAttribute(s_tip.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round, sizeof round);
+    namespace desktop = ABI::Windows::UI::Composition::Desktop;
+    g.comp.as<desktop::ICompositorDesktopInterop>()->CreateDesktopWindowTarget(
+        s_tip.hwnd, TRUE, reinterpret_cast<desktop::IDesktopWindowTarget**>(winrt::put_abi(s_tip.target)));
+  }
+  if (!s_tip.target) return;
+  s_tip.shownText = s_tip.pendingText;
+  const float tw = std::ceil(TextWidth(s_tip.shownText, Type::Caption)) + 16, th = std::round(28 * textScale);
+  auto root = g.comp.CreateContainerVisual();
+  root.Scale({g.scale, g.scale, 1});
+  root.Size({tw, th});
+  Place(root, Paint(tw, th, [tw, th, t = s_tip.shownText](DC* dc) {
+          Fill(dc, {0, 0, tw, th}, kRadius, 0xFF000000 | look.c.flyout.solid);
+          Outline(dc, {0, 0, tw, th}, kRadius, look.c.flyoutStroke);
+          Text(dc, t, Type::Caption, {8, 0, tw - 8, th}, look.c.text, Align::Center);
+        }), 0, 0);
+  s_tip.target.Root(root);
+  RECT win{};
+  GetWindowRect(g.hwnd, &win);
+  const int room = Room(), pw = std::lround(tw * g.scale), ph = std::lround(th * g.scale);
+  const int ax = win.left + room + std::lround((s_tip.anchor.left + s_tip.anchor.right) * .5f * g.scale) - pw / 2;
+  int ay = win.top + room + std::lround(s_tip.anchor.top * g.scale) - ph - std::lround(6 * g.scale);
+  if (ay < g.work.top + 4) ay = win.top + room + std::lround(s_tip.anchor.bottom * g.scale) + std::lround(6 * g.scale);
+  const int sx = std::clamp<int>(ax, g.work.left + 4, std::max<int>(g.work.left + 4, g.work.right - pw - 4));
+  SetWindowPos(s_tip.hwnd, HWND_TOPMOST, sx, ay, pw, ph, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+}
+
+bool Live(Hot const& h) {
+  return !h.off && !h.disabled && (h.pages >> Visible() & 1);
+}
+
+bool Live(List const& l) { return l.page == Visible() && (!l.clip || l.clip.IsVisible()); }
 
 Element const* Get(Focus f) {
   if (f.i < 0) return nullptr;
@@ -534,6 +626,7 @@ void SetOver(Focus f, bool ring) {
     else if (f) HoverOf(f).Show(g.hots[f.i].r, g.hots[f.i].radius);
   }
   SetRing(ring);
+  ScheduleTooltip(f);
 }
 
 void PressOver(bool down) {
@@ -570,7 +663,7 @@ void Context(bool keyboard) {  // right-click, the Menu key or Shift+F10
 }
 
 void Wheel(float notches) {
-  if (g.menu.v) return;
+  if (MenuOpen()) return;
   POINT p;
   GetCursorPos(&p);
   ScreenToClient(g.hwnd, &p);

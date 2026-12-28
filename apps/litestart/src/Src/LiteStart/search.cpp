@@ -657,25 +657,25 @@ std::vector<Result> Search(std::wstring_view query, Chip chip, std::vector<Entry
   };
   std::vector<Candidate> found;
   const bool all = chip == ChipAll;
-  if (all && commands && out.empty())  // below an app whose name starts with it: "calc" is Calculator, "git" is Git Bash
+  if ((all || chip == ChipCommands) && commands && out.empty())  // below an app whose name starts with it: "calc" is Calculator, "git" is Git Bash
     if (const Cmd c = IsCommand(q); c != Cmd::None) found.push_back({c == Cmd::Program || q.find(L' ') != q.npos ? 590 : 100, {Kind::Run, q, L"Run command", q}});
   size_t at = 0;
   auto score = [&](std::wstring_view name, int m) { return m == 0 ? name.size() == q.size() ? 1000 : 600 : m == 1 ? 450 : 250; };
   auto marked = [&](int m) { return m == 0 || m == 1 ? q.size() : 0; };  // several word starts have no single span to highlight
-  if ((all || parsed.prefix == Prefix::Settings) && commands) {
+  if ((all || chip == ChipCommands || parsed.prefix == Prefix::Settings) && (commands || chip == ChipCommands)) {
     for (auto& w : kPower) {
       const int m = PowerMatch(w, lq);
       if (m < 0 || (w.p != Power::Lock && w.p != Power::SignOut && PowerRestricted()) || (w.p == Power::Hibernate && !CanHibernate())) continue;
       const bool named = Lower(w.name).starts_with(lq);
       Result r{Kind::Power, w.name, w.sub, std::to_wstring(int(w.p)), nullptr, 0, named ? q.size() : 0};
       if (m == 0) out.insert(out.begin(), std::move(r));  // first, above the run row for shutdown.exe or logoff.exe: Enter runs it
-      else if (m == 1) found.push_back({parsed.prefix == Prefix::Settings ? 520 : 50, std::move(r)});  // under every app and setting unless in ':' system mode
+      else if (m == 1) found.push_back({parsed.prefix == Prefix::Settings || chip == ChipCommands ? 520 : 50, std::move(r)});  // under every app and setting unless in ':' system mode
     }
     for (auto& c : SystemCommands()) {
       const int m = Match(c.name, lq, &at);
-      const int points = q.size() < 2 ? 0 : m == 0 ? c.name.size() == q.size() ? 990 : 560 : m == 1 ? 430 : 0;
+      const int points = q.size() < 2 && chip != ChipCommands ? 0 : m == 0 ? c.name.size() == q.size() ? 990 : 560 : m == 1 ? 430 : 0;
       size_t other;
-      if (!points && (q.size() < 3 || Match(c.keywords, lq, &other) < 0)) continue;
+      if (!points && ((q.size() < 3 && chip != ChipCommands) || Match(c.keywords, lq, &other) < 0)) continue;
       found.push_back({points ? points : 280, {Kind::Command, c.name, c.desc, c.id, nullptr, points ? at : 0, points ? q.size() : 0, L"", c.glyph, c.confirm}});
     }
   }
@@ -875,6 +875,8 @@ static Done Perform(Result const& r, Act act) {  // worker thread
     error = OpenInTerminal(r.target);
   } else if (act == Act::Recycle) {
     error = MoveToRecycleBin(r.target);
+  } else if (act == Act::Uninstall) {
+    error = Launch(L"ms-settings:appsfeatures");
   } else if (r.kind == Kind::Calc) {  // Enter copies the result
     d.ok = CopyClipboardText(r.target);
     d.text = d.ok ? L"Copied" : L"Another program is using the clipboard";
@@ -905,9 +907,15 @@ void Run(HWND hwnd, UINT msg, Result const& r, Act act) {
   if (r.kind == Kind::Window) {  // here and now: only the program in front may hand the front to another window
     const HWND to = HWND(uintptr_t(std::stoull(r.target)));
     auto done = std::make_unique<Done>(Done{r, act});
-    if (!IsWindow(to)) done->text = r.name + L" is not open any more";
-    if (IsIconic(to)) ShowWindowAsync(to, SW_RESTORE);  // async: a program that hangs must not hang the menu
-    done->ok = SetForegroundWindow(GetLastActivePopup(to));  // the dialog the window waits for, if it has one
+    if (!IsWindow(to)) {
+      done->text = r.name + L" is not open any more";
+    } else if (act == Act::Close) {
+      done->ok = PostMessageW(to, WM_CLOSE, 0, 0) != FALSE;
+      if (!done->ok) done->text = L"Could not close " + r.name;
+    } else {
+      if (IsIconic(to)) ShowWindowAsync(to, SW_RESTORE);  // async: a program that hangs must not hang the menu
+      done->ok = SetForegroundWindow(GetLastActivePopup(to));  // the dialog the window waits for, if it has one
+    }
     if (PostMessageW(hwnd, msg, 0, LPARAM(done.get()))) done.release();
     return;
   }
@@ -1330,5 +1338,20 @@ int SelfCheck() {
   check(SearchProcesses({{40, L"b.exe"}, {41, L"a.exe"}}, L"41").size() == 2 && SearchProcesses({{40, L"b.exe"}}, L"c").empty());
   check(FormatSize(512) == L"512 B" && FormatSize(1536) == L"1.50 KB" && FormatSize(5 * 1024 * 1024) == L"5.00 MB");
   check(WhatWentWrong(ERROR_CANCELLED, r[0], Act::Open).empty() && WhatWentWrong(ERROR_FILE_NOT_FOUND, r[1], Act::Open) == L"a.exe was not found");
+  {  // typical daily queries land on the right best match
+    std::vector<Entry> daily{{L"Calculator", L"shell:AppsFolder\\c"}, {L"Settings", L"shell:AppsFolder\\s"}, {L"Notepad", L"shell:AppsFolder\\n"},
+                             {L"Task Manager", L"shell:AppsFolder\\t"}, {L"Google Chrome", L"shell:AppsFolder\\ch"}, {L"Microsoft Excel", L"shell:AppsFolder\\ex"}};
+    std::vector<Result> f{{Kind::File, L"notes.txt", L"File", L"C:\\notes.txt"}, {Kind::File, L"excel_budget.xlsx", L"File", L"C:\\excel_budget.xlsx"}};
+    check(!Search(L"calc", ChipAll, daily, f).empty() && Search(L"calc", ChipAll, daily, f)[0].name == L"Calculator");
+    check(!Search(L"set", ChipAll, daily, f).empty() && Search(L"set", ChipAll, daily, f)[0].name == L"Settings");
+    check(!Search(L"note", ChipAll, daily, f).empty() && Search(L"note", ChipAll, daily, f)[0].name == L"Notepad");
+    check(!Search(L"task", ChipAll, daily, f).empty() && Search(L"task", ChipAll, daily, f)[0].name == L"Task Manager");
+    check(!Search(L"chrome", ChipAll, daily, f).empty() && Search(L"chrome", ChipAll, daily, f)[0].name == L"Google Chrome");
+    check(!Search(L"display", ChipAll, daily, f).empty() && Search(L"display", ChipAll, daily, f)[0].name == L"Display");
+    check(!Search(L"blue", ChipAll, daily, f).empty() && Search(L"blue", ChipAll, daily, f)[0].name == L"Bluetooth & devices");
+    check(!Search(L"12*7", ChipAll, daily, f).empty() && Search(L"12*7", ChipAll, daily, f)[0].kind == Kind::Calc && Search(L"12*7", ChipAll, daily, f)[0].name == L"84");
+    check(!Search(L"excel", ChipAll, daily, f).empty() && Search(L"excel", ChipAll, daily, f)[0].name == L"Microsoft Excel");
+    check(!Search(L"end", ChipCommands, daily, f).empty() && Search(L"end", ChipCommands, daily, f)[0].target == L"kill_process");
+  }
   return failed;
 }

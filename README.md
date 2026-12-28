@@ -8,31 +8,24 @@
 A Start and search menu, a screenshot tool and a taskbar styler, all managed from one settings app.
 
 > [!WARNING]
-> **Alpha software.** LiteShell (formerly Pico) is unfinished. Expect bugs, missing features and changes between releases. Some pieces hook into `explorer.exe`, so test on a machine you can restart, and keep a restore point.
+> **Beta software (`1.0.0-beta.1`).** LiteShell (formerly NeonTools) hooks into `explorer.exe` for Start and taskbar styling, so test on a machine you can restart, and keep a restore point.
 
 ## What is in it
 
 | App | What it does |
 |---|---|
-| **LiteStart** | Replaces the Windows 11 Start menu and search. Pinned apps and folders, most used list, app and file search with a web fallback, Classic, Modern and Bar layouts, themes. No dependency on WSearch or StartMenuExperienceHost. Idle memory target: under 10 MB |
-| **LiteSnip** | Replaces Win+Shift+S. Press the hotkey, pick a region, window or screen, mark it up, copy or save. While idle, one waiting process uses under 1 MB. No network access, no telemetry |
-| **LiteBar** | Styles the taskbar: color and opacity, the 1px separator line, hover preview background and right-click menus. Applies once and exits, so it costs nothing while idle |
-| **LiteShell Hub** | One WinUI 3 settings window. A page per app, generated from its `settings.schema.json` (LiteStart keeps its settings in its own menu), plus on/off switches, status and update check |
-| **Lited** | The supervisor, a tiny resident process. Owns the tray icon, the autostart entry and the LiteSnip hotkey, runs LiteStart as its child and re-applies LiteBar after Explorer restarts |
+| **LiteStart** | Replaces the Windows 11 Start menu and search. Unified pinned apps and folders, most used and recent lists, A-Z letter jump grid, two-column app/window/file/settings/command search with previews and calculator, Classic and Bar layouts, Acrylic/Mica/Mica Alt/solid and OLED black. Releases graphics memory 30 s after closing. No dependency on WSearch or StartMenuExperienceHost |
+| **LiteSnip** | Replaces Win+Shift+S. Press the hotkey, pick a region, window or screen, mark it up (editable text, movable selection, irreversible mosaic), copy or save with native Windows notifications. While idle, one waiting process uses under 1 MB |
+| **LiteBar** | Styles the Windows 11 taskbar natively inside Explorer: Acrylic, clear, tinted or solid materials, floating bar or split islands, wide or dot app indicators, clock options, crash guard and clean unload. Applies once and exits, costing nothing while idle |
+| **LiteShell Hub** | Native Windows 11 WinUI 3 settings window with live desktop/app previews, shared Appearance controls, per-app pages generated from `settings.schema.json`, search across all settings, and on-open update checks |
+| **Lited** | The supervisor, a tiny resident process. Owns the Windows 11 tray menu, the autostart entry and the LiteSnip hotkey, runs LiteStart as its child and re-applies LiteBar after Explorer restarts |
 
 ## LiteStart layouts
 
-Three layouts, picked on LiteStart's own settings page (`layout=modern|classic|bar` in `settings.ini`). Classic is the default.
+Two layouts, chosen in LiteShell Hub (`layout=classic|bar` in `settings.ini`). Classic is the default.
 
-| Modern | Classic |
-|---|---|
-| <img src="docs/images/litestart-modern.png" alt="LiteStart Modern layout" width="420"> | <img src="docs/images/litestart-classic.png" alt="LiteStart Classic layout" width="330"> |
-
-**Bar**: a search bar in mid screen that grows to fit its results.
-
-<p align="center"><img src="docs/images/litestart-bar.png" alt="LiteStart Bar layout" width="520"></p>
-
-**Animations**: 6 styles (Instant, Snappy, Springy, Cascade, Fluid, Unfold) and a speed setting. They run in the Windows compositor, at the refresh rate of the display.
+- **Classic**: 664 x 720 Windows 11 Start surface with a search pill, content-layer scrolling list (Pinned with drag-to-sort and drag-to-folder, Most used, Recent, A-Z with sticky letter header and jump grid), localized Places with Windows' colored icons, and a 64 px footer with account menu, settings and power.
+- **Bar**: opens small (640 x 152) with a seamless search bar and one horizontal shelf of pinned and recent tiles, then grows smoothly to 760 x 560 with two-column search results and a details pane when you type or press Down.
 
 ## How it works
 
@@ -64,7 +57,7 @@ The full design is in [docs/PLAN.md](docs/PLAN.md).
 
 Uninstall Pico (0.4.1 and older) first. LiteShell does not take over its settings.
 
-Silent install and uninstall switches are in [installer/README.md](installer/README.md). Windows 11 x64 is the target. Windows 10 22H2 is experimental, and LiteStart and LiteBar are marked unsupported there.
+Silent install and uninstall switches are in [installer/README.md](installer/README.md). Requires Windows 11 22H2 (build 22621) or newer, x64. Windows 10 is no longer supported.
 
 Uninstall from Apps & Features, or run `C:\Program Files\LiteShell\unins000.exe`.
 

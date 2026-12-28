@@ -2,9 +2,8 @@
 #include "ui.h"
 
 // shortcut: first-run pins matched by English display name; other languages start with fewer pins until the user pins.
-constexpr wchar_t const* kDefaultPins[] = {L"File Explorer", L"Microsoft Edge", L"Settings",        L"Terminal",
-                                           L"Notepad",       L"Calculator",     L"Photos",          L"Microsoft Store",
-                                           L"Paint",         L"Snipping Tool",  L"Task Manager",    L"Control Panel"};
+constexpr wchar_t const* kDefaultPins[] = {L"File Explorer", L"Microsoft Edge", L"Terminal", L"Settings", L"Photos", L"Notepad",
+                                           L"Calculator",    L"Microsoft Store"};
 
 bool Pinned(std::wstring const& target) {
   return std::ranges::any_of(g.set.pins, [&](Pin const& p) { return std::ranges::find(p.apps, target) != p.apps.end(); });
@@ -46,13 +45,15 @@ void PinsChanged() {
   Refresh(true);
 }
 
-void FirstRunPins() {  // the default pins, once the app list is known
-  for (auto name : kDefaultPins)
+void FirstRunPins() {  // at most 6 sensible default pins that exist on this PC
+  for (auto name : kDefaultPins) {
+    if (g.set.pins.size() >= 6) break;
     for (auto& e : g.apps)
       if (e.name == name) {
         g.set.pins.push_back({L"", {e.target}});
         break;
       }
+  }
   g.set.hasPins = true;
   SaveState(g.set);
 }

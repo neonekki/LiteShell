@@ -176,21 +176,23 @@ void BuildPanel() {
 
 void DropPanel() { v = {}; }
 
-void SizePanel(float h, bool slide) {
-  const bool grows = h > H;
-  H = h;
+void SizePanel(float w, float h, bool slide) {
+  const bool grows = w > W || h > H;
+  W = w, H = h;
   auto to = [&](wuc::CompositionObject const& o, wchar_t const* prop, auto value) {
     using T = decltype(value);
     slide ? Animate(o, prop, std::optional<T>{}, value, kMove) : SetNow(o, prop, value);
   };
   if (!slide || grows) Fit();  // the window makes room first, and follows when the panel has shrunk
   Play([&] {
-    v.clip.Right(W);
+    to(v.clip, L"Right", W);
     to(v.clip, L"Bottom", H);
     to(v.shadow, L"Size", float2{W + 2 * kShadowRoom, H + 2 * kShadowRoom});
     to(v.material, L"Size", float2{W, H});
     to(v.border, L"Size", float2{W, H});
     to(v.edge, L"Size", float2{W - v.px, H - v.px});
+    for (auto const& layer : {g.slide, g.back, g.panel, g.front, g.pages[0], g.pages[1]})
+      if (layer) layer.Size({W, H});
   }, [slide, grows] {
     if (slide && !grows && g.shown) Fit();
   });

@@ -1,133 +1,48 @@
-// The search view both layouts share: filters, results, what each result can do, and the file search and end process views.
+// Shared Windows 11 two-column search view for both Classic and Bar:
+// 5 tabs (All, Apps, Files, Settings, Commands), Best Match taller row + grouped sections on the left,
+// rich Details pane (48 px icon, title, middle-ellipsized path, file previews, clickable/keyboard action rows, in-place confirmation) on the right.
 #include "ui.h"
 
-static struct {
-  D2D1_RECT_F area{};
+namespace {
+constexpr int kTabCount = 5;
+
+struct ActionSlot {
+  size_t hotIdx = 0;
+  std::function<void()> act;
+};
+
+struct {
+  D2D1_RECT_F area{}, detailsRect{};
   Tabs tabs;
   List list;
-  wuc::SpriteVisual preview{nullptr};  // file search: the selected file, at the right
-  D2D1_RECT_F previewRect{};
+  // Right details card
+  wuc::ContainerVisual details{nullptr};
+  wuc::SpriteVisual detailsFace{nullptr};
+  std::vector<ActionSlot> actions;
+  size_t detailsHotFirst = 0, detailsHotLast = 0;
+  // Empty state "Search the web" accent button
+  wuc::ContainerVisual emptyBox{nullptr};
+  size_t emptyBtnHot = 0;
+  // File preview state
   std::unique_ptr<FilePreview> file;
   std::wstring filePath;
   unsigned fileGen = 0;
+  // In-place confirmation state
+  std::optional<Result> confirm;
+  int lastSel = -2;
+  std::wstring lastKey;
 } v;
 
-static float TabsH() { return std::round(40 * textScale); }
+float TabsH() { return std::round(40 * textScale); }
 
-void DropSearch() {
-  const unsigned gen = v.fileGen;  // a preview still on its way must not match a new one
-  v = {};
-  v.fileGen = gen;
+std::wstring MiddleEllipsis(std::wstring_view s, size_t maxChars) {
+  if (s.size() <= maxChars || maxChars < 8) return std::wstring(s);
+  const size_t head = (maxChars - 1) * 45 / 100;
+  const size_t tail = maxChars - 1 - head;
+  return std::wstring(s.substr(0, head)) + L"\x2026" + std::wstring(s.substr(s.size() - tail));
 }
 
-wchar_t const* SearchPrompt() {
-  if (g.view == View::Files) return L"Search files and folders";
-  if (g.view == View::Processes) return L"Search running apps and processes";
-  return Bar() ? L"Search apps, files, settings, and commands" : L"Search for apps, settings, and files";
-}
-
-// ---- what a result can do
-
-static MenuItem Copy(wchar_t const* label, std::wstring text, Key key = {'C', true, true}, bool line = false) {
-  return {L"\xE8C8", {}, label, [text = std::move(text)] { CopyClipboardText(text) ? Say(L"Copied") : Say(L"Another program is using the clipboard", true); }, nullptr, key, line};
-}
-
-std::vector<MenuItem> ResultActions(Result const& r) {
-  constexpr Key enter{VK_RETURN}, locate{'E', true};
-  const std::wstring t = r.target;
-  auto run = [&](wchar_t const* glyph, wchar_t const* label, Act act = Act::Open, Key key = {}, bool line = false, bool danger = false) {
-    return MenuItem{glyph, {}, label, [r, act] { Do(r, act); }, nullptr, key, line, danger};
-  };
-  switch (r.kind) {    case Kind::App: {
-      std::vector<MenuItem> out{run(L"\xE8E5", L"Open", Act::Open, enter)};
-      if (!IsPackaged(t)) out.push_back(run(L"\xE7EF", L"Run as administrator", Act::Admin, {VK_RETURN, true, true}));
-      out.push_back(run(L"\xE838", L"Open file location", Act::Location, locate));
-      const bool pinned = Pinned(t);
-      out.push_back({pinned ? L"\xE77A" : L"\xE718", {}, pinned ? L"Unpin from Start" : L"Pin to Start", [t, pinned] {
-                       if (pinned) Unpin(g.set.pins, t);
-                       else g.set.pins.push_back({L"", {t}});
-                       PinsChanged();
-                       Say(pinned ? L"Unpinned" : L"Pinned");
-                     }, nullptr, {'P', true}, true});
-      return out;
-    }
-    case Kind::File:
-      return {run(L"\xE8E5", L"Open", Act::Open, enter),
-              run(L"\xE838", L"Open file location", Act::Location, locate),
-              run(L"\xE756", L"Open in Terminal", Act::Terminal),
-              Copy(L"Copy path", t, {'C', true, true}, true),
-              Copy(L"Copy name", r.name, {'C', true}),
-              run(L"\xE74D", L"Delete", Act::Recycle, {VK_DELETE, true}, true, true)};
-    case Kind::Calc:
-      return {run(L"\xE8C8", L"Copy answer", Act::Open, enter), Copy(L"Copy calculation", std::wstring(ParsePrefix(g.query).body))};
-    case Kind::Run:
-      return {run(L"\xE756", L"Run", Act::Open, enter), Copy(L"Copy command", t)};
-    case Kind::Process: {
-      std::vector<MenuItem> out{run(L"\xE711", L"End process", Act::Open, enter, false, true)};
-      for (auto const& p : g.procs)
-        if (std::to_wstring(p.pid) == t && !p.path.empty())
-          out.push_back({L"\xE838", {}, L"Open file location", [n = p.name, path = p.path] { Do({Kind::File, n, {}, path}, Act::Location); }, nullptr, locate});
-      out.push_back(Copy(L"Copy name", r.name, {'C', true}, true));
-      out.push_back(Copy(L"Copy process ID", t));
-      return out;
-    }
-    case Kind::Command:
-      return {run(L"\xE756", L"Run", Act::Open, enter)};
-    case Kind::Window:
-      return {run(L"\xE737", L"Switch to", Act::Open, enter)};
-    case Kind::Prefix:
-      return {{L"\xE721", {}, L"Use", [t] {
-                 SetWindowTextW(g.edit, t.c_str());
-                 SendMessageW(g.edit, EM_SETSEL, t.size(), t.size());
-               }, nullptr, enter}};
-    case Kind::Web:
-      return {run(L"\xE774", L"Search the web", Act::Open, enter)};
-    default:
-      return {run(L"\xE8E5", L"Open", Act::Open, enter)};
-  }
-}
-
-static Result const* Selected() { return size_t(v.list.sel) < g.results.size() ? &g.results[v.list.sel] : nullptr; }
-
-void RunSelected() {
-  if (Result const* r = Selected()) ResultActions(*r).front().act();
-}
-
-void SelectedMenu() {
-  Result const* r = Selected();
-  if (!r) return;
-  g.anchor = RectOf(g.over && !g.over.list ? g.over : Focus{&v.list, v.list.sel});  // the button that was pressed, or the row
-  OpenMenu(ResultActions(*r));
-}
-
-bool SearchKey(UINT vk, bool ctrl, bool shift) {
-  List& list = v.list;
-  if (vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT) {
-    const int dir = vk == VK_DOWN || vk == VK_NEXT ? 1 : -1;
-    int to = list.sel;
-    for (int steps = vk == VK_UP || vk == VK_DOWN ? 1 : std::max(1, int(list.ViewH() / RowH()) - 1); steps > 0; --steps) to = list.Next(to, dir);
-    list.Select(to);
-    list.Show(to);
-    if (g.view == View::Files) UpdateResults();
-    return true;
-  }
-  Result const* r = Selected();
-  if (!r) return false;
-  if (vk == 'K' && ctrl) return SetOver({}), SelectedMenu(), true;
-  g.anchor = RectOf({&list, list.sel});  // for a question
-  if (vk == 'C' && !shift) {  // copies the selected text of the search box first
-    DWORD a = 0, b = 0;
-    SendMessageW(g.edit, EM_GETSEL, WPARAM(&a), LPARAM(&b));
-    if (a != b) return false;
-  }
-  for (auto& item : ResultActions(*r))
-    if (item.key.vk == vk && item.key.ctrl == ctrl && item.key.shift == shift) return item.act(), true;
-  return false;
-}
-
-// ---- finding
-
-static std::wstring ShortFolder(std::wstring_view path) {  // "Documents › Projects"
+std::wstring ShortFolder(std::wstring_view path) {
   const size_t slash = path.find_last_of(L"\\/");
   if (slash == path.npos || slash == 0) return L"";
   std::wstring_view dir = path.substr(0, slash);
@@ -140,39 +55,7 @@ static std::wstring ShortFolder(std::wstring_view path) {  // "Documents › Pro
   return parent + L" \x203A " + leaf;
 }
 
-struct Section {
-  std::wstring title;
-  std::vector<Result> results;
-};
-
-static std::vector<Section> FindProcesses() {
-  std::vector<Section> out;
-  for (auto& r : SearchProcesses(g.procs, g.query)) {
-    if (r.kind == Kind::Section) out.push_back({r.name});
-    else if (!out.empty()) out.back().results.push_back(std::move(r));
-  }
-  return out;
-}
-static std::vector<Section> FindFiles() {
-  if (g.query.empty()) return {{L"Recent files", g.recentFiles}};
-  Section files{L"Files", g.files};
-  for (auto& f : files.results) {
-    const int m = MatchQuery(f.name, g.query, &f.hit);
-    f.hitLen = m == 0 || m == 1 ? g.query.size() : 0;
-  }
-  return {std::move(files)};
-}
-
-static std::vector<Section> FindAll() {
-  const ParsedQuery pq = ParsePrefix(g.query);
-  auto found = Search(g.query, g.chip, g.apps, g.files, g.set.used, g.set.settings, g.tasks, g.windows);
-  if (pq.prefix != Prefix::None) return {{L"Results", std::move(found)}};
-  Section calc{L"Calculator"}, best{L"Results"}, files{L"Files"}, web{L"Web"};
-  for (auto& r : found) (r.kind == Kind::Calc ? calc : r.kind == Kind::File ? files : r.kind == Kind::Web ? web : best).results.push_back(std::move(r));  if (g.chip == ChipAll && files.results.size() > 5) files.results.resize(5);
-  return {std::move(calc), std::move(best), std::move(files), std::move(web)};
-}
-
-static wchar_t const* KindGlyph(Kind k) {
+wchar_t const* KindGlyph(Kind k) {
   switch (k) {
     case Kind::Calc: return L"\xE8EF";
     case Kind::App: return L"\xE71D";
@@ -182,22 +65,263 @@ static wchar_t const* KindGlyph(Kind k) {
     case Kind::Power: return L"\xE7E8";
     case Kind::Prefix: return L"\xE721";
     case Kind::Window: return L"\xE737";
+    case Kind::Process: return L"\xE711";
     default: return L"\xE756";
   }
 }
 
-static wchar_t const* KindName(Kind k) {
+wchar_t const* KindName(Kind k) {
   switch (k) {
     case Kind::App: return L"App";
     case Kind::Setting: return L"Setting";
     case Kind::File: return L"File";
     case Kind::Command: return L"Command";
     case Kind::Window: return L"Open window";
+    case Kind::Process: return L"Running process";
+    case Kind::Power: return L"Power";
+    case Kind::Calc: return L"Calculator";
+    case Kind::Web: return L"Web search";
+    case Kind::Run: return L"Command";
     default: return L"";
   }
 }
 
-static Row ResultRow(Result const& r) {
+MenuItem CopyItem(wchar_t const* label, std::wstring text, Key key = {'C', true, false}, bool line = false) {
+  return {L"\xE8C8", {}, label, [text = std::move(text)] { CopyClipboardText(text) ? Say(L"Copied") : Say(L"Clipboard busy", true); }, nullptr, key, line};
+}
+
+Result const* Selected() { return v.list.sel >= 0 && size_t(v.list.sel) < g.results.size() ? &g.results[v.list.sel] : nullptr; }
+
+void ClearDetailsHots() {
+  for (size_t i = v.detailsHotFirst; i < v.detailsHotLast && i < g.hots.size(); ++i) g.hots[i].off = true;
+  v.actions.clear();
+  if (v.details) v.details.Children().RemoveAll();
+}
+
+void RenderDetails();
+
+void RunConfirmed(Result const& r) {
+  v.confirm.reset();
+  Run(g.hwnd, WM_APP_DONE, r, Act::Open);
+  RenderDetails();
+}
+
+void RenderDetails() {
+  if (!v.details) return;
+  ClearDetailsHots();
+  const auto dr = v.detailsRect;
+  const float w = dr.right - dr.left, h = dr.bottom - dr.top;
+  if (w < 120 || h < 120) return;
+
+  // Card background
+  Place(v.details, Paint(w, h, [w, h](DC* dc) {
+          Fill(dc, {0, 0, w, h}, kPanelRadius, look.c.layer);
+          Outline(dc, {0, 0, w, h}, kPanelRadius, look.c.cardStroke);
+        }), 0, 0);
+
+  Result const* r = Selected();
+  if (!r || r->kind == Kind::Section) return;
+
+  const float pad = gap::l;
+  const bool confirming = v.confirm.has_value();
+
+  if (confirming) {
+    Result const cr = *v.confirm;
+    const std::wstring title = cr.kind == Kind::Process ? L"End " + cr.name + L"?" : cr.name + L"?";
+    const std::wstring body = cr.kind == Kind::Process
+                                  ? L"Unsaved work in this program will be lost."
+                                  : L"This deletes every item in the Recycle Bin for good.";
+    const std::wstring actLabel = cr.kind == Kind::Process ? L"End process" : L"Empty";
+    Place(v.details, Paint(w, h, [&, w, h, pad, title, body, cr](DC* dc) {
+            const float cx = w / 2;
+            Glyph(dc, cr.glyph ? cr.glyph : KindGlyph(cr.kind), 32, {cx - 24, pad + gap::s, cx + 24, pad + gap::s + 48}, look.c.critical);
+            Text(dc, title, Type::Subtitle, {pad, pad + 64, w - pad, pad + 96}, look.c.text, Align::Center);
+            TextWrap(dc, body, Type::Body, {pad, pad + 104, w - pad, pad + 168}, look.c.text2);
+          }), 0, 0);
+    const float btnY = pad + 184, btnH = std::round(36 * textScale), btnW = std::floor((w - 2 * pad - gap::s) / 2);
+    v.detailsHotFirst = g.hots.size();
+    Hot& go = Button(v.details, {pad, btnY, pad + btnW, btnY + btnH}, actLabel, kFind, 4, [cr] { RunConfirmed(cr); }, false, true);
+    go.r = Move(go.r, dr.left, dr.top);
+    Hot& cancel = Button(v.details, {pad + btnW + gap::s, btnY, pad + 2 * btnW + gap::s, btnY + btnH}, L"Cancel", kFind, 4, [] { CloseConfirm(); });
+    cancel.r = Move(cancel.r, dr.left, dr.top);
+    v.detailsHotLast = g.hots.size();
+    v.actions.push_back({v.detailsHotFirst, go.act});
+    v.actions.push_back({v.detailsHotFirst + 1, cancel.act});
+    SetOver({nullptr, int(v.detailsHotFirst + 1)}, true);  // Cancel focused by default
+    return;
+  }
+
+  // Normal details header + optional preview + action rows
+  const bool isCalc = r->kind == Kind::Calc;
+  const bool isFile = r->kind == Kind::File;
+  const std::wstring subText = isFile ? MiddleEllipsis(r->target, 42) : !r->sub.empty() ? r->sub : KindName(r->kind);
+  const float headerH = isCalc ? 128.f : 116.f;
+  const float previewH = isFile && v.file && (v.file->isImage || v.file->isText) ? std::min(150.f, h * .34f) : 0.f;
+  const float bodyTop = headerH + (previewH > 0 ? previewH + gap::m : 0.f);
+
+  Place(v.details, Paint(w, bodyTop + 12, [&, w, pad, r = *r, subText, isCalc, isFile, headerH, previewH](DC* dc) {
+          const float cx = w / 2;
+          if (isCalc) {
+            Text(dc, r.name, Type::Title, {pad, pad + 8, w - pad, pad + 56}, look.c.text, Align::Center);
+            Text(dc, std::wstring(ParsePrefix(g.query).body), Type::Body, {pad, pad + 60, w - pad, pad + 86}, look.c.text2, Align::Center);
+          } else {
+            const D2D1_RECT_F ir{cx - 24, pad, cx + 24, pad + 48};
+            Bitmap bmp = isFile && v.file && v.file->icon ? v.file->icon : r.icon;
+            if (bmp) Image(dc, bmp.get(), ir);
+            else Glyph(dc, r.glyph ? r.glyph : KindGlyph(r.kind), 36, ir, look.c.text);
+            Text(dc, r.name, Type::Subtitle, {pad, pad + 56, w - pad, pad + 84}, look.c.text, Align::Center);
+            Text(dc, subText, Type::Caption, {pad, pad + 86, w - pad, pad + 106}, look.c.text2, Align::Center);
+          }
+          if (previewH > 0 && v.file) {
+            const D2D1_RECT_F box{pad, headerH, w - pad, headerH + previewH};
+            Fill(dc, box, kRadius, look.c.card);
+            Outline(dc, box, kRadius, look.c.cardStroke);
+            if (v.file->isImage && v.file->thumb) ImageContain(dc, v.file->thumb.get(), Grow(box, -gap::xs));
+            else if (v.file->isText && !v.file->textSnippet.empty()) TextWrap(dc, v.file->textSnippet, Type::Mono, Grow(box, -gap::s), look.c.text);
+          }
+          Fill(dc, {pad, bodyTop + 4, w - pad, bodyTop + 5}, 0, look.c.divider);
+        }), 0, 0);
+
+  auto acts = ResultActions(*r);
+  const float rowH = std::round(36 * textScale);
+  float y = bodyTop + 12;
+  v.detailsHotFirst = g.hots.size();
+  for (auto const& it : acts) {
+    if (y + rowH > h - gap::s) break;
+    const float rx = gap::s, rw = w - 2 * gap::s;
+    Place(v.details, Paint(rw, rowH, [it, rw, rowH](DC* dc) {
+            const unsigned col = it.danger ? look.c.critical : look.c.text;
+            if (it.glyph) Glyph(dc, it.glyph, 16, {gap::s, 0, gap::s + 16, rowH}, col);
+            Text(dc, it.label, Type::Body, {gap::s + 16 + gap::m, 0, rw - gap::s, rowH}, col);
+          }), rx, y);
+    const size_t idx = g.hots.size();
+    Hot& hot = AddHot({dr.left + rx, dr.top + y, dr.left + rx + rw, dr.top + y + rowH}, it.label, kFind, 4, it.act);
+    hot.radius = kRadius;
+    v.actions.push_back({idx, it.act});
+    y += rowH + 2;
+  }
+  v.detailsHotLast = g.hots.size();
+
+  // Optional file metadata under actions if room remains
+  if (isFile && v.file && y + 48 < h) {
+    const float metaY = y + gap::s;
+    const float metaH = h - metaY - gap::s;
+    Place(v.details, Paint(w, metaH, [w, pad, f = *v.file, metaH](DC* dc) {
+            float my = 0;
+            const float lh = 20 * textScale;
+            for (auto const& [k, val] : {std::pair{L"Type", &f.type}, {L"Size", &f.sizeText}, {L"Modified", &f.modifiedText}}) {
+              if (val->empty() || my + lh > metaH) continue;
+              Text(dc, k, Type::Caption, {pad, my, pad + 64, my + lh}, look.c.text2);
+              Text(dc, *val, Type::Caption, {pad + 68, my, w - pad, my + lh}, look.c.text);
+              my += lh;
+            }
+          }), 0, metaY);
+  }
+}
+
+void UpdatePreview() {
+  Result const* r = Selected();
+  const std::wstring path = r && r->kind == Kind::File ? r->target : L"";
+  if (path != v.filePath) {
+    v.filePath = path;
+    v.file.reset();
+    if (!path.empty()) RequestFilePreview(g.hwnd, WM_APP_PREVIEW, path, ++v.fileGen, g.iconPx);
+  }
+  RenderDetails();
+}
+
+void ShowEmptyWebButton(bool show, std::wstring const& msg) {
+  if (v.emptyBox) {
+    Remove(v.emptyBox);
+    v.emptyBox = nullptr;
+  }
+  if (v.emptyBtnHot < g.hots.size()) g.hots[v.emptyBtnHot].off = true;
+  if (!show || !g.pages[Find]) return;
+  const float x = v.list.view.left, y = v.list.view.top + gap::l, w = v.list.ViewW(), h = 120.f;
+  v.emptyBox = g.comp.CreateContainerVisual();
+  v.emptyBox.Size({w, h});
+  Place(g.pages[Find], v.emptyBox, x, y);
+  Place(v.emptyBox, Paint(w, 44, [w, msg](DC* dc) {
+          Text(dc, msg, Type::Body, {gap::l, 0, w - gap::l, 24}, look.c.text2);
+          if (g.filesPending) Text(dc, L"Searching files\x2026", Type::Caption, {gap::l, 24, w - gap::l, 44}, look.c.text3);
+        }), 0, 0);
+  if (!g.query.empty() && !g.procsLoading) {
+    const float btnW = 148, btnH = std::round(34 * textScale);
+    v.emptyBtnHot = g.hots.size();
+    Hot& b = Button(v.emptyBox, {gap::l, 52, gap::l + btnW, 52 + btnH}, L"Search the web", kFind, 3, [] {
+      Do({Kind::Web, L"Search the web", {}, g.query}, Act::Open);
+    }, true);
+    b.r = Move(b.r, x, y);
+  }
+}
+
+struct Section {
+  std::wstring title;
+  std::vector<Result> results;
+};
+
+std::vector<Section> FindProcesses() {
+  std::vector<Section> out;
+  for (auto& r : SearchProcesses(g.procs, g.query)) {
+    if (r.kind == Kind::Section) out.push_back({r.name});
+    else if (!out.empty()) out.back().results.push_back(std::move(r));
+  }
+  return out;
+}
+
+std::vector<Section> FindFiles() {
+  if (g.query.empty()) return {{L"Recent files", g.recentFiles}};
+  Section files{L"Files", g.files};
+  for (auto& f : files.results) {
+    const int m = MatchQuery(f.name, g.query, &f.hit);
+    f.hitLen = m == 0 || m == 1 ? g.query.size() : 0;
+  }
+  return {std::move(files)};
+}
+
+std::vector<Section> FindAll() {
+  const ParsedQuery pq = ParsePrefix(g.query);
+  auto found = Search(g.query, g.chip, g.apps, g.files, g.set.used, g.set.settings, g.tasks, g.windows);
+  if (found.empty()) return {};
+  if (pq.prefix != Prefix::None || g.chip != ChipAll) return {{L"Results", std::move(found)}};
+
+  // Best match (top result) + grouped sections (max 4 of each in All)
+  Section best{L"Best match"};
+  best.results.push_back(std::move(found[0]));
+  Section wins{L"Open windows"}, apps{L"Apps"}, sets{L"Settings"}, files{L"Files"}, cmds{L"Commands"}, web{L"Web"};
+  for (size_t i = 1; i < found.size(); ++i) {
+    auto& r = found[i];
+    Section* dst = &apps;
+    if (r.kind == Kind::Window) dst = &wins;
+    else if (r.kind == Kind::App) dst = &apps;
+    else if (r.kind == Kind::Setting) dst = &sets;
+    else if (r.kind == Kind::File) dst = &files;
+    else if (r.kind == Kind::Command || r.kind == Kind::Power || r.kind == Kind::Run || r.kind == Kind::Calc) dst = &cmds;
+    else if (r.kind == Kind::Web) dst = &web;
+    if (dst->results.size() < 4) dst->results.push_back(std::move(r));
+  }
+  return {std::move(best), std::move(wins), std::move(apps), std::move(sets), std::move(files), std::move(cmds), std::move(web)};
+}
+
+Row BestMatchRow(Result const& r) {
+  Row row;
+  row.name = r.name;
+  row.value = KindName(r.kind);
+  row.role = ROLE_SYSTEM_LISTITEM;
+  row.h = std::round(64 * textScale);
+  row.key = std::format(L"best\n{}\n{}\n{}\n{} {}", int(r.kind), r.name, r.target, r.hit, r.hitLen);
+  const std::wstring sub = r.kind == Kind::Calc ? L"Calculator" : r.kind == Kind::File ? ShortFolder(r.target) : !r.sub.empty() ? r.sub : KindName(r.kind);
+  row.paint = [r, sub, h = row.h](DC* dc, float w) {
+    const float x = gap::l, icon = 32.f, tx = x + icon + gap::m, mid = h / 2;
+    if (r.icon) Image(dc, r.icon.get(), {x, mid - icon / 2, x + icon, mid + icon / 2});
+    else Glyph(dc, r.glyph ? r.glyph : KindGlyph(r.kind), 24, {x, mid - icon / 2, x + icon, mid + icon / 2}, look.c.text);
+    TextHit(dc, r.name, Type::Strong, {tx, mid - 20 * textScale, w - gap::l, mid}, look.c.text, r.hit, r.hitLen);
+    Text(dc, sub, Type::Caption, {tx, mid, w - gap::l, mid + 18 * textScale}, look.c.text2);
+  };
+  return row;
+}
+
+Row ResultRow(Result const& r) {
   if (r.kind == Kind::Calc) {
     Row row;
     row.name = r.name, row.role = ROLE_SYSTEM_LISTITEM;
@@ -206,110 +330,232 @@ static Row ResultRow(Result const& r) {
     row.paint = [name = r.name, h = row.h](DC* dc, float w) { Text(dc, name, Type::Title, {gap::l, 0, w - gap::l, h}, look.c.text); };
     return row;
   }
-  std::wstring detail = r.kind == Kind::File ? ShortFolder(r.target) : r.sub, end = r.badge.empty() ? KindName(r.kind) : r.badge;
+  std::wstring detail = r.kind == Kind::File ? ShortFolder(r.target) : r.sub, end = r.badge;
   if (r.kind == Kind::App || detail == r.name || detail == L"Settings") detail.clear();
   Row row = TextRow({r.icon, r.glyph ? r.glyph : KindGlyph(r.kind), r.name, std::move(detail), std::move(end), r.hit, r.hitLen});
   row.key += std::format(L"\n{} {}", int(r.kind), r.target);
   return row;
 }
+}  // namespace
 
-static void PaintPreview() {
-  if (!v.preview) return;
-  Repaint(v.preview, [](DC* dc) {
-    const float w = v.previewRect.right - v.previewRect.left, h = v.previewRect.bottom - v.previewRect.top, x = gap::l;
-    Fill(dc, {0, gap::s, 1, h - gap::s}, 0, look.c.divider);
-    if (!v.file) return Text(dc, v.filePath.empty() ? L"Select a file to preview it" : L"", Type::Body, {x, 0, w - x, h}, look.c.text2, Align::Center);
-    FilePreview const& p = *v.file;
-    const D2D1_RECT_F box{x, gap::s, w - gap::s, std::floor(h * .5f)};
-    Fill(dc, box, kRadius, look.c.card);
-    const float cx = (box.left + box.right) / 2, cy = (box.top + box.bottom) / 2;
-    if (p.isImage && p.thumb) ImageContain(dc, p.thumb.get(), Grow(box, -gap::s));
-    else if (p.isText && !p.textSnippet.empty()) TextWrap(dc, p.textSnippet, Type::Mono, Grow(box, -gap::m), look.c.text);
-    else if (p.icon) Image(dc, p.icon.get(), {cx - 24, cy - 24, cx + 24, cy + 24});
-    else Glyph(dc, p.isDir ? L"\xE8B7" : L"\xE8A5", 48, box, look.c.text2);
-    float y = box.bottom + gap::m;
-    const float line = 24 * textScale;
-    Text(dc, p.name, Type::Strong, {x, y, w - gap::s, y + line}, look.c.text);
-    for (auto const& [label, value] : {std::pair{L"Type", &p.type}, {L"Size", &p.sizeText}, {L"Modified", &p.modifiedText}, {L"Folder", &p.folder}}) {
-      if (value->empty() || (y += line) + line > h) continue;
-      Text(dc, label, Type::Caption, {x, y, x + 64 * textScale, y + line}, look.c.text2);
-      Text(dc, *value, Type::Caption, {x + 64 * textScale, y, w - gap::s, y + line}, look.c.text);
-    }
-  });
+void DropSearch() {
+  const unsigned gen = v.fileGen;
+  v = {};
+  v.fileGen = gen;
 }
 
-static void UpdatePreview() {
-  const bool on = g.view == View::Files;
-  if (v.preview) v.preview.IsVisible(on);
-  if (!on) return void((v.file.reset(), v.filePath.clear()));
-  Result const* r = Selected();
-  const std::wstring path = r && r->kind == Kind::File ? r->target : L"";
-  if (path == v.filePath && v.preview) return;
-  v.filePath = path;
-  if (path.empty()) v.file.reset();
-  if (!v.preview) {
-    v.preview = Paint(v.previewRect.right - v.previewRect.left, v.previewRect.bottom - v.previewRect.top, [](DC*) {});
-    Place(g.pages[Find], v.preview, v.previewRect.left, v.previewRect.top);
+wchar_t const* SearchPrompt() {
+  if (g.view == View::Files) return L"Search files and folders";
+  if (g.view == View::Processes) return L"End process: type a name or PID";
+  return Bar() ? L"Search apps, files, settings, and commands" : L"Search for apps, settings, and files";
+}
+
+void AskConfirm(Result const& r) {
+  v.confirm = r;
+  RenderDetails();
+}
+
+bool ConfirmOpen() { return v.confirm.has_value(); }
+
+void CloseConfirm() {
+  if (!v.confirm) return;
+  v.confirm.reset();
+  RenderDetails();
+  SetOver({});
+}
+
+std::vector<MenuItem> ResultActions(Result const& r) {
+  constexpr Key enter{VK_RETURN}, locate{'O', true};
+  const std::wstring t = r.target;
+  auto run = [&](wchar_t const* glyph, wchar_t const* label, Act act = Act::Open, Key key = {}, bool line = false, bool danger = false) {
+    return MenuItem{glyph, {}, label, [r, act] { Do(r, act); }, nullptr, key, line, danger};
+  };
+  switch (r.kind) {
+    case Kind::App: {
+      std::vector<MenuItem> out{run(L"\xE8E5", L"Open", Act::Open, enter)};
+      if (!IsPackaged(t)) out.push_back(run(L"\xE7EF", L"Run as administrator", Act::Admin, {VK_RETURN, true, true}));
+      out.push_back(run(L"\xE838", L"Open file location", Act::Location, locate));
+      const bool pinned = Pinned(t);
+      out.push_back({pinned ? L"\xE77A" : L"\xE718", {}, pinned ? L"Unpin from Start" : L"Pin to Start", [t, pinned] {
+                       if (pinned) Unpin(g.set.pins, t);
+                       else g.set.pins.push_back({L"", {t}});
+                       PinsChanged();
+                       Say(pinned ? L"Unpinned" : L"Pinned");
+                       RenderDetails();
+                     }, nullptr, {'P', true}, true});
+      out.push_back(run(L"\xE74D", IsPackaged(t) ? L"App settings" : L"Uninstall", Act::Uninstall, {}, true));
+      return out;
+    }
+    case Kind::File:
+      return {run(L"\xE8E5", L"Open", Act::Open, enter),
+              run(L"\xE838", L"Open file location", Act::Location, locate),
+              run(L"\xE756", L"Open in Terminal", Act::Terminal),
+              CopyItem(L"Copy path", t, {'C', true, false}, true),
+              run(L"\xE74D", L"Delete", Act::Recycle, {VK_DELETE, true}, true, true)};
+    case Kind::Calc:
+      return {run(L"\xE8C8", L"Copy answer", Act::Open, enter),
+              CopyItem(L"Copy calculation", std::wstring(ParsePrefix(g.query).body))};
+    case Kind::Run:
+      return {run(L"\xE756", L"Run", Act::Open, enter), CopyItem(L"Copy command", t)};
+    case Kind::Process: {
+      std::vector<MenuItem> out{run(L"\xE711", L"End process", Act::Open, enter, false, true)};
+      for (auto const& p : g.procs)
+        if (std::to_wstring(p.pid) == t && !p.path.empty())
+          out.push_back({L"\xE838", {}, L"Open file location", [n = p.name, path = p.path] { Do({Kind::File, n, {}, path}, Act::Location); }, nullptr, locate});
+      out.push_back(CopyItem(L"Copy name", r.name, {'C', true, false}, true));
+      out.push_back(CopyItem(L"Copy process ID", t));
+      return out;
+    }
+    case Kind::Command:
+      return {run(L"\xE756", L"Run", Act::Open, enter)};
+    case Kind::Window:
+      return {run(L"\xE737", L"Switch to it", Act::Open, enter),
+              run(L"\xE711", L"Close window", Act::Close, {}, true, true)};
+    case Kind::Prefix:
+      return {{L"\xE721", {}, L"Use", [t] {
+                 SetWindowTextW(g.edit, t.c_str());
+                 SendMessageW(g.edit, EM_SETSEL, t.size(), t.size());
+               }, nullptr, enter}};
+    case Kind::Web:
+      return {run(L"\xE774", L"Search the web", Act::Open, enter)};
+    default:
+      return {run(L"\xE8E5", L"Open", Act::Open, enter)};
   }
-  if (!v.file) PaintPreview();  // else the old one stays until the new one is ready
-  if (!path.empty()) RequestFilePreview(g.hwnd, WM_APP_PREVIEW, path, ++v.fileGen, g.iconPx);
+}
+
+void RunSelected() {
+  if (Result const* r = Selected()) ResultActions(*r).front().act();
+}
+
+void SelectedMenu() {
+  Result const* r = Selected();
+  if (!r) return;
+  g.anchor = RectOf(g.over && !g.over.list ? g.over : Focus{&v.list, v.list.sel});
+  OpenMenu(ResultActions(*r));
+}
+
+bool SearchKey(UINT vk, bool ctrl, bool shift) {
+  List& list = v.list;
+  if (vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT || vk == VK_HOME || vk == VK_END) {
+    if (v.confirm) return true;
+    int to = list.sel;
+    if (vk == VK_HOME) to = list.Next(-1, 1);
+    else if (vk == VK_END) to = list.Next(int(list.rows.size()), -1);
+    else {
+      const int dir = vk == VK_DOWN || vk == VK_NEXT ? 1 : -1;
+      for (int steps = vk == VK_UP || vk == VK_DOWN ? 1 : std::max(1, int(list.ViewH() / RowH()) - 1); steps > 0; --steps) to = list.Next(to, dir);
+    }
+    if (to >= 0 && to != list.sel) {
+      list.Select(to);
+      list.Show(to);
+      UpdatePreview();
+    }
+    return true;
+  }
+  if (vk == VK_RIGHT && !v.actions.empty()) {
+    DWORD a = 0, b = 0;
+    SendMessageW(g.edit, EM_GETSEL, WPARAM(&a), LPARAM(&b));
+    const size_t len = g.query.size();
+    if ((a == len && b == len) || g.ring) {
+      SetOver({nullptr, int(v.actions[0].hotIdx)}, true);
+      return true;
+    }
+  }
+  if (vk == VK_LEFT && g.ring && g.over && !g.over.list && size_t(g.over.i) >= v.detailsHotFirst && size_t(g.over.i) < v.detailsHotLast) {
+    SetOver({});
+    return true;
+  }
+  Result const* r = Selected();
+  if (!r) return false;
+  if (vk == 'K' && ctrl) return SetOver({}), SelectedMenu(), true;
+  g.anchor = RectOf({&list, list.sel});
+  if (vk == 'C' && ctrl && !shift) {
+    DWORD a = 0, b = 0;
+    SendMessageW(g.edit, EM_GETSEL, WPARAM(&a), LPARAM(&b));
+    if (a != b) return false;
+    if (r->kind == Kind::Calc) return CopyClipboardText(r->target) ? Say(L"Copied") : Say(L"Clipboard busy", true), true;
+    if (r->kind == Kind::File) return CopyClipboardText(r->target) ? Say(L"Copied") : Say(L"Clipboard busy", true), true;
+  }
+  if (vk == 'E' && ctrl) {  // keep Ctrl+E as alias for Ctrl+O (Open file location)
+    for (auto& item : ResultActions(*r))
+      if (item.key.vk == 'O' && item.key.ctrl) return item.act(), true;
+  }
+  for (auto& item : ResultActions(*r))
+    if (item.key.vk == vk && item.key.ctrl == ctrl && item.key.shift == shift) return item.act(), true;
+  return false;
 }
 
 void ShowPreview(std::unique_ptr<FilePreview> p, unsigned gen) {
-  if (gen != v.fileGen || g.view != View::Files) return;
+  if (gen != v.fileGen) return;
   v.file = std::move(p);
-  PaintPreview();
+  RenderDetails();
 }
 
 void UpdateResults() {
   TurnPage();
   if (Visible() != Find || !v.list.clip) return;
-  const bool files = g.view == View::Files;
-  const float right = files ? std::floor((v.area.left + v.area.right) / 2) : v.area.right;  // half the width beside a preview
+  v.confirm.reset();
   const float top = v.area.top + (g.view == View::Root ? TabsH() : gap::xs);
-  if (v.list.view.right != right || v.list.view.top != top) {
+  const float listW = std::floor((v.area.right - v.area.left - gap::m) * .52f);
+  const float listRight = v.area.left + listW;
+  if (v.list.view.right != listRight || v.list.view.top != top) {
     v.tabs.Show(g.view == View::Root);
     v.list.Set({});
-    v.list.view.top = top, v.list.view.right = right;
+    v.list.view.top = top, v.list.view.right = listRight;
     v.list.clip.Offset(Snap(v.area.left, top));
     v.list.clip.Size({v.list.ViewW(), v.list.ViewH()});
+    v.detailsRect = {listRight + gap::m, top, v.area.right, v.area.bottom};
+    if (v.details) {
+      v.details.Offset(Snap(v.detailsRect.left, v.detailsRect.top));
+      v.details.Size({v.detailsRect.right - v.detailsRect.left, v.detailsRect.bottom - v.detailsRect.top});
+    }
   }
+
   g.results.clear();
   std::vector<Row> rows;
-  for (auto& s : g.view == View::Processes ? FindProcesses() : files ? FindFiles() : FindAll()) {
+  auto sections = g.view == View::Processes ? FindProcesses() : g.view == View::Files ? FindFiles() : FindAll();
+  for (auto& s : sections) {
     if (s.results.empty()) continue;
+    const bool isBest = s.title == L"Best match";
     rows.push_back(Heading(s.title));
     g.results.push_back({Kind::Section, s.title});
     for (auto& r : s.results) {
-      Row row = ResultRow(r);
-      row.act = [r] { ResultActions(r).front().act(); };
+      Row row = isBest ? BestMatchRow(r) : ResultRow(r);
+      const int idx = int(g.results.size());
+      row.act = [r, idx] {
+        v.list.Select(idx, false);
+        UpdatePreview();
+        ResultActions(r).front().act();
+      };
       row.menu = [r] { OpenMenu(ResultActions(r)); };
       rows.push_back(std::move(row));
       g.results.push_back(std::move(r));
     }
   }
-  if (rows.empty()) {
-    rows.push_back(Heading(g.procsLoading ? L"Loading" : g.query.empty() ? L"Type to search" : L"No results for \"" + g.query + L"\""));
-    g.results.push_back({Kind::Section, rows[0].name});
-  }
+  const bool empty = rows.empty();
+  ShowEmptyWebButton(empty, g.procsLoading ? L"Loading running processes\x2026" : g.query.empty() ? L"Type to search" : L"No results for \"" + g.query + L"\"");
   v.list.Set(std::move(rows));
-  if (v.list.sel < 0) v.list.Select(v.list.rows.size() > 1 ? v.list.Next(-1, 1) : -1, false);
+  if (v.list.sel < 0 && v.list.rows.size() > 1) v.list.Select(v.list.Next(-1, 1), false);
   UpdatePreview();
 }
 
 void AskFiles() {
   ++g.gen;
-  const bool more = g.view == View::Files || g.chip == ChipFiles, want = g.view == View::Files || (g.view == View::Root && g.set.files);
+  const bool more = g.view == View::Files || g.chip == ChipFiles;
+  const bool want = g.view == View::Files || (g.view == View::Root && g.set.files && (g.chip == ChipAll || g.chip == ChipFiles));
+  g.filesPending = want && !g.query.empty();
   FileSearch(g.hwnd, WM_APP_FILES, want ? g.query : L"", g.gen, g.iconPx, more ? 40 : 6);
 }
 
-void OnQuery() {  // EN_CHANGE from the edit control
+void OnQuery() {
   std::wstring q(GetWindowTextLengthW(g.edit), L'\0');
   GetWindowTextW(g.edit, q.data(), int(q.size()) + 1);
   if (g.renaming >= 0) return g.rename = std::move(q), UpdateField();
   if (q == g.query) return;
   g.query = std::move(q);
   CloseMenu();
+  CloseLetterGrid();
+  v.confirm.reset();
   SetOver({});
   if (v.list.clip) v.list.Select(-1), v.list.Scroll(0, false);
   const std::wstring_view body = ParsePrefix(g.query).body;
@@ -320,7 +566,7 @@ void OnQuery() {  // EN_CHANGE from the edit control
 }
 
 void SetChip(int chip) {
-  g.chip = Chip((chip + 4) % 4);
+  g.chip = Chip((chip + kTabCount) % kTabCount);
   v.tabs.Set(g.chip);
   AskFiles();
   if (v.list.clip) v.list.Select(-1), v.list.Scroll(0, false);
@@ -329,6 +575,7 @@ void SetChip(int chip) {
 
 void SetView(View view) {
   CloseMenu();
+  v.confirm.reset();
   SetOver({});
   g.view = view;
   g.files.clear(), g.recentFiles.clear(), g.procs.clear();
@@ -360,8 +607,13 @@ void SetView(View view) {
 
 void BuildSearch(wuc::ContainerVisual const& page, D2D1_RECT_F area) {
   v.area = area;
-  v.tabs.Build(page, area.left + gap::xs, area.top, {L"All", L"Apps", L"Files", L"Settings"}, kFind, 2, [](int i) { SetChip(i); });
+  const float top = area.top + TabsH();
+  const float listW = std::floor((area.right - area.left - gap::m) * .52f);
+  v.tabs.Build(page, area.left + gap::xs, area.top, {L"All", L"Apps", L"Files", L"Settings", L"Commands"}, kFind, 2, [](int i) { SetChip(i); });
   v.tabs.Set(g.chip);
-  v.list.Build(page, {area.left, area.top + TabsH(), area.right, area.bottom}, Find, 3);
-  v.previewRect = {std::floor((area.left + area.right) / 2), area.top + gap::xs, area.right, area.bottom};
+  v.list.Build(page, {area.left, top, area.left + listW, area.bottom}, Find, 3);
+  v.detailsRect = {area.left + listW + gap::m, top, area.right, area.bottom};
+  v.details = g.comp.CreateContainerVisual();
+  v.details.Size({v.detailsRect.right - v.detailsRect.left, v.detailsRect.bottom - v.detailsRect.top});
+  Place(page, v.details, v.detailsRect.left, v.detailsRect.top);
 }

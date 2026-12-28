@@ -219,10 +219,11 @@ void Hide() {
   g.openTime = 0;
   RemovePropW(g.hwnd, L"LiteStart.Open");
   if (GetCapture() == g.hwnd) ReleaseCapture();
+  HideTooltip();
   CloseMenu();
   SetOver({});
   StopCaret();
-  for (auto t : {kTimerFocus, kTimerStatus, kTimerBar}) KillTimer(g.hwnd, t);
+  for (auto t : {kTimerFocus, kTimerStatus, kTimerBar, kTimerTip}) KillTimer(g.hwnd, t);
   g.closing = true;
   static unsigned count = 0;
   Leave([n = ++count] {
@@ -328,21 +329,17 @@ static void DeleteWordLeft() {  // Ctrl+Backspace; the plain edit control would 
 
 // Keys reach the edit control, which keeps focus while the menu is open. Returns true when handled.
 static bool OnKey(UINT vk) {
-  const bool shift = GetKeyState(VK_SHIFT) < 0, ctrl = GetKeyState(VK_CONTROL) < 0, menu = g.menu.v != nullptr;
-  if (menu) {
-    switch (vk) {
-      case VK_ESCAPE: case VK_APPS: return CloseMenu(), true;
-      case VK_RETURN: return Activate(), true;
-      case VK_UP: case VK_DOWN: return Navigate(0, vk == VK_DOWN ? 1.f : -1.f), true;
-      case VK_TAB: return NextGroup(shift ? -1 : 1), true;
-      case VK_LEFT: case VK_RIGHT: return true;
-      case 'K': if (ctrl) return CloseMenu(), true;
-    }
+  const bool shift = GetKeyState(VK_SHIFT) < 0, ctrl = GetKeyState(VK_CONTROL) < 0;
+  if (MenuOpen()) {
+    if (vk == 'K' && ctrl) return CloseMenu(), true;
+    return MenuKey(vk);
   }
   const bool search = Visible() == Find && g.renaming < 0;
   switch (vk) {
     case VK_ESCAPE:
       if (g.dragging) EndDrag(false);
+      else if (ConfirmOpen()) CloseConfirm();
+      else if (CloseLetterGrid()) {}
       else if (g.renaming >= 0) EndRename(false);
       else if (!g.query.empty()) SetWindowTextW(g.edit, L"");
       else if (g.view != View::Root) SetView(View::Root);
@@ -358,11 +355,28 @@ static bool OnKey(UINT vk) {
       else if (search && g.view == View::Root) SetChip(g.chip + (shift ? -1 : 1));
       return true;
     case VK_UP: case VK_DOWN:
+      if (Bar() && !search && BarHomeKey(vk)) return true;
       if (!search || g.ring) return Navigate(0, vk == VK_DOWN ? 1.f : -1.f), true;
       return SearchKey(vk, ctrl, shift);
-    case VK_PRIOR: case VK_NEXT:
-      return search && SearchKey(vk, ctrl, shift);
+    case VK_PRIOR: case VK_NEXT: case VK_HOME: case VK_END:
+      if (Bar() && !search && BarHomeKey(vk)) return true;
+      if (search && !g.ring) return SearchKey(vk, ctrl, shift);
+      if (g.over.list) {
+        List* l = g.over.list;
+        int to = g.over.i;
+        if (vk == VK_HOME) to = l->Next(-1, 1);
+        else if (vk == VK_END) to = l->Next(int(l->rows.size()), -1);
+        else {
+          const int dir = vk == VK_NEXT ? 1 : -1;
+          for (int s = std::max(1, int(l->ViewH() / RowH()) - 1); s > 0; --s) to = l->Next(to, dir);
+        }
+        if (to >= 0) l->Show(to), SetOver({l, to}, true);
+        return true;
+      }
+      return false;
     case VK_LEFT: case VK_RIGHT:
+      if (Bar() && !search && BarHomeKey(vk)) return true;
+      if (search && SearchKey(vk, ctrl, shift)) return true;
       if (!g.ring) return false;
       return Navigate(vk == VK_RIGHT ? 1.f : -1.f, 0), true;
     case VK_F10:
@@ -380,7 +394,6 @@ static bool OnKey(UINT vk) {
       return SetView(View::Root), true;
   }
   if (!search || !ctrl || !SearchKey(vk, ctrl, shift)) return false;
-  if (menu) CloseMenu();
   return true;
 }
 
@@ -389,8 +402,10 @@ LRESULT CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   try {
     const bool key = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     if (key && wp == VK_RETURN && lp & 1 << 30) return 0;  // held down: it must not answer a question it just asked
+    if (msg == WM_CHAR && MenuOpen()) return MenuChar(wchar_t(wp)), 0;
     if (key && OnKey(UINT(wp))) return g.shown ? UpdateField() : void(), 0;
     if (msg == WM_CHAR && wcschr(L"\r\n\x1b\t\x01\x0b\x7f", wchar_t(wp))) return 0;
+    if (msg == WM_CHAR && g.ring && wp >= 32) SetOver({});  // typing while a list has focus returns focus to search
     const LRESULT r = CallWindowProcW(g.editProc, hwnd, msg, wp, lp);
     if ((key || msg == WM_CHAR) && g.shown) UpdateField();
     return r;
@@ -433,15 +448,16 @@ static void MouseMove(float x, float y) {
   OnMouse(x, y);
 }
 
-static bool OnText(float x, float y) { return !g.menu.v && In(FieldText(), x, y); }
+static bool OnText(float x, float y) { return !MenuOpen() && In(FieldText(), x, y); }
 
 static void MouseDown(float x, float y) {
+  HideTooltip();
   SetFocus(g.edit);
+  if (MenuOpen()) return CloseMenu();
   if (!In({0, 0, W, H}, x, y)) return Hide();  // in the shadow
   OnMouse(x, y);
-  if (g.menu.v && !g.over) return CloseMenu();
   SetCapture(g.hwnd);
-  if (!g.menu.v && GrabBar(x, y)) return;
+  if (GrabBar(x, y)) return;
   if (OnText(x, y)) {
     DWORD a = 0, b = 0;
     SendMessageW(g.edit, EM_GETSEL, WPARAM(&a), LPARAM(&b));
@@ -505,6 +521,7 @@ static LRESULT Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case kTimerCaret: return BlinkCaret(), 0;
         case kTimerBoost: return EndBoost(), 0;
         case kTimerBar: return BarTimer(), 0;
+        case kTimerTip: return TooltipTimer(), 0;
       }
       return 0;
     case WM_ACTIVATE:
@@ -548,8 +565,9 @@ static LRESULT Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_RBUTTONUP:
       if (!g.shown) return 0;
+      HideTooltip();
+      if (MenuOpen()) CloseMenu();
       if (!In({0, 0, W, H}, x, y)) return Hide(), 0;
-      if (g.menu.v && !Under(x, y)) CloseMenu();
       OnMouse(x, y);
       g.anchor = {x, y, x, y};
       Context(false);
@@ -570,7 +588,9 @@ static LRESULT Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return (*std::unique_ptr<std::function<void()>>(reinterpret_cast<std::function<void()>*>(lp)))(), 0;
     case WM_APP_FILES: {
       std::unique_ptr<std::vector<Result>> files(reinterpret_cast<std::vector<Result>*>(lp));
-      if (wp != g.gen || std::ranges::equal(g.files, *files, {}, &Result::target, &Result::target)) return 0;
+      if (wp != g.gen) return 0;
+      g.filesPending = false;
+      if (std::ranges::equal(g.files, *files, {}, &Result::target, &Result::target)) return UpdateResults(), 0;
       g.files = std::move(*files);
       UpdateResults();
       return 0;

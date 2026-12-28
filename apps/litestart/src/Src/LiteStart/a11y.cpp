@@ -6,7 +6,8 @@ struct Access : IAccessible {
   struct Item {
     std::wstring name, value;
     long role;
-    int checked;
+    int checked, expanded;
+    bool selected, disabled;
     D2D1_RECT_F r;  // panel DIPs
     bool visible;
   };
@@ -27,7 +28,8 @@ struct Access : IAccessible {
     Element const& e = *::Get(f);
     const auto r = RectOf(f);
     const bool seen = f.list ? Live(*f.list) && r.bottom > f.list->view.top && r.top < f.list->view.bottom : Live(g.hots[f.i]);
-    out = {e.name, e.value, e.role, e.checked, r, g.shown && seen};
+    const bool sel = f.list && f.list->sel == f.i;
+    out = {e.name, e.value, e.role, e.checked, e.expanded, sel, e.disabled, r, g.shown && seen};
     return true;
   }
   static LONG Count() {
@@ -83,7 +85,9 @@ struct Access : IAccessible {
     out->lVal = 0;
     if (Self(v)) return S_OK;
     if (!Get(v.lVal, it)) return E_INVALIDARG;
-    out->lVal = STATE_SYSTEM_FOCUSABLE | (it.visible ? 0 : STATE_SYSTEM_INVISIBLE) | (it.checked == 1 ? STATE_SYSTEM_CHECKED : 0);
+    out->lVal = (it.disabled ? STATE_SYSTEM_UNAVAILABLE : STATE_SYSTEM_FOCUSABLE) | (it.visible ? 0 : STATE_SYSTEM_INVISIBLE) |
+                (it.checked == 1 ? STATE_SYSTEM_CHECKED : 0) | (it.selected ? STATE_SYSTEM_SELECTED : 0) |
+                (it.expanded == 1 ? STATE_SYSTEM_EXPANDED : it.expanded == 0 ? STATE_SYSTEM_COLLAPSED : 0);
     VARIANT focus;
     if (SUCCEEDED(get_accFocus(&focus)) && focus.vt == VT_I4 && focus.lVal == v.lVal) out->lVal |= STATE_SYSTEM_FOCUSED;
     return S_OK;

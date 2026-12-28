@@ -16,7 +16,7 @@ using ms = std::chrono::milliseconds;
 
 constexpr UINT WM_APP_LOADED = WM_APP + 1, WM_APP_FILES = WM_APP + 2, WM_APP_PREVIEW = WM_APP + 3, WM_APP_APPS = WM_APP + 4, WM_APP_CALL = WM_APP + 5,
                WM_APP_DONE = WM_APP + 6, WM_APP_WINDOWS = WM_APP + 7;
-enum Timer : UINT_PTR { kTimerLoad = 1, kTimerRelease, kTimerFocus, kTimerCaret, kTimerBoost, kTimerStatus, kTimerBar };
+enum Timer : UINT_PTR { kTimerLoad = 1, kTimerRelease, kTimerFocus, kTimerCaret, kTimerBoost, kTimerStatus, kTimerBar, kTimerTip };
 
 enum Page { Home, Find };                                             // Home: the layout's first page. Find: the search view
 constexpr unsigned kHome = 1u << Home, kFind = 1u << Find, kEvery = ~0u;  // the pages a control is on
@@ -61,7 +61,9 @@ struct Element {  // something to hover, focus and press
   std::function<void()> act, menu;  // click or Enter; right click or the Menu key
   std::function<void(Drag, float x, float y)> drag;  // the mouse, in panel DIPs, once it moved away from the press
   long role = ROLE_SYSTEM_PUSHBUTTON;
-  int checked = -1;  // 0 or 1 for what can be on
+  int checked = -1;   // 0 or 1 for what can be on
+  int expanded = -1;  // 0 collapsed, 1 expanded
+  bool disabled = false;
 };
 
 struct Hot : Element {  // a control at a fixed place
@@ -70,6 +72,7 @@ struct Hot : Element {  // a control at a fixed place
   unsigned pages = kEvery;
   int group = 0;  // Tab goes from group to group, by number; the search box is 0
   bool off = false;
+  std::wstring tooltip;
   wuc::Visual v{nullptr};  // shown only on those pages
 };
 
@@ -113,6 +116,7 @@ struct List {
   wuc::ContainerVisual clip{nullptr}, body{nullptr}, stack{nullptr};
   Hover hover;
   Plate pick, bar, track, thumb;
+  std::function<void(float)> onScroll;
 
   void Build(wuc::ContainerVisual const& parent, D2D1_RECT_F at, Page on, int tabGroup);
   void Set(std::vector<Row> next, bool slide = false);  // slide: rows that stay move to their new place, new ones fade in
@@ -169,12 +173,15 @@ void Place(wuc::ContainerVisual const& parent, wuc::Visual const& v, float x, fl
 void Remove(wuc::Visual const& v);
 Hot& AddHot(D2D1_RECT_F r, std::wstring name, unsigned pages, int group, std::function<void()> act);
 Hot& IconButton(wuc::ContainerVisual const& parent, D2D1_RECT_F r, wchar_t const* glyph, std::wstring name, unsigned pages, int group, std::function<void()> act);
-Hot& Button(wuc::ContainerVisual const& parent, D2D1_RECT_F r, std::wstring label, unsigned pages, int group, std::function<void()> act, bool accent = false);
+Hot& Button(wuc::ContainerVisual const& parent, D2D1_RECT_F r, std::wstring label, unsigned pages, int group, std::function<void()> act, bool accent = false, bool critical = false);
 
 void BuildField(wuc::ContainerVisual const& parent, D2D1_RECT_F r, float radius, bool boxed);  // the search box. boxed: its own fill and accent line
+void ResizeField(D2D1_RECT_F r);
 void UpdateField();                            // after a change of its text, caret, prompt or view
 void BlinkCaret();                             // the caret's timer
 void StopCaret();
+void TooltipTimer();
+void HideTooltip();
 D2D1_RECT_F FieldText();                       // where clicks select text
 size_t FieldChar(float x);
 
@@ -213,11 +220,17 @@ struct MenuItem {
   Key key;            // shown at the right; whoever makes the items also handles it
   bool line = false;  // a separator above it
   bool danger = false;
+  bool disabled = false;
 };
 void OpenMenu(std::vector<MenuItem> items, bool keyboard = false);  // beside g.anchor. keyboard: starts on the first item
 void CloseMenu();
+bool MenuOpen();
+bool MenuKey(UINT vk);
+bool MenuChar(wchar_t ch);
 void AppMenu(std::wstring const& name, std::wstring const& target);
+void AccountMenu();
 void PowerMenu();
+void BarMoreMenu();
 
 // ---- pins: pins.cpp. The functions on a list of pins only change the list
 bool Pinned(std::wstring const& target);
@@ -241,11 +254,16 @@ float FooterH();
 void Say(std::wstring text, bool bad = false);  // a short message in the footer
 void MoveFooter(bool slide);           // to the panel's bottom
 bool FoldClassic();                    // closes the open folders; true when there were any
+bool CloseLetterGrid();                // closes the letter jump grid if open
 float2 BarSize();
 void BuildBar();
 void FillBar(bool slide = false);
 void DropBarView();
-void BarPage();                        // Bar's height for the page on screen
+void BarPage();                        // Bar's size for the page on screen
+bool BarHomeKey(UINT vk);              // Left/Right/Down on Bar's shelf when box is empty
+void AskConfirm(Result const& r);      // in-place confirm in the search details pane
+bool ConfirmOpen();
+void CloseConfirm();
 
 // ---- search: searchview.cpp
 void BuildSearch(wuc::ContainerVisual const& page, D2D1_RECT_F area);
@@ -272,6 +290,7 @@ struct Loaded {
   std::vector<Node> tree;  // Classic only
   std::vector<Usage> usage;
   std::vector<Entry> tasks;  // Control Panel tasks, for search
+  std::vector<PlaceItem> places;
   bool full = false;         // the app list was read again, not only run counts and recent files
 };
 int AppIndex(std::wstring const& target);
@@ -298,7 +317,9 @@ void SetEnabled(bool on);
 int Room();                              // window pixels around the panel, for its shadow
 void BuildPanel();                       // W × H: shadow, material, border and the layers in g
 void DropPanel();
-void SizePanel(float h, bool slide);     // Bar grows and shrinks
+extern float W, H;  // the panel, in DIPs
+void SizePanel(float w, float h, bool slide);  // Bar grows and shrinks
+inline void SizePanel(float h, bool slide) { SizePanel(W, h, slide); }
 void Fit();                              // sizes and places the window on g.mon and shows it
 void Enter(bool reopening);
 void Leave(std::function<void()> done);
@@ -358,6 +379,7 @@ struct State {
   std::vector<Node> tree;    // Classic's programs
   std::vector<Usage> usage;  // Windows' run counts
   std::vector<Entry> tasks;  // Control Panel tasks, for search
+  std::vector<PlaceItem> places;
   std::vector<OpenWindow> windows;  // for search, listed each time the menu opens
   std::wstring user;
   Bitmap avatar;
@@ -371,7 +393,7 @@ struct State {
   View view = View::Root;
   std::vector<Result> results, files, recentFiles;
   std::vector<ProcInfo> procs;
-  bool procsLoading = false;
+  bool procsLoading = false, filesPending = false;
   unsigned gen = 0;  // matches file results to the query that asked for them
   std::wstring status;
   bool statusBad = false;

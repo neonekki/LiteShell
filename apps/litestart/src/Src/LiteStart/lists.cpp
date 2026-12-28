@@ -39,6 +39,14 @@ std::vector<Entry> RecentItems(size_t most) {
 }
 
 // Windows' UserAssist run counts, plus apps opened from here: Windows does not count those on every PC.
+static bool IsClutterName(std::wstring_view name) {
+  std::wstring l(name);
+  CharLowerBuffW(l.data(), DWORD(l.size()));
+  for (auto w : {L"uninstall", L"readme", L"release notes", L"help", L"license", L"manual"})
+    if (l.find(w) != l.npos) return true;
+  return false;
+}
+
 std::vector<int> MostUsed(size_t most) {
   std::map<std::wstring, int> index;  // lowercase AppsFolder id -> g.apps index
   constexpr std::wstring_view prefix = L"shell:AppsFolder\\";
@@ -63,7 +71,7 @@ std::vector<int> MostUsed(size_t most) {
     }
   std::vector<int> out;
   for (auto& [i, s] : score)
-    if (!Pinned(g.apps[i].target)) out.push_back(i);  // those are on top already
+    if (!Pinned(g.apps[i].target) && !IsClutterName(g.apps[i].name)) out.push_back(i);  // pins are on top already
   std::sort(out.begin(), out.end(), [&](int a, int b) { return score[a] > score[b]; });
   if (out.size() > most) out.resize(most);
   return out;
@@ -90,7 +98,7 @@ static uint64_t s_recentAt = 0;   // when Windows last wrote a recent file, at t
 static uint64_t RecentAt() {
   WIN32_FILE_ATTRIBUTE_DATA files{};
   wchar_t dir[MAX_PATH];
-  if (Bar() && g.set.recent && SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_RECENT, nullptr, 0, dir))) GetFileAttributesExW(dir, GetFileExInfoStandard, &files);
+  if (g.set.recent && SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_RECENT, nullptr, 0, dir))) GetFileAttributesExW(dir, GetFileExInfoStandard, &files);
   return uint64_t(files.ftLastWriteTime.dwHighDateTime) << 32 | files.ftLastWriteTime.dwLowDateTime;
 }
 bool ListsOutdated() {
@@ -103,8 +111,8 @@ void StartLoad() {
   g.loading = true;
   const bool full = std::exchange(g.stale, false) || g.apps.empty();  // else only run counts and recent files
   s_recentAt = RecentAt();
-  std::thread([full, old = g.apps, tasks = g.tasks, oldTree = Classic() ? g.tree : std::vector<Node>{}, classic = Classic(), px = g.iconPx, hwnd = g.hwnd,
-               since = g.set.since, recent = g.set.recent && Bar()]() mutable {
+  std::thread([full, old = g.apps, tasks = g.tasks, oldPlaces = g.places, oldTree = Classic() ? g.tree : std::vector<Node>{}, classic = Classic(), px = g.iconPx, hwnd = g.hwnd,
+               since = g.set.since, recent = g.set.recent]() mutable {
     if (!old.empty()) {  // a reload while closed runs slowly on an efficient core; idle priority could starve it while it holds the heap's lock
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
       THREAD_POWER_THROTTLING_STATE slow{THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_EXECUTION_SPEED};
@@ -115,11 +123,13 @@ void StartLoad() {
     try {
       auto prev = std::move(old);  // released before the apartment closes
       auto prevTree = std::move(oldTree);
+      auto prevPlaces = std::move(oldPlaces);
       loaded.reset(new Loaded{LoadApps(prev, px, since, full), recent ? LoadRecent(8, px) : std::vector<Entry>{}});
       loaded->full = full;
       loaded->usage = LoadUsage();
       if (classic) loaded->tree = full || prevTree.empty() ? LoadPrograms(prevTree, loaded->apps, px) : std::move(prevTree);
       loaded->tasks = tasks.empty() ? LoadTasks() : std::move(tasks);  // Windows' list does not change
+      loaded->places = prevPlaces.empty() ? LoadPlaces(px) : std::move(prevPlaces);
     } catch (...) {
       LogError(L"loading the apps");
     }
@@ -144,15 +154,19 @@ void TakeLoaded(std::unique_ptr<Loaded> loaded) {
   if (loaded->full) s_listedAt = GetTickCount64();
   // Run counts change with every program started; only the most used list shows them.
   const bool sameUse = !g.set.mostUsed || std::ranges::equal(g.usage, loaded->usage, [](Usage const& x, Usage const& y) { return x.id == y.id && x.count == y.count; });
-  const bool changed = !sameUse || !Same(g.apps, loaded->apps) || !Same(g.recent, loaded->recent) || !Same(g.tree, loaded->tree);
+  const bool placesNew = g.places.empty() && !loaded->places.empty();
+  const bool changed = placesNew || !sameUse || !Same(g.apps, loaded->apps) || !Same(g.recent, loaded->recent) || !Same(g.tree, loaded->tree);
   g.apps = std::move(loaded->apps);
   g.recent = std::move(loaded->recent);
   g.tree = std::move(loaded->tree);
   g.usage = std::move(loaded->usage);
   g.tasks = std::move(loaded->tasks);
+  if (!loaded->places.empty()) g.places = std::move(loaded->places);
   if (!g.set.hasPins && !g.apps.empty()) FirstRunPins();
+  if (placesNew) g.dirty = true;
   if (changed) g.outdated = true;
   if (std::exchange(g.showOnLoad, false)) Show();
+  else if (placesNew && g.shown && !g.pressed) Rebuild();
   else if (g.outdated && g.shown && !g.pressed) Refresh();
 }
 
@@ -183,7 +197,7 @@ static void Tell(std::wstring const& text, bool bad) {
 
 static void Start(Result const& r, Act act) {
   Run(g.hwnd, WM_APP_DONE, r, act);  // before the menu closes: it may still hand the foreground on
-  const bool stays = act == Act::Recycle || (act == Act::Open && (r.kind == Kind::Calc || r.kind == Kind::Process || r.kind == Kind::Command));
+  const bool stays = act == Act::Recycle || act == Act::Close || (act == Act::Open && (r.kind == Kind::Calc || r.kind == Kind::Process || r.kind == Kind::Command));
   if (!stays) Hide();
 }
 
@@ -194,6 +208,7 @@ void Do(Result const& r, Act act) {
     if (r.target == L"open_settings") return OpenHub();
   }
   if (!r.confirm || act != Act::Open) return Start(r, act);
+  if (Visible() == Find) return AskConfirm(r);
   OpenMenu({{r.kind == Kind::Process ? L"\xE711" : L"\xE74D", {}, r.kind == Kind::Process ? L"End " + r.name : r.name, [r] { Start(r, Act::Open); }, nullptr, {VK_RETURN}, false, true},
             {L"\xE72B", {}, L"Cancel", nullptr, nullptr, {VK_ESCAPE}}}, true);
 }
@@ -208,6 +223,10 @@ void TakeDone(std::unique_ptr<Done> done) {
   if (done->ok && done->act == Act::Recycle) {
     for (auto* list : {&g.files, &g.recentFiles}) std::erase_if(*list, [&](Result const& f) { return f.target == r.target; });
     text = r.name + L" is in the Recycle Bin";
+    UpdateResults();
+  } else if (done->ok && r.kind == Kind::Window && done->act == Act::Close) {
+    std::erase_if(g.windows, [&](OpenWindow const& w) { return std::to_wstring(uintptr_t(w.hwnd)) == r.target; });
+    text = L"Closed " + r.name;
     UpdateResults();
   } else if (done->ok && r.kind == Kind::Process) {
     std::erase_if(g.procs, [&](ProcInfo const& p) { return std::to_wstring(p.pid) == r.target; });

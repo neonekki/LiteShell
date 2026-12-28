@@ -438,6 +438,36 @@ std::wstring UserName() {
   return GetUserNameW(name, &n) ? name : L"User";
 }
 
+std::vector<PlaceItem> LoadPlaces(int iconPx) {
+  auto wic = create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);
+  struct Spec { KNOWNFOLDERID const* id; wchar_t const *fallback, *target, *glyph; bool sep; };
+  static const Spec kSpecs[] = {
+      {&FOLDERID_Documents, L"Documents", L"shell:Personal", L"\xE8A5", false},
+      {&FOLDERID_Downloads, L"Downloads", L"shell:Downloads", L"\xE896", false},
+      {&FOLDERID_Pictures, L"Pictures", L"shell:My Pictures", L"\xE91B", false},
+      {&FOLDERID_Music, L"Music", L"shell:My Music", L"\xEC4F", false},
+      {&FOLDERID_Videos, L"Videos", L"shell:My Video", L"\xE714", false},
+      {&FOLDERID_ComputerFolder, L"This PC", L"shell:MyComputerFolder", L"\xE977", true},
+      {&FOLDERID_ControlPanelFolder, L"Control Panel", L"shell:ControlPanelFolder", L"\xE770", false},
+      {nullptr, L"Run", L"shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}", L"\xE756", false},
+  };
+  std::vector<PlaceItem> out;
+  for (auto const& s : kSpecs) {
+    PlaceItem p{s.fallback, s.target, s.glyph, nullptr, s.sep};
+    com_ptr<IShellItem> item;
+    HRESULT hr = s.id ? SHGetKnownFolderItem(*s.id, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(item.put()))
+                      : SHCreateItemFromParsingName(s.target, nullptr, IID_PPV_ARGS(item.put()));
+    if (SUCCEEDED(hr) && item) {
+      PWSTR name = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &name)) && *name) p.name = name;
+      CoTaskMemFree(name);
+      if (wic) p.icon = IconOf(wic.get(), item.get(), iconPx);
+    }
+    out.push_back(std::move(p));
+  }
+  return out;
+}
+
 Bitmap UserPicture() {
   HANDLE token;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return nullptr;
@@ -450,8 +480,11 @@ Bitmap UserPicture() {
   if (!ok) return nullptr;
   std::wstring key = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AccountPicture\\Users\\" + std::wstring(sid);
   LocalFree(sid);
-  wchar_t path[MAX_PATH];
-  DWORD size = sizeof path;
-  if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), L"Image96", RRF_RT_REG_SZ, nullptr, path, &size) != ERROR_SUCCESS) return nullptr;
-  return LoadImageFile(path);
+  for (auto val : {L"Image1080", L"Image448", L"Image240", L"Image208", L"Image192", L"Image96", L"Image64", L"Image48", L"Image32"}) {
+    wchar_t path[MAX_PATH];
+    DWORD size = sizeof path;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), val, RRF_RT_REG_SZ, nullptr, path, &size) == ERROR_SUCCESS)
+      if (auto bmp = LoadImageFile(path)) return bmp;
+  }
+  return nullptr;
 }

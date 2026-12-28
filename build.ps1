@@ -41,7 +41,7 @@ Start-Part LiteStart $start @(
 Start-Part LiteSnip "$root\apps\litesnip" 'call .\build.cmd'   # Lited too, and the unit tests
 Start-Part LiteBar "$root\apps\litebar" @(
     'call .\build.bat'
-    "$cl /Fo`"$tests\\`" /Fe`"$tests\settings_test.exe`" tests\settings_test.cpp `"$ini`" advapi32.lib userenv.lib"
+    "$cl /utf-8 /std:c++17 /Fo`"$tests\\`" /Fe`"$tests\settings_test.exe`" tests\settings_test.cpp `"$ini`" user32.lib advapi32.lib"
     "`"$tests\settings_test.exe`""
 )
 Start-Part Setup "$root\installer" 'call .\build.cmd'
