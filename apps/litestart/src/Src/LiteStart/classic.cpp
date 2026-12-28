@@ -61,8 +61,14 @@ bool CloseAllApps() {
   return true;
 }
 
+static bool CollapseTree(std::vector<Node>& nodes) {
+  bool any = false;
+  for (auto& n : nodes) any |= std::exchange(n.open, false), any |= CollapseTree(n.kids);
+  return any;
+}
+
 bool FoldClassic() {
-  const bool had = !s_open.empty() || v.gridOpen || v.allApps;
+  const bool had = !s_open.empty() || v.gridOpen || v.allApps || CollapseTree(g.tree);
   s_open.clear();
   CloseLetterGrid();
   if (v.allApps) v.allApps = false;
@@ -342,19 +348,44 @@ static void SetLiteAllApps(bool on) {
     v.list.view = r;
     v.list.clip.Offset(Snap(r.left, r.top));
     v.list.clip.Size({v.list.ViewW(), v.list.ViewH()});
+    v.list.track.Put({v.list.ViewW() - 12, 0, v.list.ViewW(), v.list.ViewH()});
     v.list.Scroll(0, false);
   }
   if (v.allBtn) v.allBtn.IsVisible(!on);
   if (v.backBtn) v.backBtn.IsVisible(on);
   if (v.allHot < g.hots.size()) g.hots[v.allHot].off = on;
   if (v.backHot < g.hots.size()) g.hots[v.backHot].off = !on;
-  if (v.sticky) Place(g.pages[Home], v.sticky, r.left, r.top);
+  if (v.sticky) v.sticky.Offset(Snap(r.left, r.top));
   if (v.stickyHot < g.hots.size()) {
     const float stickyH = std::round(32 * textScale);
     g.hots[v.stickyHot].r = {r.left, r.top, r.right - 12, r.top + stickyH};
   }
   SetOver({});
   FillClassic(true);
+}
+
+static void AppendTreeNodes(std::vector<Node>& nodes, float indent, std::vector<Row>& rows) {
+  for (auto& n : nodes) {
+    if (!n.folder) {
+      Row r = AppRow(n.e, L"tree", indent, false);
+      rows.push_back(std::move(r));
+      continue;
+    }
+    Row r = TextRow({n.e.icon, L"\xE8B7", n.e.name, {}, {}, 0, 0, indent, n.open ? L"\xE70D" : L"\xE76C"});
+    r.key = L"tdir\n" + n.e.target + (n.open ? L"\n1" : L"\n0");
+    r.value = n.open ? L"Folder, open" : L"Folder, closed";
+    r.expanded = n.open ? 1 : 0;
+    Node* ptr = &n;
+    r.act = [ptr] {
+      ptr->open = !ptr->open;
+      Refresh(true);
+    };
+    r.menu = [t = n.e.target, name = n.e.name] {
+      OpenMenu({{L"\xE838", {}, L"Open folder in Explorer", [name, t] { Open(name, t); }}});
+    };
+    rows.push_back(std::move(r));
+    if (n.open) AppendTreeNodes(n.kids, indent + 16.f, rows);
+  }
 }
 
 void FillClassic(bool slide) {
@@ -383,48 +414,26 @@ void FillClassic(bool slide) {
       return;
     }
 
-    // Classic Lite Home: clean direct list (Pinned -> thin divider -> Most used -> optional Recent), matching litestart-classic.png
-    v.firstPin = 0;
-    v.pinsTop = 0;
-    std::set<std::wstring> pinnedTargets;
-    for (size_t p = 0; p < g.set.pins.size(); ++p) {
-      Pin const& pin = g.set.pins[p];
-      std::vector<int> found;
-      for (auto& target : pin.apps)
-        if (const int i = AppIndex(target); i >= 0) found.push_back(i), pinnedTargets.insert(target);
-      if (found.empty()) continue;
-      if (!pin.folder.empty()) {
-        const std::wstring id = L"pin\n" + pin.apps.front();
-        rows.push_back(FolderRow(pin.folder, nullptr, id, 0, [p, id] { FolderPinMenu(p, id); }));
-        if (s_open.contains(id))
-          for (int i : found) rows.push_back(AppRow(g.apps[i], id, gap::l));
-        continue;
-      }
-      rows.push_back(AppRow(g.apps[found[0]], L"pin"));
-    }
-    v.pinsBottom = float(rows.size()) * RowH();
-    const bool open = std::ranges::any_of(s_open, [](auto const& id) { return id.starts_with(L"pin\n"); });
-    for (size_t p = 0, row = 0; p < g.set.pins.size() && !open; ++p) {
-      if (std::ranges::none_of(g.set.pins[p].apps, [](auto const& t) { return AppIndex(t) >= 0; })) continue;
-      v.pins.push_back(p);
-      rows[row++].drag = [p](Drag what, float, float y) { DragPin(p, what, y); };
-    }
-
+    // Classic Lite Home: no pinned section — Most used apps on top, thin divider, then Start menu Programs (apps + expandable folders).
     if (g.set.mostUsed) {
-      std::vector<int> used;
-      for (int i : MostUsed(10))
-        if (!pinnedTargets.contains(g.apps[i].target) && used.size() < 6) used.push_back(i);
-      if (!used.empty()) {
-        if (!rows.empty()) rows.push_back(DividerRow(L"div-used"));
-        for (int i : used) rows.push_back(AppRow(g.apps[i], L"used", 0, true));
+      std::vector<int> used = MostUsed(6);
+      static constexpr wchar_t const* kClassicTools[] = {L"Notepad", L"Task Manager", L"Paint", L"Command Prompt",
+                                                         L"Snipping Tool", L"Calculator", L"File Explorer"};
+      for (auto name : kClassicTools) {
+        if (used.size() >= 6) break;
+        for (size_t i = 0; i < g.apps.size(); ++i)
+          if (g.apps[i].name == name && std::ranges::find(used, int(i)) == used.end()) {
+            used.push_back(int(i));
+            break;
+          }
       }
+      for (int i : used) rows.push_back(AppRow(g.apps[i], L"used", 0, false));
     }
-    if (g.set.recent && !g.recent.empty()) {
-      if (!rows.empty()) rows.push_back(DividerRow(L"div-rec"));
-      for (size_t i = 0; i < std::min<size_t>(g.recent.size(), 4); ++i) rows.push_back(RecentFileRow(g.recent[i]));
-    }
-    if (rows.empty()) {
-      for (size_t i = 0; i < std::min<size_t>(g.apps.size(), 10); ++i) rows.push_back(AppRow(g.apps[i], L"top", 0, true));
+    if (!g.tree.empty()) {
+      if (!rows.empty()) rows.push_back(DividerRow(L"div-tree"));
+      AppendTreeNodes(g.tree, 0, rows);
+    } else if (rows.empty()) {
+      for (size_t i = 0; i < std::min<size_t>(g.apps.size(), 12); ++i) rows.push_back(AppRow(g.apps[i], L"top", 0, false));
     }
     v.list.Set(std::move(rows), slide);
     v.stickyChar = 0;
@@ -556,12 +565,12 @@ static void BuildLiteSide(wuc::ContainerVisual const& page, float x, float top, 
   Hot& uh = AddHot({x, top, x + sw, top + userH}, g.user + L", account menu", kHome, 2, [] { AccountMenu(); });
   uh.radius = ItemRadius();
 
-  // Translucent rounded Places card filling down to level with the All apps row
+  // Translucent rounded Places card filling down to level with the All apps row (borderless like original Classic)
   const float cardTop = top + userH + 8.f;
   const float cardH = std::max(120.f, bottom - cardTop);
   Place(page, Paint(sw, cardH, [sw, cardH](DC* dc) {
-          Fill(dc, {0, 0, sw, cardH}, 12.f, look.c.layer);
-          Outline(dc, {0, 0, sw, cardH}, 12.f, look.c.cardStroke);
+          Fill(dc, {0, 0, sw, cardH}, 16.f, look.c.layer);
+          if (look.highContrast) Outline(dc, {0, 0, sw, cardH}, 16.f, look.c.text);
         }), x, cardTop);
 
   const float innerPad = 6.f;
@@ -586,7 +595,7 @@ static void BuildLiteSide(wuc::ContainerVisual const& page, float x, float top, 
 }
 
 static void BuildClassicLite() {
-  const float pad = g.set.compact ? 12.f : 16.f;
+  const float pad = g.set.compact ? 12.f : 18.f;
   const float gapY = g.set.compact ? 8.f : 10.f;
   const float footH = std::round((g.set.compact ? 38.f : 42.f) * std::max(1.f, textScale * .85f));
   const float footY = H - pad - footH;

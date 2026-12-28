@@ -70,8 +70,9 @@ std::vector<int> MostUsed(size_t most) {
       runs += uint32_t(8 - k), last = std::max(last, g.set.used[k].second);
     }
   std::vector<int> out;
+  const bool skipPins = !(Classic() && Lite());
   for (auto& [i, s] : score)
-    if (!Pinned(g.apps[i].target) && !IsClutterName(g.apps[i].name)) out.push_back(i);  // pins are on top already
+    if ((!skipPins || !Pinned(g.apps[i].target)) && !IsClutterName(g.apps[i].name)) out.push_back(i);  // pins are on top when shown
   std::sort(out.begin(), out.end(), [&](int a, int b) { return score[a] > score[b]; });
   if (out.size() > most) out.resize(most);
   return out;

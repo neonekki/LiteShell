@@ -67,10 +67,13 @@ static wuc::CompositionBrush Backdrop(wuc::CompositionBrush const& behind, unsig
 float PanelRadius() {
   if (!Lite()) return kPanelRadius;
   if (Bar()) return g.set.compact ? 12.f : 14.f;
-  return g.set.compact ? 14.f : 18.f;
+  return g.set.compact ? 28.f : 34.f;
 }
 
-float ItemRadius() { return Lite() ? 8.f : kRadius; }
+float ItemRadius() {
+  if (!Lite()) return kRadius;
+  return Bar() ? 10.f : 12.f;
+}
 
 static wuc::CompositionBrush MaterialBrush() {
   LiteMaterial const& m = look.c.panel;
@@ -166,7 +169,8 @@ void BuildPanel() {
   v.edge.Offset({v.px / 2, v.px / 2});
   v.edge.CornerRadius({rad - v.px / 2, rad - v.px / 2});
   auto line = g.comp.CreateSpriteShape(v.edge);
-  line.StrokeBrush(g.comp.CreateColorBrush(WinColor(look.c.panelStroke)));
+  const unsigned stroke = Lite() && !look.highContrast ? Fade(look.c.panelStroke, .5f) : look.c.panelStroke;
+  line.StrokeBrush(g.comp.CreateColorBrush(WinColor(stroke)));
   line.StrokeThickness(v.px);
   v.border.Shapes().Append(line);
   g.slide.Children().InsertAtTop(v.border);

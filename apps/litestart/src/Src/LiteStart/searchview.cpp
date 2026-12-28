@@ -103,6 +103,7 @@ void DrawKeycap(DC* dc, std::wstring_view label, float rightX, float midY) {
 }
 
 bool LiteShowsTabs() { return Lite() && Classic() && g.view == View::Root; }
+bool HasDetailsPane() { return !Lite() || Bar(); }
 
 MenuItem CopyItem(wchar_t const* label, std::wstring text, Key key = {'C', true, false}, bool line = false) {
   return {L"\xE8C8", {}, label, [text = std::move(text)] { CopyClipboardText(text) ? Say(L"Copied") : Say(L"Clipboard busy", true); }, nullptr, key, line};
@@ -125,16 +126,17 @@ void RunConfirmed(Result const& r) {
 }
 
 void RenderDetails() {
-  if (Lite() || !v.details) return;
+  if (!HasDetailsPane() || !v.details) return;
   ClearDetailsHots();
   const auto dr = v.detailsRect;
   const float w = dr.right - dr.left, h = dr.bottom - dr.top;
   if (w < 120 || h < 120) return;
 
-  // Card background
-  Place(v.details, Paint(w, h, [w, h](DC* dc) {
-          Fill(dc, {0, 0, w, h}, kPanelRadius, look.c.layer);
-          Outline(dc, {0, 0, w, h}, kPanelRadius, look.c.cardStroke);
+  // Card background (borderless & rounder in Lite mode)
+  const float cardRad = Lite() ? 12.f : kPanelRadius;
+  Place(v.details, Paint(w, h, [w, h, cardRad](DC* dc) {
+          Fill(dc, {0, 0, w, h}, cardRad, look.c.layer);
+          if (!Lite() || look.highContrast) Outline(dc, {0, 0, w, h}, cardRad, look.highContrast ? look.c.text : look.c.cardStroke);
         }), 0, 0);
 
   Result const* r = Selected();
@@ -217,7 +219,7 @@ void RenderDetails() {
           }), rx, y);
     const size_t idx = g.hots.size();
     Hot& hot = AddHot({dr.left + rx, dr.top + y, dr.left + rx + rw, dr.top + y + rowH}, it.label, kFind, 4, it.act);
-    hot.radius = kRadius;
+    hot.radius = ItemRadius();
     v.actions.push_back({idx, it.act});
     y += rowH + gap::xs;
   }
@@ -241,7 +243,7 @@ void RenderDetails() {
 }
 
 void UpdatePreview() {
-  if (Lite()) return;
+  if (!HasDetailsPane()) return;
   Result const* r = Selected();
   const std::wstring path = r && r->kind == Kind::File ? r->target : L"";
   if (path != v.filePath) {
@@ -460,7 +462,7 @@ wchar_t const* SearchPrompt() {
 }
 
 void AskConfirm(Result const& r) {
-  if (Lite()) {
+  if (!HasDetailsPane()) {
     const std::wstring actLabel = r.kind == Kind::Process ? L"End " + r.name : r.name;
     g.anchor = RectOf({&v.list, v.list.sel});
     OpenMenu({
@@ -570,7 +572,7 @@ bool SearchKey(UINT vk, bool ctrl, bool shift) {
     }
     return true;
   }
-  if (vk == VK_RIGHT && !Lite() && !v.actions.empty()) {
+  if (vk == VK_RIGHT && HasDetailsPane() && !v.actions.empty()) {
     DWORD a = 0, b = 0;
     SendMessageW(g.edit, EM_GETSEL, WPARAM(&a), LPARAM(&b));
     const size_t len = g.query.size();
@@ -579,7 +581,7 @@ bool SearchKey(UINT vk, bool ctrl, bool shift) {
       return true;
     }
   }
-  if (vk == VK_LEFT && !Lite() && g.ring && g.over && !g.over.list && size_t(g.over.i) >= v.detailsHotFirst && size_t(g.over.i) < v.detailsHotLast) {
+  if (vk == VK_LEFT && HasDetailsPane() && g.ring && g.over && !g.over.list && size_t(g.over.i) >= v.detailsHotFirst && size_t(g.over.i) < v.detailsHotLast) {
     SetOver({});
     return true;
   }
@@ -624,13 +626,20 @@ void UpdateResults() {
 
   if (Lite()) {
     const bool showTabs = LiteShowsTabs();
+    const bool withDetails = HasDetailsPane();
     const float top = v.area.top + (showTabs ? TabsH() : 0.f);
+    const float listRight = withDetails ? v.area.left + std::floor((v.area.right - v.area.left - gap::m) * .52f) : v.area.right;
     if (v.tabs.labels) v.tabs.Show(showTabs);
-    if (v.list.view.top != top || v.list.view.right != v.area.right) {
+    if (v.list.view.top != top || v.list.view.right != listRight) {
       v.list.Set({});
-      v.list.view = {v.area.left, top, v.area.right, v.area.bottom};
+      v.list.view = {v.area.left, top, listRight, v.area.bottom};
       v.list.clip.Offset(Snap(v.area.left, top));
       v.list.clip.Size({v.list.ViewW(), v.list.ViewH()});
+      if (withDetails && v.details) {
+        v.detailsRect = {listRight + gap::m, top, v.area.right, v.area.bottom};
+        v.details.Offset(Snap(v.detailsRect.left, v.detailsRect.top));
+        v.details.Size({v.detailsRect.right - v.detailsRect.left, v.detailsRect.bottom - v.detailsRect.top});
+      }
     }
     g.results.clear();
     std::vector<Row> rows;
@@ -642,6 +651,7 @@ void UpdateResults() {
         const int idx = int(g.results.size());
         row.act = [r, idx] {
           v.list.Select(idx, false);
+          UpdatePreview();
           ResultActions(r).front().act();
         };
         row.menu = [r] { OpenMenu(ResultActions(r)); };
@@ -659,6 +669,7 @@ void UpdateResults() {
           const int idx = int(g.results.size());
           row.act = [r, idx] {
             v.list.Select(idx, false);
+            UpdatePreview();
             ResultActions(r).front().act();
           };
           row.menu = [r] { OpenMenu(ResultActions(r)); };
@@ -671,7 +682,7 @@ void UpdateResults() {
     ShowEmptyWebButton(empty, g.procsLoading ? L"Loading running processes\x2026" : g.query.empty() ? L"Type to search" : L"No results for \"" + g.query + L"\"");
     v.list.Set(std::move(rows));
     if (v.list.sel < 0 && !v.list.rows.empty()) v.list.Select(v.list.Next(-1, 1), false);
-    if (Bar()) BarSearchHeight(empty ? 110.f : v.list.height);
+    UpdatePreview();
     return;
   }
 
@@ -789,14 +800,24 @@ void BuildSearch(wuc::ContainerVisual const& page, D2D1_RECT_F area) {
   v.area = area;
   if (Lite()) {
     const bool showTabs = LiteShowsTabs();
+    const bool withDetails = HasDetailsPane();
     const float top = area.top + (showTabs ? TabsH() : 0.f);
     if (Classic()) {
       v.tabs.Build(page, area.left, area.top, {L"All", L"Apps", L"Files", L"Settings", L"Commands"}, kFind, 2, [](int i) { SetChip(i); });
       v.tabs.Set(g.chip);
       v.tabs.Show(showTabs);
     }
-    v.list.Build(page, {area.left, top, area.right, area.bottom}, Find, 3);
-    v.details = nullptr;
+    if (withDetails) {
+      const float listW = std::floor((area.right - area.left - gap::m) * .52f);
+      v.list.Build(page, {area.left, top, area.left + listW, area.bottom}, Find, 3);
+      v.detailsRect = {area.left + listW + gap::m, top, area.right, area.bottom};
+      v.details = g.comp.CreateContainerVisual();
+      v.details.Size({v.detailsRect.right - v.detailsRect.left, v.detailsRect.bottom - v.detailsRect.top});
+      Place(page, v.details, v.detailsRect.left, v.detailsRect.top);
+    } else {
+      v.list.Build(page, {area.left, top, area.right, area.bottom}, Find, 3);
+      v.details = nullptr;
+    }
     return;
   }
   const float top = area.top + TabsH();

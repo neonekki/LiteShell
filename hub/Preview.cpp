@@ -662,7 +662,7 @@ void DrawLiteClassic(Ink const& d, LiteLook const& l, bool compact)
     d.Glyph(sx + 21, pad + 21, L'\xEA8C', 16, Opaque(l.onAccent));
     d.Name(sx + 49, pad + 21, UserName(), 14, d.c.text, 0, true);
     const double cardTop = pad + 50, cardH = bottom - cardTop;
-    d.Box(sx, cardTop, sw, cardH, 12, d.c.layer, d.c.cardStroke);
+    d.Box(sx, cardTop, sw, cardH, 16, d.c.layer, l.highContrast ? d.c.text : 0);
     static constexpr struct { wchar_t g; wchar_t const* n; } kP[] = {
         { L'\xE8A5', L"Documents" }, { L'\xE896', L"Downloads" }, { L'\xE91B', L"Pictures" }, { L'\xEC4F', L"Music" },
         { L'\xE714', L"Videos" }, { L'\xE977', L"This PC" }, { L'\xE713', L"Settings" }, { L'\xE756', L"Run..." },
@@ -676,7 +676,7 @@ void DrawLiteClassic(Ink const& d, LiteLook const& l, bool compact)
 
     // Bottom pill search bar + Settings & Power icons
     const double fieldW = w - 2 * pad - 90;
-    d.Box(pad, footY, fieldW, foot, foot / 2, d.c.layer, l.highContrast ? d.c.text : d.c.controlStroke);
+    d.Box(pad, footY, fieldW, foot, foot / 2, d.c.layer, l.highContrast ? d.c.text : 0);
     d.Glyph(pad + 22, footY + foot / 2, L'\xE721', 15, d.c.text2);
     d.Name(pad + 42, footY + foot / 2, L"Search apps, settings and files", 14, d.c.text2);
     d.Glyph(w - pad - 60, footY + foot / 2, L'\xE713', 16, d.c.text);

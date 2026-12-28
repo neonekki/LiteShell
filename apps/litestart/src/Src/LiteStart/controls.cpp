@@ -404,7 +404,8 @@ void BuildField(wuc::ContainerVisual const& parent, D2D1_RECT_F r, float radius,
   if (boxed)
     Place(parent, Paint(w, h, [&](DC* dc) {
             Fill(dc, {0, 0, w, h}, radius, Lite() ? look.c.layer : look.c.field);
-            Outline(dc, {0, 0, w, h}, radius, look.highContrast ? look.c.text : look.c.controlStroke);
+            if (!Lite() || look.highContrast)
+              Outline(dc, {0, 0, w, h}, radius, look.highContrast ? look.c.text : look.c.controlStroke);
             if (!Lite()) {
               dc->PushAxisAlignedClip({0, h - 2, w, h}, D2D1_ANTIALIAS_MODE_ALIASED);  // the accent line follows the round corners
               Fill(dc, {0, 0, w, h}, radius, Accent());

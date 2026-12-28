@@ -20,7 +20,7 @@ struct {
   wuc::ContainerVisual shelfClip{nullptr}, shelfRow{nullptr};
   wuc::SpriteVisual divider{nullptr};
   List homeList;  // Bar Lite: single-column Pinned + Recent list when Down is pressed on empty box
-  size_t moreHot = 0;
+  size_t moreHot = 0, gearHot = 0, powerHot = 0;
   size_t shelfFirst = 0, shelfCount = 0;
   std::vector<ShelfItem> items;
   int shelfFirstCol = 0;  // first visible tile index (whole-tile scrolling, never half-clipped)
@@ -39,17 +39,17 @@ float ShelfH() { return std::round(96 * std::max(1.f, textScale * .85f)); }
 float SmallH() { return FieldH() + 1 + ShelfH(); }
 float MaxW(float want) { return std::min(want, std::floor((g.work.right - g.work.left) / g.scale - 2 * gap::m)); }
 float MaxH(float want) { return std::min(want, std::floor((g.work.bottom - g.work.top) / g.scale * .82f - 2 * gap::m)); }
-float LiteBarW() { return MaxW(g.set.compact ? 580.f : 640.f); }
-float LiteBarMaxH() { return MaxH(g.set.compact ? 380.f : 440.f); }
+float LiteBarSmallW() { return MaxW(g.set.compact ? 580.f : 640.f); }
+float LiteBarBigW() { return MaxW(g.set.compact ? 680.f : 760.f); }
+float LiteBarBigH() { return MaxH(g.set.compact ? 460.f : 520.f); }
+
+float LiteCurrentW() { return Visible() == Find ? LiteBarBigW() : LiteBarSmallW(); }
 
 float LiteCurrentH() {
   const float fh = FieldH();
-  if (Visible() == Find) {
-    const float body = std::max(56.f, v.liteSearchH);
-    return std::min(LiteBarMaxH(), fh + 1.f + 6.f + body + 8.f);
-  }
+  if (Visible() == Find) return LiteBarBigH();
   if (v.expanded && v.homeList.height > 0) {
-    const float body = std::min(v.homeList.height, LiteBarMaxH() - fh - 15.f);
+    const float body = std::min(v.homeList.height, LiteBarBigH() - fh - 15.f);
     return fh + 1.f + 6.f + body + 8.f;
   }
   return fh;
@@ -91,7 +91,22 @@ void UpdateShelfScroll(int focusIdx) {
 void PlaceChrome(float w, bool slide) {
   const float fh = FieldH();
   if (Lite()) {
-    if (v.divider) v.divider.IsVisible(H > fh + 2.f);
+    const float btnSz = 36.f, my = (fh - btnSz) / 2;
+    const float pwrX = w - 10.f - btnSz;
+    const float gearX = pwrX - 4.f - btnSz;
+    ResizeField({gap::xs, 0, gearX - 4.f, fh});
+    auto moveBtn = [&](size_t idx, float x) {
+      if (idx >= g.hots.size()) return;
+      Hot& h = g.hots[idx];
+      h.r = {x, my, x + btnSz, my + btnSz};
+      if (h.v) slide ? Animate(h.v, L"Offset", std::nullopt, Snap(x, my), kMove) : SetNow(h.v, L"Offset", Snap(x, my));
+    };
+    moveBtn(v.gearHot, gearX);
+    moveBtn(v.powerHot, pwrX);
+    if (v.divider) {
+      v.divider.Size({w, 1});
+      v.divider.IsVisible(H > fh + 2.f);
+    }
     return;
   }
   ResizeField({gap::s, 0, w - gap::m - 40, fh});
@@ -165,7 +180,7 @@ void FillBarLite(bool slide) {
 }  // namespace
 
 float2 BarSize() {
-  if (Lite()) return {LiteBarW(), LiteCurrentH()};
+  if (Lite()) return {LiteCurrentW(), LiteCurrentH()};
   const bool big = Visible() == Find || v.expanded;
   return {MaxW(big ? kBigW : kSmallW), MaxH(big ? kBigH : SmallH())};
 }
@@ -275,12 +290,10 @@ void BarPage() {
       v.expanded = false;
       if (v.homeList.clip) v.homeList.clip.IsVisible(false);
     }
-    const float tw = LiteBarW(), th = LiteCurrentH();
-    if (tw != W || th != H) {
-      const bool slide = g.shown && !g.dirty;
-      SizePanel(tw, th, slide);
-    }
-    PlaceChrome(tw, false);
+    const float tw = LiteCurrentW(), th = LiteCurrentH();
+    const bool slide = g.shown && !g.dirty;
+    if (tw != W || th != H) SizePanel(tw, th, slide);
+    PlaceChrome(tw, slide);
     return;
   }
   if (!v.shelfClip) return;
@@ -347,15 +360,17 @@ bool BarHomeKey(UINT vk) {
 void BuildBar() {
   const float fh = FieldH();
   if (Lite()) {
-    const float w = LiteBarW(), maxH = LiteBarMaxH();
+    const float w = LiteCurrentW(), smallW = LiteBarSmallW(), bigW = LiteBarBigW(), bigH = LiteBarBigH();
     const float btnSz = 36.f, my = (fh - btnSz) / 2;
     const float pwrX = w - 10.f - btnSz;
     const float gearX = pwrX - 4.f - btnSz;
     BuildField(g.panel, {gap::xs, 0, gearX - 4.f, fh}, 0, false);
 
+    v.gearHot = g.hots.size();
     Hot& gear = IconButton(g.panel, {gearX, my, gearX + btnSz, my + btnSz}, L"\xE713", L"Settings", kEvery, 9, [] { OpenHub(); });
     gear.radius = btnSz / 2;
     gear.tooltip = L"Settings";
+    v.powerHot = g.hots.size();
     Hot& pwr = IconButton(g.panel, {pwrX, my, pwrX + btnSz, my + btnSz}, L"\xE7E8", L"Power", kEvery, 9, [] { PowerMenu(); });
     pwr.radius = btnSz / 2;
     pwr.tooltip = L"Power";
@@ -366,10 +381,11 @@ void BuildBar() {
     v.divider.IsVisible(H > fh + 2.f);
     Place(g.panel, v.divider, 0, fh);
 
-    const float listTop = fh + 1.f + 6.f, listBottom = maxH - 8.f;
-    v.homeList.Build(g.pages[Home], {gap::s, listTop, w - gap::s, listBottom}, Home, 1);
+    const float listTop = fh + 1.f + 6.f;
+    v.homeList.Build(g.pages[Home], {gap::s, listTop, smallW - gap::s, bigH - 8.f}, Home, 1);
     v.homeList.clip.IsVisible(v.expanded);
-    BuildSearch(g.pages[Find], {gap::s, listTop, w - gap::s, listBottom});
+    // Two-column search (Lite left list + Windows 11 Details pane) built for the expanded Bar Lite size
+    BuildSearch(g.pages[Find], {gap::m, fh + 1.f + gap::s, bigW - gap::m, bigH - gap::m});
     FillBar();
     return;
   }
