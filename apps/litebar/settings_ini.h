@@ -1,75 +1,65 @@
-// LiteBar settings in %APPDATA%\LiteBar\settings.ini, shared by TaskbarLite.exe and
-// TaskbarLiteTap.dll. Values keep their old registry names in code; this table maps each one to
-// its INI key, so both sides read and write the same file.
+// LiteBar's settings in %APPDATA%\LiteBar\settings.ini, read by TaskbarLite.exe and TaskbarLiteTap.dll.
+// The Hub writes the file; settings.schema.json lists every key. A missing or invalid value keeps its default,
+// and every default means "Windows' own look, write nothing".
 #pragma once
 #include "ini_values.h"
 
-struct IniDword { const wchar_t* name; const wchar_t* section; const wchar_t* key; const wchar_t* const* choices; int count; bool color, flag; };
+enum BarMaterial { MATERIAL_WINDOWS, MATERIAL_ACRYLIC, MATERIAL_CLEAR, MATERIAL_TINTED, MATERIAL_SOLID };
+enum BarShape { SHAPE_WINDOWS, SHAPE_FLOATING, SHAPE_ISLANDS };
+enum BarIndicator { INDICATOR_WINDOWS, INDICATOR_WIDE, INDICATOR_DOT };
+enum BarPreview { PREVIEW_WINDOWS, PREVIEW_CLEAR, PREVIEW_COLOR };
 
-static const wchar_t* const kPreviewModes[] = { L"clear", L"windows", L"color" };
-static const wchar_t* const kMenuModes[] = { L"windows", L"color" };
-static const wchar_t* const kRunModes[] = { L"lite", L"full" };
+struct BarSettings {
+    bool enabled = true;             // [general] enabled, which Lited owns
+    int material = MATERIAL_WINDOWS;
+    bool tintAccent = true;          // tint=accent
+    unsigned tint = 0;               // 0xRRGGBB, when tintAccent is false
+    int tintStrength = 40;           // percent
+    int shape = SHAPE_WINDOWS;
+    int indicator = INDICATOR_WINDOWS;
+    bool timeOnly = false, semibold = false;
+    int preview = PREVIEW_WINDOWS;
+    unsigned previewColor = 0;       // 0xRRGGBB
+    int previewOpacity = 100;        // percent
 
-static const IniDword kIniDwords[] = {
-    { L"TaskbarColor",    L"taskbar", L"color",            nullptr,       0, true,  false },
-    { L"TaskbarOpacity",  L"taskbar", L"opacity",          nullptr,       0, false, false },
-    { L"RemoveSeparator", L"taskbar", L"remove_separator", nullptr,       0, false, true  },
-    { L"PreviewMode",     L"preview", L"mode",             kPreviewModes, 3, false, false },
-    { L"PreviewColor",    L"preview", L"color",            nullptr,       0, true,  false },
-    { L"PreviewOpacity",  L"preview", L"opacity",          nullptr,       0, false, false },
-    { L"MenuMode",        L"menus",   L"mode",             kMenuModes,    2, false, false },
-    { L"MenuColor",       L"menus",   L"color",            nullptr,       0, true,  false },
-    { L"MenuOpacity",     L"menus",   L"opacity",          nullptr,       0, false, false },
-    { L"BackgroundMode",  L"general", L"run_mode",         kRunModes,     2, false, false },
+    bool OwnBar() const { return material != MATERIAL_WINDOWS || shape != SHAPE_WINDOWS; }
+    bool WindowsLook() const { return !OwnBar() && indicator == INDICATOR_WINDOWS && !timeOnly && !semibold && preview == PREVIEW_WINDOWS; }
 };
 
-static const wchar_t kIniTemplate[] =
-    L"; LiteBar settings\r\n"
-    L"; Every key is optional. A missing or invalid value falls back to the default.\r\n"
-    L"; Colors are #RRGGBB, opacity is 0 to 100 (taskbar opacity 0 = fully clear).\r\n"
-    L"; preview mode: clear|windows|color. menus mode: windows|color. run_mode: lite|full.\r\n"
-    L"\r\n[meta]\r\nschema_version=1\r\n";
-
-static const IniDword* FindIniDword(const wchar_t* name)
+inline BarSettings BarSettingsFrom(const IniDoc* d)
 {
-    for (const IniDword& e : kIniDwords)
-        if (!lstrcmpW(e.name, name)) return &e;
-    return nullptr;
+    static const wchar_t* const materials[] = { L"windows", L"acrylic", L"clear", L"tinted", L"solid" };
+    static const wchar_t* const shapes[] = { L"windows", L"floating", L"islands" };
+    static const wchar_t* const indicators[] = { L"windows", L"wide", L"dot" };
+    static const wchar_t* const previews[] = { L"windows", L"clear", L"color" };
+    BarSettings s;
+    IniGetBool(d, L"general", L"enabled", &s.enabled);
+    IniGetChoice(d, L"bar", L"material", materials, 5, &s.material);
+    s.tintAccent = !IniGetColor(d, L"bar", L"tint", &s.tint);
+    IniGetInt(d, L"bar", L"tint_strength", 0, 100, &s.tintStrength);
+    IniGetChoice(d, L"bar", L"shape", shapes, 3, &s.shape);
+    IniGetChoice(d, L"apps", L"indicator", indicators, 3, &s.indicator);
+    IniGetBool(d, L"clock", L"time_only", &s.timeOnly);
+    IniGetBool(d, L"clock", L"semibold", &s.semibold);
+    IniGetChoice(d, L"preview", L"mode", previews, 3, &s.preview);
+    IniGetColor(d, L"preview", L"color", &s.previewColor);
+    IniGetInt(d, L"preview", L"opacity", 0, 100, &s.previewOpacity);
+    return s;
 }
 
-static bool IniReadDword(const IniDoc* d, const wchar_t* name, DWORD* out)
+inline bool BarSettingsFile(wchar_t* out, DWORD cch)
 {
-    const IniDword* e = FindIniDword(name);
-    if (!e) return false;
-    int i = 0;
-    unsigned c = 0;
-    bool b = false;
-    if (e->color) { if (!IniGetColor(d, e->section, e->key, &c)) return false; *out = c; return true; }
-    if (e->flag) { if (!IniGetBool(d, e->section, e->key, &b)) return false; *out = b; return true; }
-    if (e->choices) { if (!IniGetChoice(d, e->section, e->key, e->choices, e->count, &i)) return false; *out = (DWORD)i; return true; }
-    if (!IniGetInt(d, e->section, e->key, 0, 100, &i)) return false;
-    *out = (DWORD)i;
-    return true;
-}
-
-static bool IniWriteDword(IniDoc* d, const wchar_t* name, DWORD v)
-{
-    const IniDword* e = FindIniDword(name);
-    if (!e) return false;
-    if (e->color) return IniSetColor(d, e->section, e->key, v);
-    if (e->flag) return IniSetBool(d, e->section, e->key, v != 0);
-    if (e->choices) return v < (DWORD)e->count && IniSet(d, e->section, e->key, e->choices[v]);
-    return IniSetInt(d, e->section, e->key, (int)v);
-}
-
-// Folder and file. Expanded from %APPDATA%, which ShellExperienceHost (an AppContainer) also has.
-static bool SettingsFolder(wchar_t* out, DWORD cch)
-{
-    DWORD n = ExpandEnvironmentStringsW(L"%APPDATA%\\LiteBar", out, cch);
+    const DWORD n = ExpandEnvironmentStringsW(L"%APPDATA%\\LiteBar\\settings.ini", out, cch);
     return n && n <= cch && out[0] != L'%';
 }
 
-static bool SettingsFile(wchar_t* out, DWORD cch)
+inline BarSettings BarSettingsLoad()
 {
-    return SettingsFolder(out, cch) && wcscat_s(out, cch, L"\\settings.ini") == 0;
+    wchar_t path[MAX_PATH];
+    IniDoc d;
+    IniInit(&d);
+    if (BarSettingsFile(path, MAX_PATH)) IniLoadFile(&d, path);   // missing or unreadable: defaults
+    const BarSettings s = BarSettingsFrom(&d);
+    IniFree(&d);
+    return s;
 }
