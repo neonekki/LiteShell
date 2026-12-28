@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <bcrypt.h>
+#include <objbase.h>
 #include <shellapi.h>
 #include <filesystem>
 #include "Updater.h"
