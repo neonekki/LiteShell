@@ -3036,6 +3036,16 @@ static std::wstring RowKey(Result const& r) {
   return r.kind == Kind::Calc || r.kind == Kind::Run || r.kind == Kind::Web ? key : key + r.target;
 }
 
+// Frees rows left over from longer lists. Rows below g.resPainted belong to the current list and must stay.
+static void TrimRows() {
+  const size_t keep = std::max(size_t(std::max(1.f, RES_H / (RROW + 2))) + 1, g.resPainted);
+  while (g.resRows.size() > keep && g.resultsView) {
+    g.resultsView.Children().Remove(g.resLive.back().body);
+    g.resRows.pop_back(), g.resRowH.pop_back(), g.resLive.pop_back();
+    if (g.resSig.size() > g.resRows.size()) g.resSig.resize(g.resRows.size());
+  }
+}
+
 static void UpdateResults() {
   std::vector<std::wstring> before;
   std::vector<float> beforeY;
@@ -3064,11 +3074,7 @@ static void UpdateResults() {
   g.resPainted = 0;
   if (Visible() != Find) {
     UpdateBarFoot();
-    while (g.resRows.size() > size_t(std::max(1.f, RES_H / (RROW + 2))) + 1) {
-      g.resultsView.Children().Remove(g.resLive.back().body);
-      g.resRows.pop_back(), g.resRowH.pop_back(), g.resLive.pop_back();
-      if (g.resSig.size() > g.resRows.size()) g.resSig.resize(g.resRows.size());
-    }
+    TrimRows();
     return;
   }
   SyncBarSubPanes();
@@ -5296,12 +5302,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (Bar()) {
           // Drop any off-screen result row surfaces and transient sub-panes without forcing a full rebuild right before Trim().
           DropVisual(g.previewPane), DropVisual(g.formPane), DropVisual(g.scriptPane);
-          const size_t keep = size_t(std::max(1.f, RES_H / (RROW + 2))) + 1;
-          while (g.resRows.size() > keep && g.resultsView) {
-            g.resultsView.Children().Remove(g.resLive.back().body);
-            g.resRows.pop_back(), g.resRowH.pop_back(), g.resLive.pop_back();
-            if (g.resSig.size() > g.resRows.size()) g.resSig.resize(g.resRows.size());
-          }
+          TrimRows();
         }
         GfxTrim();
         HEAP_OPTIMIZE_RESOURCES_INFORMATION all{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0};  // every heap gives its unused pages back

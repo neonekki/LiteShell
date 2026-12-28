@@ -113,7 +113,7 @@ bool AppsStartExited()
     GetExitCodeProcess(g_start, &code);
     CloseHandle(g_start);
     g_start = nullptr;
-    const bool crashed = code >= 0xC0000000u && code <= 0xCFFFFFFFu;   // NTSTATUS errors; a normal exit is 0
+    const bool crashed = code >= 0xC0000000u;   // NTSTATUS errors and 0xE06D7363, an unhandled C++ exception; a normal exit is 0
     LogDebug(L"NeonStart exited, code 0x%08lX%s", (unsigned long)code, crashed ? L" (crash)" : L"");
     return crashed;
 }
