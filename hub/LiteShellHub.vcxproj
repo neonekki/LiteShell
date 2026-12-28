@@ -68,7 +68,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>shell32.lib;comctl32.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>shell32.lib;comctl32.lib;dwmapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <IgnoreSpecificDefaultLibraries Condition="'$(Configuration)'=='Release'">libucrt.lib;%(IgnoreSpecificDefaultLibraries)</IgnoreSpecificDefaultLibraries>
       <AdditionalOptions Condition="'$(Configuration)'=='Release'">/DEFAULTLIB:ucrt.lib %(AdditionalOptions)</AdditionalOptions>
     </Link>
@@ -117,7 +117,9 @@
     <ClCompile Include="Setting.cpp" />
     <ClCompile Include="Suite.cpp" />
     <ClCompile Include="SystemPage.cpp" />
-    <ClCompile Include="Updater.cpp" />
+    <ClCompile Include="Updater.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\libs\litelib\ini.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

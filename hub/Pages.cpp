@@ -133,14 +133,14 @@ static void AddScreenshots(HubPage& page)
 {
     page.AddPreview(Scene::Screenshot);
     AddSwitch(page, kScreenshots, L"Use LiteShell for screenshots");
-    const Card take = MakeCard(L"E722", L"Take a screenshot now", L"", MakeButton(L"Capture", [] {
-        OnWorker([] {
-            if (Lited(LITESNIP_CMD_CAPTURE)) return;
-            // Lited is not running, or does not know the command yet.
-            const std::wstring dir = InstallDir(), exe = dir + L"\\" + kScreenshots.exe;
-            ShellExecuteW(nullptr, L"open", exe.c_str(), L"--capture", dir.c_str(), SW_SHOWNORMAL);
+    const Card take = MakeCard(L"E722", L"Take a screenshot now", L"", MakeButton(L"Capture", page.Live([&page] {
+        HideForCapture(HubWindow());
+        OnWorker([hub = HubWindow(), failed = page.Live([&page] {
+            page.Say(InfoBarSeverity::Warning, Status().lited ? L"Turn on LiteShell for screenshots first." : L"LiteShell is not running.");
+        })] {
+            if (!TakeScreenshot(hub)) OnUi(failed);
         });
-    }));
+    })));
     page.Mark(L"litesnip.take", take);
     page.Add(take.root);
     const Card folder = MakeCard(L"E838", L"Saved screenshots", L"", MakeButton(L"Open the folder", page.Live([&page] {

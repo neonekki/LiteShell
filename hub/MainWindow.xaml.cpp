@@ -417,11 +417,9 @@ fire_and_forget RunUpdate()
     u.progress = 0;
     window->Tell(&HubPage::onUpdate);
     try {
-        co_await InstallUpdate(u.update, [](double progress) {
-            OnUi([progress] {
-                g_window->update.progress = progress;
-                g_window->Tell(&HubPage::onUpdate);
-            });
+        co_await InstallUpdate(u.update, [window](double progress) {
+            window->update.progress = progress;
+            window->Tell(&HubPage::onUpdate);
         });
         co_return;   // setup closes the Hub and opens it again
     } catch (hresult_error const& e) {

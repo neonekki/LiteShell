@@ -5,6 +5,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <dwmapi.h>
 #include <shlobj.h>
 
 using namespace winrt;
@@ -147,8 +148,14 @@ std::wstring Settings::Get(json::JsonObject const& item) const
 
 bool Settings::Bool(std::wstring const& section, std::wstring const& key, bool fallback) const
 {
-    const std::wstring v = Get(section, key, fallback ? L"true" : L"false");
-    return !_wcsicmp(v.c_str(), L"true") || (fallback && _wcsicmp(v.c_str(), L"false") != 0);
+    return IsTrue(Get(section, key, L""), fallback);
+}
+
+bool IsTrue(std::wstring const& value, bool fallback)
+{
+    for (auto word : fallback ? std::initializer_list<const wchar_t*>{ L"false", L"0", L"no", L"off" } : std::initializer_list<const wchar_t*>{ L"true", L"1", L"yes", L"on" })
+        if (!_wcsicmp(value.c_str(), word)) return !fallback;
+    return fallback;
 }
 
 // On the worker. True when every change of this app is in its file.
@@ -298,8 +305,43 @@ bool StartLited()
     return LitedWindow() != nullptr;
 }
 
-SuiteStatus ReadStatus(HWND watcher)
+// Off the screen at once, so neither the Hub nor its closing animation is in the picture.
+void HideForCapture(HWND hub)
 {
+    DWORD pid = 0;   // Lited passes the right to come to the front on to the capture
+    if (HWND h = LitedWindow(); h && GetWindowThreadProcessId(h, &pid)) AllowSetForegroundWindow(pid);
+    const BOOL still = TRUE;
+    DwmSetWindowAttribute(hub, DWMWA_TRANSITIONS_FORCEDISABLED, &still, sizeof still);
+    ShowWindow(hub, SW_HIDE);
+}
+
+bool TakeScreenshot(HWND hub)
+{
+    auto show = [hub] {   // never waits for the window, which may be closing and waiting for the worker
+        const BOOL still = FALSE;
+        DwmSetWindowAttribute(hub, DWMWA_TRANSITIONS_FORCEDISABLED, &still, sizeof still);
+        ShowWindowAsync(hub, SW_SHOW);
+    };
+    DwmFlush();
+    if (!StartLited() || !Lited(LITESNIP_CMD_CAPTURE)) {
+        show();
+        return false;
+    }
+    // Its own thread: a capture lasts as long as the user wants, and closing the Hub waits for the worker.
+    std::thread([show] {
+        HANDLE capture = nullptr;   // the capture's mutex, there moments after the command
+        for (int i = 0; i < 30 && !(capture = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, LITESNIP_CAPTURE_MUTEX)); ++i) Sleep(100);
+        if (capture) {
+            WaitForSingleObject(capture, INFINITE);
+            ReleaseMutex(capture);
+            CloseHandle(capture);
+        }
+        show();
+    }).detach();
+    return true;
+}
+
+SuiteStatus ReadStatus(HWND watcher){
     SuiteStatus s;
     Lited(LITED_CMD_WATCH, reinterpret_cast<LPARAM>(watcher));
     s.lited = Lited(LITESNIP_CMD_GET_STATUS);

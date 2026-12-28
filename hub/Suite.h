@@ -31,6 +31,7 @@ winrt::Windows::Data::Json::JsonObject SchemaItem(HubApp const& app, std::wstrin
 std::wstring SettingsFile(HubApp const& app);
 bool Installed(HubApp const& app);
 bool AppOn(HubApp const& app, SuiteStatus const& status);
+bool IsTrue(std::wstring const& value, bool fallback);   // as IniGetBool reads it
 
 // One app's settings.ini as the Hub sees it: the file, plus the changes that are not written yet.
 class Settings
@@ -59,9 +60,11 @@ void SuiteSaved();                                 // the window's: the suite's 
 void WorkerStart();                                // on the UI thread, before the others
 void WorkerStop();                                 // writes what is waiting, then ends the thread
 void OnWorker(std::function<void()> job);          // one after another, in order
+void HideForCapture(HWND hub);                     // on the UI thread, before TakeScreenshot
 void OnUi(std::function<void()> job);              // dropped once the window is closed
 
 // The rest of this file runs on the worker: these wait for another process.
 LRESULT Lited(WPARAM command, LPARAM value = 0);   // 0 when Lited does not run or answer
 bool StartLited();
+bool TakeScreenshot(HWND hub);                      // the Hub comes back when the capture is over. False when none can start
 SuiteStatus ReadStatus(HWND watcher);              // also asks Lited to post LITED_CHANGED_MESSAGE to it

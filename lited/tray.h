@@ -1,10 +1,8 @@
-// Notification-area icon, balloon messages and the on-demand tray menu.
+// Notification-area icon, notifications and the right-click menu.
 #pragma once
 #include <windows.h>
 
-#define WM_LITESNIP_TRAY (WM_APP + 1)
-
-enum TrayState { TRAY_OK, TRAY_DISABLED, TRAY_WARNING };
+#define WM_LITESNIP_TRAY (WM_APP + 1)   // the icon's messages, NOTIFYICON_VERSION_4
 
 enum TrayCommand {
     IDM_HUB = 1001,
@@ -13,14 +11,24 @@ enum TrayCommand {
     IDM_QUIT,
 };
 
-void TrayAdd(HWND hwnd);      // also called after Explorer restarts (TaskbarCreated)
+// Shows the icon, or updates it: for the taskbar's mode and size, and with a new tooltip when tip is not null.
+void TraySet(HWND hwnd, const wchar_t* tip = nullptr);
 void TrayRemove(HWND hwnd);
-void TraySetState(HWND hwnd, TrayState state, const wchar_t* tooltip);
-void TrayRefreshTheme(HWND hwnd);   // updates the adaptive tray icon after a Windows theme change
 
-// Windows shows it as a toast. flags: NIIF_INFO, NIIF_WARNING or NIIF_ERROR.
+// Windows shows it as a notification; a click on it comes back as NIN_BALLOONUSERCLICK.
+// flags: NIIF_INFO, NIIF_WARNING or NIIF_ERROR.
 void TrayBalloon(HWND hwnd, DWORD flags, const wchar_t* title, const wchar_t* text);
 
-// Shows menu at the cursor and destroys it. Returns the chosen command id or 0.
-// theme: LiteSnip's [ui] theme (THEME_*); dark gives Windows' dark menu.
-int TrayShowMenu(HWND hwnd, HMENU menu, int theme);
+struct TrayItem {
+    UINT id;               // 0: a line
+    wchar_t glyph;         // Segoe Fluent Icons; 0: LiteShell's own icon
+    const wchar_t* text;   // with & before its access key
+    const wchar_t* keys;   // shortcut, shown at the right
+    bool disabled;
+};
+
+// Shows the menu at a screen position. The first item is the default one. Returns the chosen id or 0.
+int TrayMenu(HWND hwnd, const TrayItem* items, int count, POINT at);
+// Lited's window passes WM_MEASUREITEM and WM_DRAWITEM here.
+void TrayMeasureItem(MEASUREITEMSTRUCT* m);
+void TrayDrawItem(const DRAWITEMSTRUCT* d);

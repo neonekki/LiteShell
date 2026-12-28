@@ -8,5 +8,5 @@ New-Item -ItemType Directory $Dest | Out-Null
 Get-ChildItem $src -File | Where-Object { $_.Extension -notin '.pdb', '.lib', '.exp', '.obj', '.ilk' } |
     Copy-Item -Destination $Dest
 Get-ChildItem $src -Directory |
-    Where-Object { $_.Name -notmatch '^[a-z]{2,3}(-[A-Za-z]{2,4})+$' -or $_.Name -ieq 'en-us' } |
+    Where-Object { $_.Name -notmatch '^[a-z]{2,3}(-[A-Za-z]{2,8})+$' -or $_.Name -ieq 'en-us' } |
     ForEach-Object { Copy-Item $_.FullName $Dest -Recurse }

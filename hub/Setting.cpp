@@ -64,7 +64,7 @@ std::wstring ChoiceLabel(json::JsonObject const& item, std::wstring const& value
 static std::wstring Checked(json::JsonObject const& item, std::wstring v)
 {
     const std::wstring type = item.GetNamedString(L"type").c_str(), fallback = item.GetNamedString(L"default").c_str();
-    if (type == L"bool") return !_wcsicmp(v.c_str(), L"true") ? L"true" : !_wcsicmp(v.c_str(), L"false") ? L"false" : fallback;
+    if (type == L"bool") return IsTrue(v, fallback == L"true") ? L"true" : L"false";
     if (type == L"choice" || type == L"tiles") {
         for (auto const& c : item.GetNamedArray(L"choices"))
             if (!_wcsicmp(c.GetArray().GetStringAt(0).c_str(), v.c_str())) return c.GetArray().GetStringAt(0).c_str();
