@@ -162,7 +162,9 @@ namespace winrt::LiteShellHub::implementation
         // Only OLED black differs from Windows' mode. Light first when nothing changes: open controls then read the new colors.
         RootGrid().RequestedTheme(look.oled ? ElementTheme::Dark : ElementTheme::Default);
         AppWindow().TitleBar().PreferredTheme(look.oled ? Microsoft::UI::Windowing::TitleBarTheme::Dark : Microsoft::UI::Windowing::TitleBarTheme::UseDefaultAppMode);
-        const std::wstring material = Settings(kSuite).Get(SchemaItem(kSuite, L"hub", L"material")), key = material + (look.oled ? L"+" : L"");
+        const std::wstring material = Settings(kSuite).Get(SchemaItem(kSuite, L"hub", L"material"));
+        const std::wstring blur = Settings(kSuite).Get(SchemaItem(kSuite, L"appearance", L"blur_strength"));
+        const std::wstring key = material + (look.oled ? L"+" : L"-") + (look.light ? L"L" : L"D") + L":" + blur;
         if (key != m_material) {
             m_material = key;
             SystemBackdrop(MakeBackdrop(material));

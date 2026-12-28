@@ -4,7 +4,7 @@
 
 namespace {
 constexpr float kSmallW = 640, kBigW = 760, kBigH = 560;
-constexpr float kTileW = 76, kTileH = 76, kTileGap = 8;
+constexpr float kTileW = 80, kTileH = 76, kTileGap = 8;
 
 struct ShelfItem {
   std::wstring name, target;
@@ -20,7 +20,9 @@ struct {
   size_t moreHot = 0;
   size_t shelfFirst = 0, shelfCount = 0;
   std::vector<ShelfItem> items;
-  float shelfScroll = 0;
+  int shelfFirstCol = 0;  // first visible tile index (whole-tile scrolling, never half-clipped)
+  int visibleCols = 7;
+  float shelfX = gap::l, shelfW = 608;
   int shelfSel = -1;
   bool expanded = false;  // Down pressed while box is empty
 } v;
@@ -45,22 +47,22 @@ void OpenShelfFolder(size_t pinIdx) {
 
 void UpdateShelfScroll(int focusIdx) {
   if (!v.shelfRow || v.items.empty()) return;
-  const float viewW = W - 2 * gap::l;
-  const float totalW = float(v.items.size()) * (kTileW + kTileGap) - kTileGap;
-  const float maxScroll = std::max(0.f, totalW - viewW);
-  if (focusIdx >= 0 && focusIdx < int(v.items.size())) {
-    const float left = float(focusIdx) * (kTileW + kTileGap), right = left + kTileW;
-    if (left < v.shelfScroll) v.shelfScroll = left;
-    else if (right > v.shelfScroll + viewW) v.shelfScroll = right - viewW;
+  const int count = int(v.items.size());
+  const int maxFirst = std::max(0, count - v.visibleCols);
+  if (focusIdx >= 0 && focusIdx < count) {
+    if (focusIdx < v.shelfFirstCol) v.shelfFirstCol = focusIdx;
+    else if (focusIdx >= v.shelfFirstCol + v.visibleCols) v.shelfFirstCol = focusIdx - v.visibleCols + 1;
   }
-  v.shelfScroll = std::clamp(v.shelfScroll, 0.f, maxScroll);
-  Animate(v.shelfRow, L"Offset", std::nullopt, Snap(-v.shelfScroll, 0), kEnter);
+  v.shelfFirstCol = std::clamp(v.shelfFirstCol, 0, maxFirst);
+  const float scrollX = float(v.shelfFirstCol) * (kTileW + kTileGap);
+  Animate(v.shelfRow, L"Offset", std::nullopt, Snap(-scrollX, 0), kEnter);
   const float top = FieldH() + 1 + std::floor((ShelfH() - kTileH) / 2);
   for (size_t i = 0; i < v.shelfCount && v.shelfFirst + i < g.hots.size(); ++i) {
-    const float x = gap::l + float(i) * (kTileW + kTileGap) - v.shelfScroll;
+    const int idx = int(i);
+    const float x = v.shelfX + float(idx - v.shelfFirstCol) * (kTileW + kTileGap);
     Hot& h = g.hots[v.shelfFirst + i];
     h.r = {x, top, x + kTileW, top + kTileH};
-    h.off = x + kTileW <= gap::l || x >= W - gap::l;
+    h.off = idx < v.shelfFirstCol || idx >= v.shelfFirstCol + v.visibleCols;
   }
 }
 
@@ -94,7 +96,7 @@ void FillBar(bool slide) {
   // Disable any previous shelf hot items (keep stable indices if rebuilt via Build)
   for (size_t i = v.shelfFirst; i < v.shelfFirst + v.shelfCount && i < g.hots.size(); ++i) g.hots[i].off = true;
   v.items.clear();
-  v.shelfScroll = 0;
+  v.shelfFirstCol = 0;
   v.shelfSel = -1;
 
   std::vector<std::wstring> seen;
@@ -123,8 +125,8 @@ void FillBar(bool slide) {
 
   const float sh = ShelfH(), top = std::floor((sh - kTileH) / 2);
   if (v.items.empty()) {
-    Place(v.shelfRow, Paint(W - 2 * gap::l, sh, [sh](DC* dc) {
-            Text(dc, L"Type to search apps, settings, and files", Type::Caption, {0, 0, W - 2 * gap::l, sh}, look.c.text2, Align::Center);
+    Place(v.shelfRow, Paint(v.shelfW, sh, [sh](DC* dc) {
+            Text(dc, L"Type to search apps, settings, and files", Type::Caption, {0, 0, v.shelfW, sh}, look.c.text2, Align::Center);
           }), 0, 0);
     v.shelfFirst = g.hots.size(), v.shelfCount = 0;
     return;
@@ -152,7 +154,7 @@ void FillBar(bool slide) {
     Place(v.shelfRow, tile, x, top);
     if (slide) Animate(tile, L"Opacity", 0.f, 1.f, kFade);
     const float panelY = FieldH() + 1 + top;
-    Hot& hot = AddHot({gap::l + x, panelY, gap::l + x + kTileW, panelY + kTileH}, it.name, kHome, 1, [it] {
+    Hot& hot = AddHot({v.shelfX + x, panelY, v.shelfX + x + kTileW, panelY + kTileH}, it.name, kHome, 1, [it] {
       if (it.isFolder) OpenShelfFolder(it.pinIdx);
       else if (it.isFile) Do({Kind::File, it.name, {}, it.target}, Act::Open);
       else Open(it.name, it.target);
@@ -165,7 +167,7 @@ void FillBar(bool slide) {
                   {L"\xE8AC", {}, L"Rename", [p = it.pinIdx] { StartRename(p); }},
                   {L"\xE8C6", {}, L"Ungroup", change([](auto& pins, size_t at) { Ungroup(pins, at); })}});
       } else if (it.isFile) {
-        OpenMenu({{L"\xE8E5", {}, L"Open", [it] { Do({Kind::File, it.name, {}, it.target}, Act::Open); }},
+        OpenMenu({{L"\xE8A7", {}, L"Open", [it] { Do({Kind::File, it.name, {}, it.target}, Act::Open); }},
                   {L"\xE838", {}, L"Open file location", [it] { Do({Kind::File, it.name, {}, it.target}, Act::Location); }},
                   {L"\xE8C8", {}, L"Copy path", [t = it.target] { CopyClipboardText(t); }, nullptr, {}, true}});
       } else {
@@ -234,10 +236,16 @@ void BuildBar() {
   v.divider.Brush(g.comp.CreateColorBrush(WinColor(look.c.divider)));
   Place(g.panel, v.divider, 0, fh);
 
+  const float smallW = MaxW(kSmallW);
+  const float availW = std::max(kTileW, smallW - 2 * gap::l);
+  v.visibleCols = std::max(1, int((availW + kTileGap) / (kTileW + kTileGap)));
+  v.shelfW = float(v.visibleCols) * kTileW + float(v.visibleCols - 1) * kTileGap;
+  v.shelfX = std::floor((smallW - v.shelfW) / 2);
+
   v.shelfClip = g.comp.CreateContainerVisual();
-  v.shelfClip.Size({MaxW(kSmallW) - 2 * gap::l, sh});
+  v.shelfClip.Size({v.shelfW, sh});
   v.shelfClip.Clip(g.comp.CreateInsetClip());
-  Place(g.pages[Home], v.shelfClip, gap::l, fh + 1);
+  Place(g.pages[Home], v.shelfClip, v.shelfX, fh + 1);
 
   // Build search view for the expanded 760x560 geometry so it fills cleanly when grown
   BuildSearch(g.pages[Find], {gap::l, fh + 1 + gap::s, bigW - gap::l, bigH - gap::l});

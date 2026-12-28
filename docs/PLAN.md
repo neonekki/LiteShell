@@ -85,6 +85,7 @@ The suite's file is `%APPDATA%\LiteShell\settings.ini`. Only the Hub writes it, 
 | `[appearance] theme` | `windows`, `oled` | `windows` |
 | `[appearance] accent` | `windows`, `#RRGGBB` | `windows` |
 | `[appearance] animations` | `true`, `false` | `true` |
+| `[appearance] blur_strength` | `0` to `100` | `62` |
 | `[hub] material` | `mica`, `mica_alt`, `acrylic`, `solid` | `mica` |
 
 The other numbers, for every surface:

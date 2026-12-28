@@ -155,22 +155,25 @@ void RenderDetails() {
   const bool isCalc = r->kind == Kind::Calc;
   const bool isFile = r->kind == Kind::File;
   const std::wstring subText = isFile ? MiddleEllipsis(r->target, 42) : !r->sub.empty() ? r->sub : KindName(r->kind);
-  const float headerH = isCalc ? 128.f : 116.f;
-  const float previewH = isFile && v.file && (v.file->isImage || v.file->isText) ? std::min(150.f, h * .34f) : 0.f;
-  const float bodyTop = headerH + (previewH > 0 ? previewH + gap::m : 0.f);
+  const float topPad = gap::xl;
+  const float headerH = isCalc ? 128.f : topPad + 48.f + gap::m + 28.f * textScale + gap::xs + 18.f * textScale + gap::l;
+  const float previewH = isFile && v.file && (v.file->isImage || v.file->isText) ? std::min(144.f, h * .32f) : 0.f;
+  const float divY = headerH + (previewH > 0 ? previewH + gap::l : 0.f);
 
-  Place(v.details, Paint(w, bodyTop + 12, [&, w, pad, r = *r, subText, isCalc, isFile, headerH, previewH](DC* dc) {
+  Place(v.details, Paint(w, divY + 4, [&, w, pad, topPad, r = *r, subText, isCalc, isFile, headerH, previewH, divY](DC* dc) {
           const float cx = w / 2;
           if (isCalc) {
-            Text(dc, r.name, Type::Title, {pad, pad + 8, w - pad, pad + 56}, look.c.text, Align::Center);
-            Text(dc, std::wstring(ParsePrefix(g.query).body), Type::Body, {pad, pad + 60, w - pad, pad + 86}, look.c.text2, Align::Center);
+            Text(dc, r.name, Type::Title, {pad, topPad + 8, w - pad, topPad + 56}, look.c.text, Align::Center);
+            Text(dc, std::wstring(ParsePrefix(g.query).body), Type::Body, {pad, topPad + 62, w - pad, topPad + 88}, look.c.text2, Align::Center);
           } else {
-            const D2D1_RECT_F ir{cx - 24, pad, cx + 24, pad + 48};
+            const D2D1_RECT_F ir{cx - 24, topPad, cx + 24, topPad + 48};
             Bitmap bmp = isFile && v.file && v.file->icon ? v.file->icon : r.icon;
             if (bmp) Image(dc, bmp.get(), ir);
             else Glyph(dc, r.glyph ? r.glyph : KindGlyph(r.kind), 36, ir, look.c.text);
-            Text(dc, r.name, Type::Subtitle, {pad, pad + 56, w - pad, pad + 84}, look.c.text, Align::Center);
-            Text(dc, subText, Type::Caption, {pad, pad + 86, w - pad, pad + 106}, look.c.text2, Align::Center);
+            const float titleTop = ir.bottom + gap::m, titleBot = titleTop + 28.f * textScale;
+            const float subTop = titleBot + gap::xs, subBot = subTop + 18.f * textScale;
+            Text(dc, r.name, Type::Subtitle, {pad, titleTop, w - pad, titleBot}, look.c.text, Align::Center);
+            Text(dc, subText, Type::Caption, {pad, subTop, w - pad, subBot}, look.c.text2, Align::Center);
           }
           if (previewH > 0 && v.file) {
             const D2D1_RECT_F box{pad, headerH, w - pad, headerH + previewH};
@@ -179,26 +182,26 @@ void RenderDetails() {
             if (v.file->isImage && v.file->thumb) ImageContain(dc, v.file->thumb.get(), Grow(box, -gap::xs));
             else if (v.file->isText && !v.file->textSnippet.empty()) TextWrap(dc, v.file->textSnippet, Type::Mono, Grow(box, -gap::s), look.c.text);
           }
-          Fill(dc, {pad, bodyTop + 4, w - pad, bodyTop + 5}, 0, look.c.divider);
+          Fill(dc, {pad, divY, w - pad, divY + 1}, 0, look.c.divider);
         }), 0, 0);
 
   auto acts = ResultActions(*r);
   const float rowH = std::round(36 * textScale);
-  float y = bodyTop + 12;
+  float y = divY + 1 + gap::m;
   v.detailsHotFirst = g.hots.size();
   for (auto const& it : acts) {
     if (y + rowH > h - gap::s) break;
     const float rx = gap::s, rw = w - 2 * gap::s;
     Place(v.details, Paint(rw, rowH, [it, rw, rowH](DC* dc) {
             const unsigned col = it.danger ? look.c.critical : look.c.text;
-            if (it.glyph) Glyph(dc, it.glyph, 16, {gap::s, 0, gap::s + 16, rowH}, col);
-            Text(dc, it.label, Type::Body, {gap::s + 16 + gap::m, 0, rw - gap::s, rowH}, col);
+            if (it.glyph) Glyph(dc, it.glyph, 16, {gap::m, 0, gap::m + 16, rowH}, col);
+            Text(dc, it.label, Type::Body, {gap::m + 16 + gap::m, 0, rw - gap::s, rowH}, col);
           }), rx, y);
     const size_t idx = g.hots.size();
     Hot& hot = AddHot({dr.left + rx, dr.top + y, dr.left + rx + rw, dr.top + y + rowH}, it.label, kFind, 4, it.act);
     hot.radius = kRadius;
     v.actions.push_back({idx, it.act});
-    y += rowH + 2;
+    y += rowH + gap::xs;
   }
   v.detailsHotLast = g.hots.size();
 
@@ -372,8 +375,8 @@ std::vector<MenuItem> ResultActions(Result const& r) {
   };
   switch (r.kind) {
     case Kind::App: {
-      std::vector<MenuItem> out{run(L"\xE8E5", L"Open", Act::Open, enter)};
-      if (!IsPackaged(t)) out.push_back(run(L"\xE7EF", L"Run as administrator", Act::Admin, {VK_RETURN, true, true}));
+      std::vector<MenuItem> out{run(L"\xE8A7", L"Open", Act::Open, enter)};
+      if (!IsPackaged(t)) out.push_back(run(L"\xEA18", L"Run as administrator", Act::Admin, {VK_RETURN, true, true}));
       out.push_back(run(L"\xE838", L"Open file location", Act::Location, locate));
       const bool pinned = Pinned(t);
       out.push_back({pinned ? L"\xE77A" : L"\xE718", {}, pinned ? L"Unpin from Start" : L"Pin to Start", [t, pinned] {
@@ -387,7 +390,7 @@ std::vector<MenuItem> ResultActions(Result const& r) {
       return out;
     }
     case Kind::File:
-      return {run(L"\xE8E5", L"Open", Act::Open, enter),
+      return {run(L"\xE8A7", L"Open", Act::Open, enter),
               run(L"\xE838", L"Open file location", Act::Location, locate),
               run(L"\xE756", L"Open in Terminal", Act::Terminal),
               CopyItem(L"Copy path", t, {'C', true, false}, true),
@@ -419,7 +422,7 @@ std::vector<MenuItem> ResultActions(Result const& r) {
     case Kind::Web:
       return {run(L"\xE774", L"Search the web", Act::Open, enter)};
     default:
-      return {run(L"\xE8E5", L"Open", Act::Open, enter)};
+      return {run(L"\xE8A7", L"Open", Act::Open, enter)};
   }
 }
 

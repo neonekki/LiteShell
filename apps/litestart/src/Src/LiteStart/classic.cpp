@@ -240,7 +240,7 @@ static Row RecentFileRow(Entry const& e) {
   r.act = [n = e.name, t = e.target] { Do({Kind::File, n, {}, t}, Act::Open); };
   r.menu = [n = e.name, t = e.target] {
     OpenMenu({
-        {L"\xE8E5", {}, L"Open", [n, t] { Do({Kind::File, n, {}, t}, Act::Open); }},
+        {L"\xE8A7", {}, L"Open", [n, t] { Do({Kind::File, n, {}, t}, Act::Open); }},
         {L"\xE838", {}, L"Open file location", [n, t] { Do({Kind::File, n, {}, t}, Act::Location); }},
         {L"\xE8C8", {}, L"Copy path", [t] { CopyClipboardText(t) ? Say(L"Copied") : Say(L"Clipboard busy", true); }, nullptr, {}, true},
     });

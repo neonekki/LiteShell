@@ -73,15 +73,15 @@ void LookLoad()
     PaintAccent(g_look.light ? themes.Lookup(box_value(L"Light")).as<ResourceDictionary>() : dark, g_look);
 }
 
-// WinUI's Mica and acrylic cannot be tinted, and OLED black needs its own tint.
-struct OledBackdrop : SystemBackdropT<OledBackdrop>
+// Custom backdrop controller: applies LiteShell's acrylic blur strength (and OLED tints for Mica/Acrylic).
+struct CustomBackdrop : SystemBackdropT<CustomBackdrop>
 {
-    explicit OledBackdrop(std::wstring const& material) : m_material(material) {}
+    explicit CustomBackdrop(std::wstring const& material) : m_material(material) {}
 
     void OnTargetConnected(Microsoft::UI::Composition::ICompositionSupportsSystemBackdrop const& target, XamlRoot const& root)
     {
-        SystemBackdropT<OledBackdrop>::OnTargetConnected(target, root);
-        const LiteMaterial& m = kLiteOled.panel;
+        SystemBackdropT<CustomBackdrop>::OnTargetConnected(target, root);
+        const LiteMaterial& m = g_look.c.panel;
         auto start = [&](auto const& c) {
             c.TintColor(ToColor(0xFF000000 | m.tint));
             c.TintOpacity(m.tintOpacity);
@@ -102,7 +102,7 @@ struct OledBackdrop : SystemBackdropT<OledBackdrop>
 
     void OnTargetDisconnected(Microsoft::UI::Composition::ICompositionSupportsSystemBackdrop const& target)
     {
-        SystemBackdropT<OledBackdrop>::OnTargetDisconnected(target);
+        SystemBackdropT<CustomBackdrop>::OnTargetDisconnected(target);
         if (m_controller) m_controller.Close();
         m_controller = nullptr;
     }
@@ -115,8 +115,7 @@ private:
 SystemBackdrop MakeBackdrop(std::wstring const& material)
 {
     if (material == L"solid") return nullptr;
-    if (g_look.oled) return make<OledBackdrop>(material);
-    if (material == L"acrylic") return DesktopAcrylicBackdrop();
+    if (g_look.oled || material == L"acrylic") return make<CustomBackdrop>(material);
     MicaBackdrop mica;
     if (material == L"mica_alt") mica.Kind(backdrops::MicaKind::BaseAlt);
     return mica;

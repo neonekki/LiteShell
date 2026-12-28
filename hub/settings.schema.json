@@ -13,6 +13,7 @@
       { "section": "appearance", "key": "animations", "type": "bool", "label": "Animations", "glyph": "E805", "description": "Always off when Windows' animation effects are off", "default": "true" }
     ]},
     { "title": "Materials", "items": [
+      { "section": "appearance", "key": "blur_strength", "type": "int", "label": "Acrylic blur strength", "glyph": "E706", "description": "How strongly acrylic tints the background across LiteShell", "default": 62, "min": 0, "max": 100, "unit": "%" },
       { "section": "hub", "key": "material", "type": "choice", "label": "This window", "glyph": "E737", "default": "mica",
         "choices": [["mica", "Mica"], ["mica_alt", "Mica Alt"], ["acrylic", "Acrylic"], ["solid", "Solid"]] }
     ]}

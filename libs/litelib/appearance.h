@@ -153,6 +153,7 @@ inline bool LiteLookChanged(UINT msg, WPARAM wp, LPARAM lp)
 inline void LiteLookLoad(LiteMode mode, LiteLook* out)
 {
     bool oled = false, animations = true, custom = false;
+    int blurStrength = 62;
     unsigned accent = 0;
     wchar_t path[MAX_PATH], v[16];
     if (LiteSuiteSettingsFile(path, MAX_PATH)) {
@@ -162,6 +163,7 @@ inline void LiteLookLoad(LiteMode mode, LiteLook* out)
             oled = IniGet(&d, L"appearance", L"theme", v, 16) && !lstrcmpiW(v, L"oled");
             custom = IniGetColor(&d, L"appearance", L"accent", &accent);
             IniGetBool(&d, L"appearance", L"animations", &animations);
+            IniGetInt(&d, L"appearance", L"blur_strength", 0, 100, &blurStrength);
         }
         IniFree(&d);
     }
@@ -169,6 +171,13 @@ inline void LiteLookLoad(LiteMode mode, LiteLook* out)
     out->oled = oled;
     out->light = !oled && LiteWindowsLight(mode);
     out->c = oled ? kLiteOled : out->light ? kLiteLight : kLiteDark;
+    {
+        const float s = blurStrength / 100.f;
+        out->c.panel.luminosity = s;
+        out->c.panel.tintOpacity = out->light ? 0.f : .5f * s;
+        out->c.flyout.luminosity = s + (1.f - s) * .2f;
+        out->c.flyout.tintOpacity = out->light ? 0.f : .35f * s;
+    }
     BOOL windowsAnimates = TRUE;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &windowsAnimates, 0);
     out->animations = animations && windowsAnimates;

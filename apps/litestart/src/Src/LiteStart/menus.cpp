@@ -234,7 +234,7 @@ void OpenMenu(std::vector<MenuItem> items, bool keyboard) {
   if (look.transparency && !look.highContrast) {
     bg.Brush(g.comp.CreateHostBackdropBrush());
     m.content.Children().InsertAtTop(bg);
-    const unsigned tint = Fade(0xFF000000 | look.c.flyout.solid, look.oled ? .88f : look.light ? .82f : .84f);
+    const unsigned tint = Fade(0xFF000000 | look.c.flyout.solid, look.c.flyout.luminosity);
     Place(m.content, Paint(w, h, [w, h, tint](DC* dc) { Fill(dc, {0, 0, w, h}, 0, tint); }), 0, 0);
   } else {
     bg.Brush(g.comp.CreateColorBrush(WinColor(0xFF000000 | look.c.flyout.solid)));
@@ -273,8 +273,8 @@ void OpenMenu(std::vector<MenuItem> items, bool keyboard) {
 
 void AppMenu(std::wstring const& name, std::wstring const& target) {
   auto open = [&](Act act) { return [name, target, act] { Open(name, target, act); }; };
-  std::vector<MenuItem> items{{L"\xE8E5", {}, L"Open", open(Act::Open)}};
-  if (!IsPackaged(target)) items.push_back({L"\xE7EF", {}, L"Run as administrator", open(Act::Admin)});
+  std::vector<MenuItem> items{{L"\xE8A7", {}, L"Open", open(Act::Open)}};
+  if (!IsPackaged(target)) items.push_back({L"\xEA18", {}, L"Run as administrator", open(Act::Admin)});
   items.push_back({L"\xE838", {}, L"Open file location", open(Act::Location)});
   auto change = [](auto edit) { return [edit] { edit(g.set.pins), PinsChanged(); }; };
   auto& pins = g.set.pins;
