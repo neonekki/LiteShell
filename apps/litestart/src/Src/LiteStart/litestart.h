@@ -187,9 +187,11 @@ struct Pin {
   std::vector<std::wstring> apps;  // app targets, as in Entry
 };
 enum class Layout { Classic, Bar };
+enum class Style { Lite, Win11 };
 struct Settings {
   bool enabled = false;  // LiteStart replaces the Windows Start menu
-  Layout layout = Layout::Bar;
+  Layout layout = Layout::Classic;
+  Style style = Style::Lite;
   int material = 0;      // 0 acrylic, 1 Mica, 2 Mica Alt, 3 solid
   bool compact = false;  // Compact view: rows of 32 instead of 40
   bool mostUsed = true, recent = true;

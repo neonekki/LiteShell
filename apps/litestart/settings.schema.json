@@ -5,10 +5,12 @@
   "file": "%APPDATA%\\LiteStart\\settings.ini",
   "groups": [
     { "title": "Layout", "items": [
-      { "section": "look", "key": "layout", "type": "tiles", "label": "Layout", "default": "bar",
-        "choices": [["bar", "Bar"], ["classic", "Classic"]] }
+      { "section": "look", "key": "layout", "type": "tiles", "label": "Layout", "default": "classic",
+        "choices": [["classic", "Classic"], ["bar", "Bar"]] }
     ]},
     { "title": "Look", "items": [
+      { "section": "look", "key": "style", "type": "choice", "label": "Style", "glyph": "E771", "default": "lite",
+        "choices": [["lite", "Lite"], ["win11", "Windows 11"]] },
       { "section": "look", "key": "material", "type": "choice", "label": "Material", "glyph": "E790", "default": "acrylic",
         "choices": [["acrylic", "Acrylic"], ["mica", "Mica"], ["mica_alt", "Mica Alt"], ["solid", "Solid"]] },
       { "section": "look", "key": "compact", "type": "bool", "label": "Compact view", "glyph": "E8C4", "description": "Shorter rows, so more fits at once", "default": "false" }

@@ -500,12 +500,17 @@ unsigned OnHover(LiteLook const& l) { return l.highContrast ? Opaque(l.onAccent)
 
 // ---- Start
 
-constexpr float kClassicW = 664, kClassicH = 720, kBarW = 640, kBarH = 152, kWindowsW = 640, kWindowsH = 726;
+constexpr float kClassicW = 664, kClassicH = 720, kLiteClassicW = 480, kLiteClassicH = 560, kBarW = 640, kBarH = 152, kLiteBarH = 188,
+                kWindowsW = 640, kWindowsH = 726;
+
+bool StartIsLite(PreviewState const& s) { return s.startStyle != L"win11"; }
 
 Rect StartSize(PreviewState const& s)
 {
     if (!s.startOn) return { 0, 0, kWindowsW, kWindowsH };
-    return s.startLayout == L"bar" ? Rect{ 0, 0, kBarW, kBarH } : Rect{ 0, 0, kClassicW, kClassicH };
+    if (s.startLayout == L"bar") return { 0, 0, kBarW, StartIsLite(s) ? kLiteBarH : kBarH };
+    if (StartIsLite(s)) return s.startCompact ? Rect{ 0, 0, 450, 500 } : Rect{ 0, 0, kLiteClassicW, kLiteClassicH };
+    return { 0, 0, kClassicW, kClassicH };
 }
 
 std::wstring UserName()
@@ -620,6 +625,86 @@ void DrawWindowsStart(Ink const& d, LiteLook const& l)
     Footer(d, l.accent, l.onAccent, kWindowsW, kWindowsH);
 }
 
+void DrawLiteClassic(Ink const& d, LiteLook const& l, bool compact)
+{
+    const double w = compact ? 450 : kLiteClassicW, h = compact ? 500 : kLiteClassicH;
+    const double pad = compact ? 12 : 16, foot = compact ? 38 : 42, row = compact ? 32 : 40, icon = compact ? 20 : 24;
+    const double lw = compact ? 252 : 272, footY = h - pad - foot, bottom = footY - (compact ? 8 : 10);
+    // Left direct list
+    double y = pad;
+    bool selected = true;
+    const auto app = [&](App a) {
+        if (y + row > bottom - row - 12) return;
+        if (selected) {
+            d.Box(pad + 4, y + 2, lw - 8, row - 4, 8, l.highContrast ? 0 : d.c.hover, l.highContrast ? Opaque(l.accent) : 0);
+            d.Box(pad + 8, y + row / 2 - 2, 4, 4, 2, Opaque(l.accent));
+        }
+        d.Icon(a, pad + 16, y + row / 2 - icon / 2, icon);
+        d.Name(pad + 28 + icon, y + row / 2, kNames[a], 14, d.c.text);
+        selected = false;
+        y += row;
+    };
+    for (App a : { Files, Web, Terminal, Music, Design, Notes }) app(a);
+    d.Box(pad + 10, y + 5, lw - 20, d.px, 0, d.c.divider);
+    y += 11;
+    for (App a : { Chat, Budget, Calendar }) app(a);
+    // All apps row
+    const double allY = bottom - row;
+    d.Box(pad + 10, allY - 5, lw - 20, d.px, 0, d.c.divider);
+    d.Box(pad + 12, allY + row / 2 - 12, 24, 24, 6, d.c.card);
+    d.Glyph(pad + 24, allY + row / 2, L'\xE71D', 13, d.c.text);
+    d.Name(pad + 48, allY + row / 2, L"All apps", 14, d.c.text);
+    d.Glyph(pad + lw - 18, allY + row / 2, L'\xE76C', 10, d.c.text2);
+
+    // Right column: avatar + Places card
+    const double sx = pad + lw + 12, sw = w - pad - sx;
+    d.Box(sx + 3, pad + 3, 36, 36, 18, Opaque(l.accent));
+    d.Glyph(sx + 21, pad + 21, L'\xEA8C', 16, Opaque(l.onAccent));
+    d.Name(sx + 49, pad + 21, UserName(), 14, d.c.text, 0, true);
+    const double cardTop = pad + 50, cardH = bottom - cardTop;
+    d.Box(sx, cardTop, sw, cardH, 12, d.c.layer, d.c.cardStroke);
+    static constexpr struct { wchar_t g; wchar_t const* n; } kP[] = {
+        { L'\xE8A5', L"Documents" }, { L'\xE896', L"Downloads" }, { L'\xE91B', L"Pictures" }, { L'\xEC4F', L"Music" },
+        { L'\xE714', L"Videos" }, { L'\xE977', L"This PC" }, { L'\xE713', L"Settings" }, { L'\xE756', L"Run..." },
+    };
+    const double pitch = (cardH - 12) / std::size(kP);
+    for (size_t i = 0; i < std::size(kP); ++i) {
+        const double py = cardTop + 6 + i * pitch + pitch / 2;
+        d.Glyph(sx + 22, py, kP[i].g, 15, d.c.text);
+        d.Name(sx + 40, py, kP[i].n, 14, d.c.text);
+    }
+
+    // Bottom pill search bar + Settings & Power icons
+    const double fieldW = w - 2 * pad - 90;
+    d.Box(pad, footY, fieldW, foot, foot / 2, d.c.layer, l.highContrast ? d.c.text : d.c.controlStroke);
+    d.Glyph(pad + 22, footY + foot / 2, L'\xE721', 15, d.c.text2);
+    d.Name(pad + 42, footY + foot / 2, L"Search apps, settings and files", 14, d.c.text2);
+    d.Glyph(w - pad - 60, footY + foot / 2, L'\xE713', 16, d.c.text);
+    d.Glyph(w - pad - 20, footY + foot / 2, L'\xE7E8', 16, d.c.text);
+}
+
+void DrawLiteBar(Ink const& d, LiteLook const& l)
+{
+    d.Glyph(28, 27, L'\xE721', 16, d.c.text2);
+    d.Name(52, 27, L"Search apps, settings and files", 14, d.c.text2);
+    d.Glyph(kBarW - 64, 27, L'\xE713', 16, d.c.text);
+    d.Glyph(kBarW - 26, 27, L'\xE7E8', 16, d.c.text);
+    d.Box(0, 54, kBarW, d.px, 0, d.c.divider);
+    // Clean single-column results preview (selected top row with accent dot + Enter badge + two clean rows)
+    d.Box(12, 62, kBarW - 24, 44, 8, l.highContrast ? 0 : d.c.hover, l.highContrast ? Opaque(l.accent) : 0);
+    d.Box(16, 82, 4, 4, 2, Opaque(l.accent));
+    d.Icon(Terminal, 26, 70, 28);
+    d.Name(64, 84, L"Terminal", 14, d.c.text, 0, true);
+    d.Box(kBarW - 44, 73, 24, 22, 5, d.c.card, d.c.controlStroke);
+    d.Name(kBarW - 32, 84, L"\x21B5", 12, d.c.text, .5);
+    d.Icon(Files, 28, 114, 22);
+    d.Name(64, 125, L"Files", 14, d.c.text);
+    d.Name(kBarW - 22, 125, L"App", 12, d.c.text2, 1);
+    d.Icon(Web, 28, 152, 22);
+    d.Name(64, 163, L"Browser", 14, d.c.text);
+    d.Name(kBarW - 22, 163, L"App", 12, d.c.text2, 1);
+}
+
 Part DrawStart(Stage const& s, PreviewState const& state, double x, double y)
 {
     const LiteLook l = state.startOn ? state.system : WindowsLook(state.system);
@@ -629,8 +714,8 @@ Part DrawStart(Stage const& s, PreviewState const& state, double x, double y)
     part.at.Y = float(y);
     const Ink d = Sheet(s, part, l, Material(state.startOn ? state.startMaterial : L"acrylic", l, l.c.panel), l.c.panelStroke, state.startOn);
     if (!state.startOn) DrawWindowsStart(d, l);
-    else if (state.startLayout == L"bar") DrawBar(d, l);
-    else DrawClassic(d, l, state.startCompact);
+    else if (state.startLayout == L"bar") StartIsLite(state) ? DrawLiteBar(d, l) : DrawBar(d, l);
+    else StartIsLite(state) ? DrawLiteClassic(d, l, state.startCompact) : DrawClassic(d, l, state.startCompact);
     return part;
 }
 
@@ -1084,7 +1169,7 @@ std::wstring PictureKey(Scene scene, PreviewState const& s)
     if (scene != Scene::Screenshot) Add(key, s.system);
     if (scene == Scene::Desktop || scene == Scene::Screenshot) Add(key, s.app);
     if (scene == Scene::Desktop || scene == Scene::Start)
-        key += s.startOn ? s.startLayout + L' ' + s.startMaterial + (s.startCompact ? L" c" : L" n") : L"off";
+        key += s.startOn ? s.startLayout + L' ' + s.startStyle + L' ' + s.startMaterial + (s.startCompact ? L" c" : L" n") : L"off";
     if (scene == Scene::Desktop || scene == Scene::Taskbar) key += s.barOn ? (s.system.oled && WindowsBar(s) ? L" w" : L" b") : L" off";
     if (scene == Scene::Desktop) key += s.snipOn ? L" s" : L" off";
     return key;
@@ -1125,7 +1210,7 @@ void DrawScene(Scene scene, Picture& p, PreviewState const& state, Motion const&
         const Stage s = MakeStage(kDesktopW, kDesktopH, kDesktopW / 1600, false, false);
         layer = MakeLayer(s);
         const Rect size = StartSize(state);
-        const double y = size.Height == kBarH ? (s.h - 48) * .18 : s.h - 60 - size.Height;
+        const double y = state.startOn && state.startLayout == L"bar" ? (s.h - 48) * .18 : s.h - 60 - size.Height;
         const Part start = DrawStart(s, state, (s.w - size.Width) / 2, y);
         const auto area = Area(start, L"Change Start", s.Px(), false, lift, [clicked] { clicked(Scene::Start); });
         layer.Children().Append(area);
@@ -1142,9 +1227,10 @@ void DrawScene(Scene scene, Picture& p, PreviewState const& state, Motion const&
     }
     if (scene == Scene::Start) {
         const bool bar = state.startOn && state.startLayout == L"bar";
-        const Stage s = MakeStage(kWide, kHigh, bar ? .95 : .75, true, false);
+        const Rect sz = StartSize(state);
+        const Stage s = MakeStage(kWide, kHigh, bar ? .85 : .75, true, false);
         layer = MakeLayer(s);
-        const Part start = DrawStart(s, state, (s.w - StartSize(state).Width) / 2, bar ? (s.h - kBarH) / 2 : 28);
+        const Part start = DrawStart(s, state, (s.w - sz.Width) / 2, bar ? (s.h - sz.Height) / 2 : 28);
         PutPart(layer, start);
         if (rise.ms && p.startLayout != state.startLayout) {
             Slide(start.content, 16, kAtOnce);
@@ -1270,9 +1356,10 @@ FrameworkElement MakeTilePicture(std::wstring const& setting, std::wstring const
     Canvas layer{ nullptr };
     if (setting == L"litestart.layout" && (value == L"classic" || value == L"bar")) {
         s.startLayout = value;
+        const Rect sz = StartSize(s);
         const Stage stage = MakeStage(w, h, .25, false, false);
         layer = MakeLayer(stage);
-        const Part start = DrawStart(stage, s, (stage.w - StartSize(s).Width) / 2, value == L"bar" ? (stage.h - kBarH) / 2 : 56);
+        const Part start = DrawStart(stage, s, (stage.w - sz.Width) / 2, value == L"bar" ? (stage.h - sz.Height) / 2 : 56);
         PutPart(layer, start);
     } else if (setting == L"litebar.shape" && (value == L"windows" || value == L"floating" || value == L"islands")) {
         s.barShape = value;

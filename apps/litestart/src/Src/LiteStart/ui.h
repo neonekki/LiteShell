@@ -260,10 +260,14 @@ void BuildBar();
 void FillBar(bool slide = false);
 void DropBarView();
 void BarPage();                        // Bar's size for the page on screen
+void BarSearchHeight(float contentH);  // Bar Lite: fit height to search results
 bool BarHomeKey(UINT vk);              // Left/Right/Down on Bar's shelf when box is empty
 void AskConfirm(Result const& r);      // in-place confirm in the search details pane
 bool ConfirmOpen();
 void CloseConfirm();
+bool CloseAllApps();                   // Classic Lite: return from All apps A-Z view to Home
+float PanelRadius();
+float ItemRadius();
 
 // ---- search: searchview.cpp
 void BuildSearch(wuc::ContainerVisual const& page, D2D1_RECT_F area);
@@ -415,6 +419,8 @@ extern State g;
 
 inline bool Classic() { return g.set.layout == Layout::Classic; }
 inline bool Bar() { return g.set.layout == Layout::Bar; }
+inline bool Lite() { return g.set.style == Style::Lite; }
+inline bool Win11() { return g.set.style == Style::Win11; }
 inline int Material() { return g.set.material; }  // 0 acrylic, 1 Mica, 2 Mica Alt, 3 solid
 inline Page Visible() { return g.query.empty() && g.view == View::Root ? Home : Find; }
 inline bool In(D2D1_RECT_F r, float x, float y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }

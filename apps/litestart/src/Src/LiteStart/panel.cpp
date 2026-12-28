@@ -64,11 +64,24 @@ static wuc::CompositionBrush Backdrop(wuc::CompositionBrush const& behind, unsig
   return brush;
 }
 
+float PanelRadius() {
+  if (!Lite()) return kPanelRadius;
+  if (Bar()) return g.set.compact ? 12.f : 14.f;
+  return g.set.compact ? 14.f : 18.f;
+}
+
+float ItemRadius() { return Lite() ? 8.f : kRadius; }
+
 static wuc::CompositionBrush MaterialBrush() {
   LiteMaterial const& m = look.c.panel;
   const int kind = Material();
-  if (!look.transparency || kind == 3) return g.comp.CreateColorBrush(WinColor(0xFF000000 | m.solid));
-  if (kind == 0) return Backdrop(g.comp.CreateHostBackdropBrush(), m.tint, m.tintOpacity, m.luminosity);
+  if (!look.transparency || kind == 3) return g.comp.CreateColorBrush(WinColor(0xFF000000 | (Lite() && !look.light && !look.oled ? 0x141416u : m.solid)));
+  if (kind == 0) {
+    // Lite dark acrylic uses a deep smoked-glass tint (honoring blur_strength via m.luminosity) instead of WinUI's greyer tint.
+    const unsigned tint = Lite() && !look.light && !look.highContrast ? (look.oled ? 0x000000u : 0x0E0E10u) : m.tint;
+    const float op = Lite() && !look.light && !look.highContrast ? std::min(m.tintOpacity, .30f) : m.tintOpacity;
+    return Backdrop(g.comp.CreateHostBackdropBrush(), tint, op, m.luminosity);
+  }
   // Mica is the blurred wallpaper with Windows' own two numbers for it; Mica Alt keeps more of the wallpaper's color.
   const float brightness = look.oled ? m.luminosity : 1;  // full would leave OLED black without any wallpaper
   if (auto c = g.comp.try_as<wuc::ICompositorWithBlurredWallpaperBackdropBrush>())
@@ -93,12 +106,13 @@ static wuc::CompositionBrush ShadowBrush() {
     const float at = (i + .5f) / s - kShadowRoom;
     across[i] = span(at, 12), down[i] = span(at - 8, 12);
   }
+  const float rad = PanelRadius();
   std::vector<uint32_t> px(size_t(n) * n);
   for (int y = 0; y < n; ++y)
     for (int x = 0; x < n; ++x) {
-      const float qx = std::fabs((x + .5f) / s - kShadowRoom - box / 2) - box / 2 + kPanelRadius,
-                  qy = std::fabs((y + .5f) / s - kShadowRoom - box / 2 - 1) - box / 2 + kPanelRadius;
-      const float d = std::hypot(std::max(qx, 0.f), std::max(qy, 0.f)) + std::min(std::max(qx, qy), 0.f) - kPanelRadius;
+      const float qx = std::fabs((x + .5f) / s - kShadowRoom - box / 2) - box / 2 + rad,
+                  qy = std::fabs((y + .5f) / s - kShadowRoom - box / 2 - 1) - box / 2 + rad;
+      const float d = std::hypot(std::max(qx, 0.f), std::max(qy, 0.f)) + std::min(std::max(qx, qy), 0.f) - rad;
       const float a = key * across[x] * down[y], b = d < 6 ? tight * soft(d, 2) : 0;
       px[size_t(y) * n + x] = uint32_t((a + b - a * b) * 255 + .5f) << 24;
     }
@@ -134,10 +148,11 @@ void BuildPanel() {
   v.shadow.IsVisible(!look.highContrast);
   g.slide.Children().InsertAtTop(v.shadow);
 
+  const float rad = PanelRadius();
   auto body = Layer(g.slide);
   v.clip = g.comp.CreateRectangleClip();
-  v.clip.TopLeftRadius({kPanelRadius, kPanelRadius}), v.clip.TopRightRadius({kPanelRadius, kPanelRadius});
-  v.clip.BottomLeftRadius({kPanelRadius, kPanelRadius}), v.clip.BottomRightRadius({kPanelRadius, kPanelRadius});
+  v.clip.TopLeftRadius({rad, rad}), v.clip.TopRightRadius({rad, rad});
+  v.clip.BottomLeftRadius({rad, rad}), v.clip.BottomRightRadius({rad, rad});
   body.Clip(v.clip);
   v.material = g.comp.CreateSpriteVisual();
   v.material.Brush(MaterialBrush());
@@ -149,7 +164,7 @@ void BuildPanel() {
   v.border = g.comp.CreateShapeVisual();
   v.edge = g.comp.CreateRoundedRectangleGeometry();
   v.edge.Offset({v.px / 2, v.px / 2});
-  v.edge.CornerRadius({kPanelRadius - v.px / 2, kPanelRadius - v.px / 2});
+  v.edge.CornerRadius({rad - v.px / 2, rad - v.px / 2});
   auto line = g.comp.CreateSpriteShape(v.edge);
   line.StrokeBrush(g.comp.CreateColorBrush(WinColor(look.c.panelStroke)));
   line.StrokeThickness(v.px);

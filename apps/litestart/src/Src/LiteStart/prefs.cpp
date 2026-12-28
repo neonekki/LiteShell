@@ -11,6 +11,7 @@
 using json = nlohmann::json;
 
 static const wchar_t* const kLayouts[] = {L"classic", L"bar"};
+static const wchar_t* const kStyles[] = {L"lite", L"win11"};
 static const wchar_t* const kMaterials[] = {L"acrylic", L"mica", L"mica_alt", L"solid"};
 static const wchar_t* const kWebs[] = {L"browser", L"google", L"bing", L"duckduckgo", L"brave", L"ecosia"};
 
@@ -19,7 +20,7 @@ static const wchar_t kTemplate[] =
     L"; Every key is optional. A missing or invalid value falls back to the default.\r\n"
     L"; Pins and the most used list are in state.json beside this file.\r\n"
     L"; [general] enabled: true|false, LiteStart replaces Windows' Start menu.\r\n"
-    L"; [look] layout: classic|bar. material: acrylic|mica|mica_alt|solid. compact: true|false.\r\n"
+    L"; [look] layout: classic|bar. style: lite|win11. material: acrylic|mica|mica_alt|solid. compact: true|false.\r\n"
     L"; [menu] most_used, show_recent: true|false.\r\n"
     L"; [search] windows, settings, commands, files, include_folders: true|false.\r\n"
     L"; [search] web_engine: browser|google|bing|duckduckgo|brave|ecosia.\r\n"
@@ -60,10 +61,12 @@ void ReloadSettings(Settings& s) {
   IniInit(&d);
   if (LoadIni(&d, Roaming(L"LiteStart\\settings.ini")) == INI_READ_ERROR) return LOG(L"settings.ini cannot be read; the settings stay as they are");
   Settings n;
-  int layout = int(n.layout);
+  int layout = int(n.layout), style = int(n.style);
   IniGetBool(&d, L"general", L"enabled", &n.enabled);
   IniGetChoice(&d, L"look", L"layout", kLayouts, 2, &layout);
   n.layout = Layout(layout);
+  IniGetChoice(&d, L"look", L"style", kStyles, 2, &style);
+  n.style = Style(style);
   IniGetChoice(&d, L"look", L"material", kMaterials, 4, &n.material);
   IniGetBool(&d, L"look", L"compact", &n.compact);
   IniGetBool(&d, L"menu", L"most_used", &n.mostUsed);

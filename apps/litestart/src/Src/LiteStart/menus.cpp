@@ -231,13 +231,14 @@ void OpenMenu(std::vector<MenuItem> items, bool keyboard) {
   // Native Acrylic surface (solid in high contrast or transparency off)
   auto bg = g.comp.CreateSpriteVisual();
   bg.Size({w, h});
+  const unsigned flyoutBase = Lite() && !look.light && !look.oled ? 0x121214u : look.c.flyout.solid;
   if (look.transparency && !look.highContrast) {
     bg.Brush(g.comp.CreateHostBackdropBrush());
     m.content.Children().InsertAtTop(bg);
-    const unsigned tint = Fade(0xFF000000 | look.c.flyout.solid, look.c.flyout.luminosity);
+    const unsigned tint = Fade(0xFF000000 | flyoutBase, look.c.flyout.luminosity);
     Place(m.content, Paint(w, h, [w, h, tint](DC* dc) { Fill(dc, {0, 0, w, h}, 0, tint); }), 0, 0);
   } else {
-    bg.Brush(g.comp.CreateColorBrush(WinColor(0xFF000000 | look.c.flyout.solid)));
+    bg.Brush(g.comp.CreateColorBrush(WinColor(0xFF000000 | flyoutBase)));
     m.content.Children().InsertAtTop(bg);
   }
 
@@ -308,12 +309,15 @@ void PowerMenu() {
   auto item = [](wchar_t const* glyph, wchar_t const* label, Power p, bool line = false) {
     return MenuItem{glyph, {}, label, [p, label] { Do({Kind::Power, label, {}, std::to_wstring(int(p))}); }, nullptr, {}, line};
   };
-  std::vector<MenuItem> items{item(L"\xE72E", L"Lock", Power::Lock)};
+  std::vector<MenuItem> items{
+      item(L"\xE72E", L"Lock", Power::Lock),
+      item(L"\xF3B1", L"Sign out", Power::SignOut),
+  };
   if (!PowerRestricted()) {
     items.push_back(item(L"\xE708", L"Sleep", Power::Sleep, true));
     if (CanHibernate()) items.push_back(item(L"\xE823", L"Hibernate", Power::Hibernate));
-    items.push_back(item(L"\xE7E8", L"Shut down", Power::ShutDown, true));
-    items.push_back(item(L"\xE777", L"Restart", Power::Restart));
+    items.push_back(item(L"\xE777", L"Restart", Power::Restart, true));
+    items.push_back(item(L"\xE7E8", L"Shut down", Power::ShutDown));
   }
   OpenMenu(std::move(items));
 }

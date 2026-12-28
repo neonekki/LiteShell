@@ -340,9 +340,11 @@ static bool OnKey(UINT vk) {
       if (g.dragging) EndDrag(false);
       else if (ConfirmOpen()) CloseConfirm();
       else if (CloseLetterGrid()) {}
+      else if (CloseAllApps()) {}
       else if (g.renaming >= 0) EndRename(false);
       else if (!g.query.empty()) SetWindowTextW(g.edit, L"");
       else if (g.view != View::Root) SetView(View::Root);
+      else if (Bar() && BarHomeKey(VK_ESCAPE)) {}
       else Hide();
       return true;
     case VK_RETURN:

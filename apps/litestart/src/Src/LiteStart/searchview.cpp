@@ -1,6 +1,7 @@
-// Shared Windows 11 two-column search view for both Classic and Bar:
-// 5 tabs (All, Apps, Files, Settings, Commands), Best Match taller row + grouped sections on the left,
-// rich Details pane (48 px icon, title, middle-ellipsized path, file previews, clickable/keyboard action rows, in-place confirmation) on the right.
+// Shared search view for Classic and Bar:
+// - Lite style (default): clean single-column list with bold match highlights, right-aligned category,
+//   Shift / Enter keycap hints, no bulky Details pane. Bar Lite dynamically sizes to fit results.
+// - Windows 11 style: two-column view with 5 tabs, Best Match + grouped sections, and right Details pane.
 #include "ui.h"
 
 namespace {
@@ -73,18 +74,35 @@ wchar_t const* KindGlyph(Kind k) {
 wchar_t const* KindName(Kind k) {
   switch (k) {
     case Kind::App: return L"App";
-    case Kind::Setting: return L"Setting";
+    case Kind::Setting: return L"Settings";
     case Kind::File: return L"File";
     case Kind::Command: return L"Command";
     case Kind::Window: return L"Open window";
-    case Kind::Process: return L"Running process";
+    case Kind::Process: return L"Process";
     case Kind::Power: return L"Power";
     case Kind::Calc: return L"Calculator";
-    case Kind::Web: return L"Web search";
+    case Kind::Web: return L"Web";
     case Kind::Run: return L"Command";
     default: return L"";
   }
 }
+
+bool AppHasOpenWindow(std::wstring_view appName) {
+  for (auto const& w : g.windows)
+    if (!_wcsicmp(w.app.c_str(), std::wstring(appName).c_str())) return true;
+  return false;
+}
+
+void DrawKeycap(DC* dc, std::wstring_view label, float rightX, float midY) {
+  const float tw = std::ceil(TextWidth(label, Type::Caption));
+  const float kw = std::max(24.f, tw + 12.f), kh = std::round(22.f * textScale);
+  const D2D1_RECT_F kr{rightX - kw, midY - kh / 2, rightX, midY + kh / 2};
+  Fill(dc, kr, 5.f, look.c.card);
+  Outline(dc, kr, 5.f, look.c.controlStroke);
+  Text(dc, label, Type::Caption, kr, look.c.text, Align::Center);
+}
+
+bool LiteShowsTabs() { return Lite() && Classic() && g.view == View::Root; }
 
 MenuItem CopyItem(wchar_t const* label, std::wstring text, Key key = {'C', true, false}, bool line = false) {
   return {L"\xE8C8", {}, label, [text = std::move(text)] { CopyClipboardText(text) ? Say(L"Copied") : Say(L"Clipboard busy", true); }, nullptr, key, line};
@@ -107,7 +125,7 @@ void RunConfirmed(Result const& r) {
 }
 
 void RenderDetails() {
-  if (!v.details) return;
+  if (Lite() || !v.details) return;
   ClearDetailsHots();
   const auto dr = v.detailsRect;
   const float w = dr.right - dr.left, h = dr.bottom - dr.top;
@@ -223,6 +241,7 @@ void RenderDetails() {
 }
 
 void UpdatePreview() {
+  if (Lite()) return;
   Result const* r = Selected();
   const std::wstring path = r && r->kind == Kind::File ? r->target : L"";
   if (path != v.filePath) {
@@ -324,6 +343,92 @@ Row BestMatchRow(Result const& r) {
   return row;
 }
 
+Row LiteBestRow(Result const& r) {
+  Row row;
+  row.name = r.name;
+  row.value = KindName(r.kind);
+  row.role = ROLE_SYSTEM_LISTITEM;
+  row.h = std::round((g.set.compact ? 44.f : 50.f) * textScale);
+  const bool openWin = r.kind == Kind::Window || (r.kind == Kind::App && AppHasOpenWindow(r.name));
+  const std::wstring rightTag = !r.badge.empty() ? r.badge
+                                : r.kind == Kind::Setting && !r.sub.empty() ? r.sub
+                                : r.kind == Kind::App ? L""
+                                : KindName(r.kind);
+  const std::wstring sub = r.kind == Kind::Calc ? L"Press Enter to copy"
+                           : r.kind == Kind::File ? ShortFolder(r.target)
+                           : r.kind == Kind::Run ? L"Run command"
+                           : r.kind == Kind::Window ? r.sub
+                           : r.kind == Kind::App && !openWin ? L"App"
+                           : L"";
+  row.key = std::format(L"lbest\n{}\n{}\n{}\n{} {} {}", int(r.kind), r.name, r.target, r.hit, r.hitLen, openWin);
+  row.paint = [r, sub, rightTag, openWin, h = row.h](DC* dc, float w) {
+    const float x = 16.f, icon = g.set.compact ? 24.f : 28.f, tx = x + icon + 12.f, mid = h / 2;
+    if (r.icon) Image(dc, r.icon.get(), {x, mid - icon / 2, x + icon, mid + icon / 2});
+    else Glyph(dc, r.glyph ? r.glyph : KindGlyph(r.kind), 20, {x, mid - icon / 2, x + icon, mid + icon / 2}, look.c.text);
+
+    float right = w - 14.f;
+    if (openWin) {
+      DrawKeycap(dc, L"Shift", right, mid);
+      right -= std::max(24.f, std::ceil(TextWidth(L"Shift", Type::Caption)) + 12.f) + 8.f;
+      const float hw = std::ceil(TextWidth(L"Open another", Type::Caption)) + 2.f;
+      if (right - tx > hw + 60.f) {
+        Text(dc, L"Open another", Type::Caption, {right - hw, 0, right, h}, look.c.text2, Align::Right);
+        right -= hw + 10.f;
+      }
+    } else {
+      DrawKeycap(dc, L"\x21B5", right, mid);
+      right -= 32.f;
+      if (!rightTag.empty()) {
+        const float tw = std::min(TextWidth(rightTag, Type::Caption) + 2.f, (right - tx) * .4f);
+        if (right - tx > tw + 60.f) {
+          Text(dc, rightTag, Type::Caption, {right - tw, 0, right, h}, look.c.text2, Align::Right);
+          right -= tw + 10.f;
+        }
+      }
+    }
+    if (r.kind == Kind::Calc) {
+      Text(dc, r.name, Type::Subtitle, {tx, mid - 18 * textScale, right, mid + 2 * textScale}, look.c.text);
+      Text(dc, sub, Type::Caption, {tx, mid + 2 * textScale, right, mid + 18 * textScale}, look.c.text2);
+    } else if (!sub.empty()) {
+      TextHit(dc, r.name, Type::Strong, {tx, mid - 17 * textScale, right, mid + 1 * textScale}, look.c.text, r.hit, r.hitLen);
+      Text(dc, sub, Type::Caption, {tx, mid + 1 * textScale, right, mid + 17 * textScale}, look.c.text2);
+    } else {
+      TextHit(dc, r.name, Type::Strong, {tx, 0, right, h}, look.c.text, r.hit, r.hitLen);
+    }
+  };
+  return row;
+}
+
+Row LiteResultRow(Result const& r) {
+  Row row;
+  row.name = r.name;
+  row.value = KindName(r.kind);
+  row.role = ROLE_SYSTEM_LISTITEM;
+  row.h = RowH();
+  const std::wstring detail = r.kind == Kind::File ? ShortFolder(r.target) : r.kind == Kind::Run ? L"Run command" : L"";
+  const std::wstring end = !r.badge.empty() ? r.badge
+                           : r.kind == Kind::Setting ? (!r.sub.empty() ? r.sub : L"Settings")
+                           : r.kind == Kind::App ? L""
+                           : KindName(r.kind);
+  row.key = std::format(L"lrow\n{}\n{}\n{}\n{}\n{} {}", int(r.kind), r.name, detail, end, r.hit, r.hitLen);
+  row.paint = [r, detail, end, h = row.h](DC* dc, float w) {
+    const float x = 16.f, icon = g.set.compact ? 18.f : 22.f, tx = x + icon + 12.f, mid = h / 2;
+    if (r.icon) Image(dc, r.icon.get(), {x, mid - icon / 2, x + icon, mid + icon / 2});
+    else Glyph(dc, r.glyph ? r.glyph : KindGlyph(r.kind), 15, {x, 0, x + icon, h}, look.c.text);
+    float right = w - 14.f;
+    if (!end.empty()) {
+      const float ew = std::min(TextWidth(end, Type::Caption) + 2.f, (right - tx) * .42f);
+      Text(dc, end, Type::Caption, {right - ew, 0, right, h}, look.c.text2, Align::Right);
+      right -= ew + 10.f;
+    }
+    const float nw = std::min(TextWidth(r.name, r.hitLen ? Type::Strong : Type::Body) + 2.f, right - tx);
+    TextHit(dc, r.name, Type::Body, {tx, 0, tx + nw, h}, look.c.text, r.hit, r.hitLen);
+    if (!detail.empty() && right - tx - nw > 44.f)
+      Text(dc, detail, Type::Caption, {tx + nw + 8.f, 1, right, h + 1}, look.c.text2);
+  };
+  return row;
+}
+
 Row ResultRow(Result const& r) {
   if (r.kind == Kind::Calc) {
     Row row;
@@ -350,10 +455,20 @@ void DropSearch() {
 wchar_t const* SearchPrompt() {
   if (g.view == View::Files) return L"Search files and folders";
   if (g.view == View::Processes) return L"End process: type a name or PID";
+  if (Lite()) return L"Search apps, settings and files";
   return Bar() ? L"Search apps, files, settings, and commands" : L"Search for apps, settings, and files";
 }
 
 void AskConfirm(Result const& r) {
+  if (Lite()) {
+    const std::wstring actLabel = r.kind == Kind::Process ? L"End " + r.name : r.name;
+    g.anchor = RectOf({&v.list, v.list.sel});
+    OpenMenu({
+        {r.glyph ? r.glyph : KindGlyph(r.kind), {}, actLabel, [r] { Run(g.hwnd, WM_APP_DONE, r, Act::Open); }, nullptr, {}, false, true},
+        {L"\xE711", {}, L"Cancel", [] {}, nullptr, {}, true, false},
+    }, true);
+    return;
+  }
   v.confirm = r;
   RenderDetails();
 }
@@ -455,7 +570,7 @@ bool SearchKey(UINT vk, bool ctrl, bool shift) {
     }
     return true;
   }
-  if (vk == VK_RIGHT && !v.actions.empty()) {
+  if (vk == VK_RIGHT && !Lite() && !v.actions.empty()) {
     DWORD a = 0, b = 0;
     SendMessageW(g.edit, EM_GETSEL, WPARAM(&a), LPARAM(&b));
     const size_t len = g.query.size();
@@ -464,12 +579,20 @@ bool SearchKey(UINT vk, bool ctrl, bool shift) {
       return true;
     }
   }
-  if (vk == VK_LEFT && g.ring && g.over && !g.over.list && size_t(g.over.i) >= v.detailsHotFirst && size_t(g.over.i) < v.detailsHotLast) {
+  if (vk == VK_LEFT && !Lite() && g.ring && g.over && !g.over.list && size_t(g.over.i) >= v.detailsHotFirst && size_t(g.over.i) < v.detailsHotLast) {
     SetOver({});
     return true;
   }
   Result const* r = Selected();
   if (!r) return false;
+  if (vk == VK_RETURN && shift && !ctrl) {
+    if (r->kind == Kind::App) return Do(*r, Act::Open), true;
+    if (r->kind == Kind::Window) {
+      for (auto const& a : g.apps)
+        if (!_wcsicmp(a.name.c_str(), r->sub.c_str())) return Open(a.name, a.target), true;
+      return Do(*r, Act::Open), true;
+    }
+  }
   if (vk == 'K' && ctrl) return SetOver({}), SelectedMenu(), true;
   g.anchor = RectOf({&list, list.sel});
   if (vk == 'C' && ctrl && !shift) {
@@ -498,6 +621,60 @@ void UpdateResults() {
   TurnPage();
   if (Visible() != Find || !v.list.clip) return;
   v.confirm.reset();
+
+  if (Lite()) {
+    const bool showTabs = LiteShowsTabs();
+    const float top = v.area.top + (showTabs ? TabsH() : 0.f);
+    if (v.tabs.labels) v.tabs.Show(showTabs);
+    if (v.list.view.top != top || v.list.view.right != v.area.right) {
+      v.list.Set({});
+      v.list.view = {v.area.left, top, v.area.right, v.area.bottom};
+      v.list.clip.Offset(Snap(v.area.left, top));
+      v.list.clip.Size({v.list.ViewW(), v.list.ViewH()});
+    }
+    g.results.clear();
+    std::vector<Row> rows;
+    if (g.view == View::Root) {
+      auto found = Search(g.query, g.chip, g.apps, g.files, g.set.used, g.set.settings, g.tasks, g.windows);
+      for (size_t i = 0; i < found.size(); ++i) {
+        auto& r = found[i];
+        Row row = i == 0 ? LiteBestRow(r) : LiteResultRow(r);
+        const int idx = int(g.results.size());
+        row.act = [r, idx] {
+          v.list.Select(idx, false);
+          ResultActions(r).front().act();
+        };
+        row.menu = [r] { OpenMenu(ResultActions(r)); };
+        rows.push_back(std::move(row));
+        g.results.push_back(std::move(r));
+      }
+    } else {
+      auto sections = g.view == View::Processes ? FindProcesses() : FindFiles();
+      for (auto& s : sections) {
+        if (s.results.empty()) continue;
+        rows.push_back(Heading(s.title));
+        g.results.push_back({Kind::Section, s.title});
+        for (auto& r : s.results) {
+          Row row = LiteResultRow(r);
+          const int idx = int(g.results.size());
+          row.act = [r, idx] {
+            v.list.Select(idx, false);
+            ResultActions(r).front().act();
+          };
+          row.menu = [r] { OpenMenu(ResultActions(r)); };
+          rows.push_back(std::move(row));
+          g.results.push_back(std::move(r));
+        }
+      }
+    }
+    const bool empty = rows.empty();
+    ShowEmptyWebButton(empty, g.procsLoading ? L"Loading running processes\x2026" : g.query.empty() ? L"Type to search" : L"No results for \"" + g.query + L"\"");
+    v.list.Set(std::move(rows));
+    if (v.list.sel < 0 && !v.list.rows.empty()) v.list.Select(v.list.Next(-1, 1), false);
+    if (Bar()) BarSearchHeight(empty ? 110.f : v.list.height);
+    return;
+  }
+
   const float top = v.area.top + (g.view == View::Root ? TabsH() : gap::xs);
   const float listW = std::floor((v.area.right - v.area.left - gap::m) * .52f);
   const float listRight = v.area.left + listW;
@@ -610,6 +787,18 @@ void SetView(View view) {
 
 void BuildSearch(wuc::ContainerVisual const& page, D2D1_RECT_F area) {
   v.area = area;
+  if (Lite()) {
+    const bool showTabs = LiteShowsTabs();
+    const float top = area.top + (showTabs ? TabsH() : 0.f);
+    if (Classic()) {
+      v.tabs.Build(page, area.left, area.top, {L"All", L"Apps", L"Files", L"Settings", L"Commands"}, kFind, 2, [](int i) { SetChip(i); });
+      v.tabs.Set(g.chip);
+      v.tabs.Show(showTabs);
+    }
+    v.list.Build(page, {area.left, top, area.right, area.bottom}, Find, 3);
+    v.details = nullptr;
+    return;
+  }
   const float top = area.top + TabsH();
   const float listW = std::floor((area.right - area.left - gap::m) * .52f);
   v.tabs.Build(page, area.left + gap::xs, area.top, {L"All", L"Apps", L"Files", L"Settings", L"Commands"}, kFind, 2, [](int i) { SetChip(i); });

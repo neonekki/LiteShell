@@ -1,5 +1,7 @@
-// The Bar layout: opens small (640x152) with a seamless search box, "..." menu and one horizontal shelf of pinned/recent tiles.
-// Typing or pressing Down grows smoothly to 760x560 around the same top anchor to show the two-column search view.
+// The Bar layout:
+// - Lite style (default): sleek 640px (580px compact) floating search bar with Settings & Power buttons.
+//   Opens compact (just the bar), grows smoothly to fit search results (or Pinned/Recent on Down) in a single column.
+// - Windows 11 style: opens 640x152 with horizontal pinned/recent shelf, grows to 760x560 two-column search.
 #include "ui.h"
 
 namespace {
@@ -16,7 +18,8 @@ struct ShelfItem {
 
 struct {
   wuc::ContainerVisual shelfClip{nullptr}, shelfRow{nullptr};
-  wuc::SpriteVisual divider{nullptr}, statusVisual{nullptr};
+  wuc::SpriteVisual divider{nullptr};
+  List homeList;  // Bar Lite: single-column Pinned + Recent list when Down is pressed on empty box
   size_t moreHot = 0;
   size_t shelfFirst = 0, shelfCount = 0;
   std::vector<ShelfItem> items;
@@ -25,13 +28,32 @@ struct {
   float shelfX = gap::l, shelfW = 608;
   int shelfSel = -1;
   bool expanded = false;  // Down pressed while box is empty
+  float liteSearchH = 0;  // Bar Lite: current desired search content height
 } v;
 
-float FieldH() { return std::round(56 * textScale); }
+float FieldH() {
+  if (Lite()) return std::round((g.set.compact ? 46.f : 54.f) * textScale);
+  return std::round(56 * textScale);
+}
 float ShelfH() { return std::round(96 * std::max(1.f, textScale * .85f)); }
 float SmallH() { return FieldH() + 1 + ShelfH(); }
 float MaxW(float want) { return std::min(want, std::floor((g.work.right - g.work.left) / g.scale - 2 * gap::m)); }
 float MaxH(float want) { return std::min(want, std::floor((g.work.bottom - g.work.top) / g.scale * .82f - 2 * gap::m)); }
+float LiteBarW() { return MaxW(g.set.compact ? 580.f : 640.f); }
+float LiteBarMaxH() { return MaxH(g.set.compact ? 380.f : 440.f); }
+
+float LiteCurrentH() {
+  const float fh = FieldH();
+  if (Visible() == Find) {
+    const float body = std::max(56.f, v.liteSearchH);
+    return std::min(LiteBarMaxH(), fh + 1.f + 6.f + body + 8.f);
+  }
+  if (v.expanded && v.homeList.height > 0) {
+    const float body = std::min(v.homeList.height, LiteBarMaxH() - fh - 15.f);
+    return fh + 1.f + 6.f + body + 8.f;
+  }
+  return fh;
+}
 
 void OpenShelfFolder(size_t pinIdx) {
   if (pinIdx >= g.set.pins.size()) return;
@@ -68,6 +90,10 @@ void UpdateShelfScroll(int focusIdx) {
 
 void PlaceChrome(float w, bool slide) {
   const float fh = FieldH();
+  if (Lite()) {
+    if (v.divider) v.divider.IsVisible(H > fh + 2.f);
+    return;
+  }
   ResizeField({gap::s, 0, w - gap::m - 40, fh});
   if (v.moreHot < g.hots.size()) {
     Hot& more = g.hots[v.moreHot];
@@ -75,13 +101,71 @@ void PlaceChrome(float w, bool slide) {
     more.r = {mx, my, mx + 36, my + 36};
     if (more.v) slide ? Animate(more.v, L"Offset", std::nullopt, Snap(mx, my), kMove) : SetNow(more.v, L"Offset", Snap(mx, my));
   }
-  if (v.divider) {
-    v.divider.Size({w, 1});
+  if (v.divider) v.divider.Size({w, 1});
+}
+
+void FillBarLite(bool slide) {
+  if (!v.homeList.clip) return;
+  std::vector<Row> rows;
+  std::vector<std::wstring> seen;
+  for (size_t p = 0; p < g.set.pins.size(); ++p) {
+    Pin const& pin = g.set.pins[p];
+    std::vector<int> found;
+    for (auto const& t : pin.apps)
+      if (const int i = AppIndex(t); i >= 0) found.push_back(i);
+    if (found.empty()) continue;
+    if (!pin.folder.empty()) {
+      Row r = TextRow({g.apps[found[0]].icon, L"\xE8B7", pin.folder, {}, L"Folder", 0, 0, 0, L"\xE76C"});
+      r.key = L"bfold\n" + pin.apps.front();
+      r.act = [p] { OpenShelfFolder(p); };
+      r.menu = [p] {
+        auto change = [p](auto edit) { return [p, edit] { edit(g.set.pins, p), PinsChanged(); }; };
+        OpenMenu({{L"\xE8B7", {}, L"Open folder", [p] { OpenShelfFolder(p); }},
+                  {L"\xE8AC", {}, L"Rename", [p] { StartRename(p); }},
+                  {L"\xE8C6", {}, L"Ungroup", change([](auto& pins, size_t at) { Ungroup(pins, at); })}});
+      };
+      rows.push_back(std::move(r));
+      for (int idx : found) seen.push_back(g.apps[idx].target);
+    } else {
+      Entry const& e = g.apps[found[0]];
+      seen.push_back(e.target);
+      Row r = TextRow({e.icon, nullptr, e.name, {}, L"Pinned"});
+      r.key = L"bpin\n" + e.target;
+      r.act = [n = e.name, t = e.target] { Open(n, t); };
+      r.menu = [n = e.name, t = e.target] { AppMenu(n, t); };
+      rows.push_back(std::move(r));
+    }
   }
+  if (g.set.recent) {
+    for (auto const& e : RecentItems(6)) {
+      if (std::ranges::find(seen, e.target) != seen.end()) continue;
+      seen.push_back(e.target);
+      const bool isFile = !e.target.starts_with(L"shell:AppsFolder\\");
+      Row r = TextRow({e.icon, isFile ? L"\xE8A5" : nullptr, e.name, {}, isFile ? L"Recent" : L"App"});
+      r.key = L"brec\n" + e.target;
+      r.act = [n = e.name, t = e.target, isFile] {
+        if (isFile) Do({Kind::File, n, {}, t}, Act::Open);
+        else Open(n, t);
+      };
+      r.menu = [n = e.name, t = e.target, isFile] {
+        if (isFile) {
+          OpenMenu({{L"\xE8A7", {}, L"Open", [n, t] { Do({Kind::File, n, {}, t}, Act::Open); }},
+                    {L"\xE838", {}, L"Open file location", [n, t] { Do({Kind::File, n, {}, t}, Act::Location); }},
+                    {L"\xE8C8", {}, L"Copy path", [t] { CopyClipboardText(t); }, nullptr, {}, true}});
+        } else {
+          AppMenu(n, t);
+        }
+      };
+      rows.push_back(std::move(r));
+    }
+  }
+  v.homeList.Set(std::move(rows), slide);
+  if (v.homeList.clip) v.homeList.clip.IsVisible(v.expanded);
 }
 }  // namespace
 
 float2 BarSize() {
+  if (Lite()) return {LiteBarW(), LiteCurrentH()};
   const bool big = Visible() == Find || v.expanded;
   return {MaxW(big ? kBigW : kSmallW), MaxH(big ? kBigH : SmallH())};
 }
@@ -89,11 +173,11 @@ float2 BarSize() {
 void DropBarView() { v = {}; }
 
 void FillBar(bool slide) {
+  if (Lite()) return FillBarLite(slide);
   if (!v.shelfClip) return;
   v.shelfRow = g.comp.CreateContainerVisual();
   v.shelfClip.Children().RemoveAll();
   v.shelfClip.Children().InsertAtTop(v.shelfRow);
-  // Disable any previous shelf hot items (keep stable indices if rebuilt via Build)
   for (size_t i = v.shelfFirst; i < v.shelfFirst + v.shelfCount && i < g.hots.size(); ++i) g.hots[i].off = true;
   v.items.clear();
   v.shelfFirstCol = 0;
@@ -178,7 +262,27 @@ void FillBar(bool slide) {
   UpdateShelfScroll(-1);
 }
 
+void BarSearchHeight(float contentH) {
+  if (!Bar() || !Lite()) return;
+  v.liteSearchH = contentH;
+  BarPage();
+}
+
 void BarPage() {
+  if (Lite()) {
+    if (!v.divider) return;
+    if (Visible() == Find) {
+      v.expanded = false;
+      if (v.homeList.clip) v.homeList.clip.IsVisible(false);
+    }
+    const float tw = LiteBarW(), th = LiteCurrentH();
+    if (tw != W || th != H) {
+      const bool slide = g.shown && !g.dirty;
+      SizePanel(tw, th, slide);
+    }
+    PlaceChrome(tw, false);
+    return;
+  }
   if (!v.shelfClip) return;
   if (Visible() == Find) v.expanded = false;
   const bool big = Visible() == Find || v.expanded;
@@ -191,6 +295,24 @@ void BarPage() {
 
 bool BarHomeKey(UINT vk) {
   if (!Bar() || Visible() != Home || g.renaming >= 0) return false;
+  if (Lite()) {
+    if (vk == VK_ESCAPE && v.expanded) {
+      v.expanded = false;
+      if (v.homeList.clip) v.homeList.clip.IsVisible(false);
+      SetOver({});
+      BarPage();
+      return true;
+    }
+    if (vk == VK_DOWN && !v.expanded && !v.homeList.rows.empty()) {
+      v.expanded = true;
+      if (v.homeList.clip) v.homeList.clip.IsVisible(true);
+      BarPage();
+      const int first = v.homeList.Next(-1, 1);
+      if (first >= 0) v.homeList.Select(first, false), SetOver({&v.homeList, first}, true);
+      return true;
+    }
+    return false;
+  }
   if (vk == VK_DOWN) {
     if (!v.expanded) {
       v.expanded = true;
@@ -223,7 +345,36 @@ bool BarHomeKey(UINT vk) {
 }
 
 void BuildBar() {
-  const float fh = FieldH(), sh = ShelfH();
+  const float fh = FieldH();
+  if (Lite()) {
+    const float w = LiteBarW(), maxH = LiteBarMaxH();
+    const float btnSz = 36.f, my = (fh - btnSz) / 2;
+    const float pwrX = w - 10.f - btnSz;
+    const float gearX = pwrX - 4.f - btnSz;
+    BuildField(g.panel, {gap::xs, 0, gearX - 4.f, fh}, 0, false);
+
+    Hot& gear = IconButton(g.panel, {gearX, my, gearX + btnSz, my + btnSz}, L"\xE713", L"Settings", kEvery, 9, [] { OpenHub(); });
+    gear.radius = btnSz / 2;
+    gear.tooltip = L"Settings";
+    Hot& pwr = IconButton(g.panel, {pwrX, my, pwrX + btnSz, my + btnSz}, L"\xE7E8", L"Power", kEvery, 9, [] { PowerMenu(); });
+    pwr.radius = btnSz / 2;
+    pwr.tooltip = L"Power";
+
+    v.divider = g.comp.CreateSpriteVisual();
+    v.divider.Size({w, 1});
+    v.divider.Brush(g.comp.CreateColorBrush(WinColor(look.c.divider)));
+    v.divider.IsVisible(H > fh + 2.f);
+    Place(g.panel, v.divider, 0, fh);
+
+    const float listTop = fh + 1.f + 6.f, listBottom = maxH - 8.f;
+    v.homeList.Build(g.pages[Home], {gap::s, listTop, w - gap::s, listBottom}, Home, 1);
+    v.homeList.clip.IsVisible(v.expanded);
+    BuildSearch(g.pages[Find], {gap::s, listTop, w - gap::s, listBottom});
+    FillBar();
+    return;
+  }
+
+  const float sh = ShelfH();
   const float bigW = MaxW(kBigW), bigH = MaxH(kBigH);
   BuildField(g.panel, {gap::s, 0, W - gap::m - 40, fh}, 0, false);
   v.moreHot = g.hots.size();

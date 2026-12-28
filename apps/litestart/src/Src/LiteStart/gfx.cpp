@@ -127,12 +127,12 @@ void Fill(DC* dc, D2D1_RECT_F r, float radius, unsigned argb) {
 
 // ---- text
 
-struct Style {
+struct TextStyle {
   wchar_t const* family;
   float size, line;
   DWRITE_FONT_WEIGHT weight;
 };
-static constexpr Style kStyles[] = {{L"Segoe UI Variable Small", 12, 16, DWRITE_FONT_WEIGHT_NORMAL},
+static constexpr TextStyle kTextStyles[] = {{L"Segoe UI Variable Small", 12, 16, DWRITE_FONT_WEIGHT_NORMAL},
                                     {L"Segoe UI Variable Text", 14, 20, DWRITE_FONT_WEIGHT_NORMAL},
                                     {L"Segoe UI Variable Text", 14, 20, DWRITE_FONT_WEIGHT_SEMI_BOLD},
                                     {L"Segoe UI Variable Display", 20, 28, DWRITE_FONT_WEIGHT_SEMI_BOLD},
@@ -150,7 +150,7 @@ static com_ptr<IDWriteTextFormat> NewFormat(wchar_t const* family, DWRITE_FONT_W
 static IDWriteTextFormat* Format(Type type, bool wrap = false) {
   auto& fmt = g_formats[{int(type), 0, wrap}];
   if (!fmt) {
-    Style const& s = kStyles[int(type)];
+    TextStyle const& s = kTextStyles[int(type)];
     fmt = NewFormat(s.family, s.weight, s.size * textScale);
     fmt->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_EMERGENCY_BREAK : DWRITE_WORD_WRAPPING_NO_WRAP);
     fmt->SetParagraphAlignment(wrap ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -185,7 +185,7 @@ static com_ptr<IDWriteTextLayout> Layout(std::wstring_view s, Type type, float w
 
 void TextHit(DC* dc, std::wstring_view s, Type type, D2D1_RECT_F r, unsigned argb, size_t hit, size_t hitLen) {
   auto layout = Layout(s, type, std::max(0.f, r.right - r.left), r.bottom - r.top);
-  if (hitLen) layout->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, {UINT32(hit), UINT32(hitLen)});
+  if (hitLen) layout->SetFontWeight(Lite() ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_SEMI_BOLD, {UINT32(hit), UINT32(hitLen)});
   dc->DrawTextLayout({r.left, r.top}, layout.get(), Solid(dc, argb).get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 }
 

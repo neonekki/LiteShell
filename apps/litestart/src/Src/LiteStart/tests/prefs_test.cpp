@@ -25,7 +25,7 @@ static bool Same(Settings const& a, Settings const& b) {
   bool pins = a.pins.size() == b.pins.size();
   for (size_t i = 0; pins && i < a.pins.size(); i++) pins = a.pins[i].folder == b.pins[i].folder && a.pins[i].apps == b.pins[i].apps;
   return pins && a.used == b.used && a.hasPins == b.hasPins && a.unread == b.unread && a.since == b.since && a.enabled == b.enabled && a.layout == b.layout &&
-         a.material == b.material && a.compact == b.compact && a.mostUsed == b.mostUsed && a.recent == b.recent && a.windows == b.windows &&
+         a.style == b.style && a.material == b.material && a.compact == b.compact && a.mostUsed == b.mostUsed && a.recent == b.recent && a.windows == b.windows &&
          a.settings == b.settings && a.commands == b.commands && a.files == b.files && a.folders == b.folders && a.web == b.web && a.hide == b.hide &&
          a.locations == b.locations;
 }
@@ -54,13 +54,13 @@ int wmain(int argc, wchar_t** argv) {
 
   // 3. every key, a comment and an unknown key; turning LiteStart off changes that one value only
   const std::string text =
-      "; my note\r\n[general]\r\nenabled=true ; yes\r\n[look]\r\nlayout=classic\r\nmaterial=mica_alt\r\ncompact=true\r\n[menu]\r\nmost_used=false\r\n"
+      "; my note\r\n[general]\r\nenabled=true ; yes\r\n[look]\r\nlayout=bar\r\nstyle=win11\r\nmaterial=mica_alt\r\ncompact=true\r\n[menu]\r\nmost_used=false\r\n"
       "show_recent=false\r\n[search]\r\nwindows=false\r\nsettings=false\r\ncommands=false\r\nfiles=false\r\ninclude_folders=false\r\nweb_engine=brave\r\n"
       "hide=*.log;temp*\r\nlocations=D:\\A;D:\\B\r\n[extra]\r\nmine=1\r\n";
   Put(ini, text);
   Settings all;
   all.enabled = all.compact = true;
-  all.layout = Layout::Classic, all.material = 2, all.web = 4;
+  all.layout = Layout::Bar, all.style = Style::Win11, all.material = 2, all.web = 4;
   all.mostUsed = all.recent = all.windows = all.settings = all.commands = all.files = all.folders = false;
   all.hide = L"*.log;temp*", all.locations = L"D:\\A;D:\\B";
   CHECK(Same(LoadSettings(), all));
@@ -69,7 +69,7 @@ int wmain(int argc, wchar_t** argv) {
   CHECK(Get(ini) == off.replace(off.find("true"), 4, "false"));
 
   // 4. values of the alpha and nonsense read as the default, the others stay
-  Put(ini, "[look]\r\nlayout=modern\r\nmaterial=glass\r\ncompact=true\r\n[search]\r\nweb_engine=ask\r\nfiles=0\r\nwindows=maybe\r\n");
+  Put(ini, "[look]\r\nlayout=modern\r\nstyle=aero\r\nmaterial=glass\r\ncompact=true\r\n[search]\r\nweb_engine=ask\r\nfiles=0\r\nwindows=maybe\r\n");
   Settings some;
   some.compact = true, some.files = false;  // 0 counts as false
   CHECK(Same(LoadSettings(), some));

@@ -5,7 +5,7 @@
 
 struct PreviewState {
     LiteLook system, app;                          // from libs/litelib/appearance.h
-    std::wstring startLayout, startMaterial;       // values of LiteStart's [look] layout, material
+    std::wstring startLayout, startStyle, startMaterial;  // values of LiteStart's [look] layout, style, material
     std::wstring barShape, barMaterial, barTint, barIndicator;
     int barTintStrength = 40;
     bool startCompact = false, clockTimeOnly = false, clockSemibold = false;

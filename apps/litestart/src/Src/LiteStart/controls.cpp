@@ -41,7 +41,8 @@ void Plate::Put(D2D1_RECT_F r, bool slide) {
 
 // A contrast theme's highlight color needs its own text color, so highlights are outlines there and the text stays as it is.
 static void HighlightPlate(Plate& p, wuc::ContainerVisual const& parent) {
-  look.highContrast ? p.Build(parent, Accent(), kRadius, 2) : p.Build(parent, look.c.hover, kRadius);
+  const float rad = ItemRadius();
+  look.highContrast ? p.Build(parent, Accent(), rad, 2) : p.Build(parent, look.c.hover, rad);
   p.v.Opacity(0);
 }
 
@@ -80,7 +81,7 @@ void List::Build(wuc::ContainerVisual const& parent, D2D1_RECT_F at, Page on, in
   clip.Children().InsertAtTop(body);
   hover.Build(body);
   HighlightPlate(pick, body);
-  bar.Build(pick.v, Accent(), 1.5f);
+  bar.Build(pick.v, Accent(), Lite() ? 2.f : 1.5f);
   stack = g.comp.CreateContainerVisual();
   body.Children().InsertAtTop(stack);
   track.Build(clip, look.c.hover, 6);
@@ -142,7 +143,7 @@ void List::Set(std::vector<Row> next, bool slide) {
   MoveThumb(false);
   if (!lit) return;
   hover.Hide();
-  if (g.over) hover.Show(Move(Rect(g.over.i), -view.left, scroll - view.top), kRadius);
+  if (g.over) hover.Show(Move(Rect(g.over.i), -view.left, scroll - view.top), ItemRadius());
 }
 
 void List::Scroll(float to, bool glide) {
@@ -173,7 +174,8 @@ void List::Select(int i, bool slide) {
   const auto r = Move(Rect(i), -view.left, scroll - view.top);
   pick.Put(r, slide && was);
   const float mid = (r.bottom - r.top) / 2;
-  bar.Put({0, mid - 8, 3, mid + 8});
+  if (Lite()) bar.Put({4, mid - 2, 8, mid + 2});
+  else bar.Put({0, mid - 8, 3, mid + 8});
   SetNow(pick.v, L"Opacity", 1.f);
   if (g.shown) NotifyWinEvent(EVENT_OBJECT_FOCUS, g.hwnd, OBJID_CLIENT, AccessChild({this, i}));
 }
@@ -311,7 +313,7 @@ Row Heading(std::wstring text) {
 Hot& AddHot(D2D1_RECT_F r, std::wstring name, unsigned pages, int group, std::function<void()> act) {
   Hot& h = g.hots.emplace_back();
   h.name = std::move(name), h.act = std::move(act);
-  h.r = r, h.pages = pages, h.group = group;
+  h.r = r, h.radius = ItemRadius(), h.pages = pages, h.group = group;
   return h;
 }
 
@@ -382,15 +384,16 @@ void Tabs::Show(bool on) {
 static struct {
   D2D1_RECT_F r{};
   wuc::SpriteVisual text{nullptr}, caret{nullptr};
-  size_t back = 0;  // in g.hots: the button that leaves a view of the search
-  float shift = 0;  // scrolls long text left so the caret stays visible
+  size_t back = 0, clear = 0;  // back: leaves a view; clear: clears query (x button)
+  float shift = 0;             // scrolls long text left so the caret stays visible
   std::wstring drawn;
   bool lit = false;
   ULONGLONG since = 0;  // the caret stops blinking a while after the last key, as in Windows
 } s_field;
 
 static float FieldX() { return gap::l + 16 + gap::m; }  // where the text starts
-static float FieldW() { return s_field.r.right - s_field.r.left - FieldX() - gap::l; }
+static float FieldClearW() { return !g.query.empty() && g.renaming < 0 && Lite() ? 32.f : 0.f; }
+static float FieldW() { return std::max(24.f, s_field.r.right - s_field.r.left - FieldX() - gap::l - FieldClearW()); }
 
 static std::wstring const& Typed() { return g.renaming >= 0 ? g.rename : g.query; }
 
@@ -400,11 +403,13 @@ void BuildField(wuc::ContainerVisual const& parent, D2D1_RECT_F r, float radius,
   const float w = r.right - r.left, h = r.bottom - r.top;
   if (boxed)
     Place(parent, Paint(w, h, [&](DC* dc) {
-            Fill(dc, {0, 0, w, h}, radius, look.c.field);
+            Fill(dc, {0, 0, w, h}, radius, Lite() ? look.c.layer : look.c.field);
             Outline(dc, {0, 0, w, h}, radius, look.highContrast ? look.c.text : look.c.controlStroke);
-            dc->PushAxisAlignedClip({0, h - 2, w, h}, D2D1_ANTIALIAS_MODE_ALIASED);  // the accent line follows the round corners
-            Fill(dc, {0, 0, w, h}, radius, Accent());
-            dc->PopAxisAlignedClip();
+            if (!Lite()) {
+              dc->PushAxisAlignedClip({0, h - 2, w, h}, D2D1_ANTIALIAS_MODE_ALIASED);  // the accent line follows the round corners
+              Fill(dc, {0, 0, w, h}, radius, Accent());
+              dc->PopAxisAlignedClip();
+            }
           }), r.left, r.top);
   s_field.text = Paint(w, h, [](DC*) {});
   Place(parent, s_field.text, r.left, r.top);
@@ -412,16 +417,25 @@ void BuildField(wuc::ContainerVisual const& parent, D2D1_RECT_F r, float radius,
   SystemParametersInfoW(SPI_GETCARETWIDTH, 0, &thick, 0);
   s_field.caret = g.comp.CreateSpriteVisual();
   s_field.caret.Size({std::max(1.f, std::round(thick * g.scale)) / g.scale, std::round(20 * textScale)});
-  s_field.caret.Brush(g.comp.CreateColorBrush(WinColor(look.c.text)));
+  s_field.caret.Brush(g.comp.CreateColorBrush(WinColor(Lite() ? Accent() : look.c.text)));
   parent.Children().InsertAtTop(s_field.caret);
   s_field.back = g.hots.size();
   AddHot({r.left + 4, (r.top + r.bottom) / 2 - 16, r.left + 40, (r.top + r.bottom) / 2 + 16}, L"Back", kFind, 1, [] { SetView(View::Root); });
+  s_field.clear = g.hots.size();
+  const float cy = (r.top + r.bottom) / 2;
+  Hot& cl = AddHot({r.right - 34, cy - 14, r.right - 6, cy + 14}, L"Clear search", kFind, 1, [] { SetWindowTextW(g.edit, L""); });
+  cl.radius = 14;
+  cl.off = true;
 }
 
 void ResizeField(D2D1_RECT_F r) {
   if (!s_field.text) return;
   const float oldW = s_field.r.right - s_field.r.left, newW = r.right - r.left, h = r.bottom - r.top;
   s_field.r = r;
+  if (s_field.clear < g.hots.size()) {
+    const float cy = (r.top + r.bottom) / 2;
+    g.hots[s_field.clear].r = {r.right - 34, cy - 14, r.right - 6, cy + 14};
+  }
   if (std::fabs(oldW - newW) > .5f) {
     auto parent = s_field.text.Parent().as<wuc::ContainerVisual>();
     Remove(s_field.text);
@@ -439,7 +453,9 @@ static size_t Caret(DWORD a, DWORD b) { return g.selecting && b == g.selAnchor ?
 void UpdateField() {
   if (!s_field.text) return;
   const bool back = g.view != View::Root && g.renaming < 0;
+  const bool showClear = !g.query.empty() && g.renaming < 0 && Lite();
   g.hots[s_field.back].off = !back;
+  if (s_field.clear < g.hots.size()) g.hots[s_field.clear].off = !showClear;
   wchar_t const* glyph = L"\xE721";
   if (g.renaming >= 0) glyph = L"\xE8AC";
   else if (back) glyph = L"\xE72B";
@@ -457,12 +473,13 @@ void UpdateField() {
   SendMessageW(g.edit, EM_GETSEL, WPARAM(&a), LPARAM(&b));
   a = std::min<DWORD>(a, DWORD(text.size())), b = std::min<DWORD>(b, DWORD(text.size()));
   const float caret = TextWidth(text.substr(0, Caret(a, b)), Type::Body), shift = std::min(0.f, FieldW() - 2 - caret);
-  const std::wstring now = std::format(L"{}\n{}\n{}\n{} {} {}", glyph, text, prompt, a, b, a == b ? 0 : shift);
+  const std::wstring now = std::format(L"{}\n{}\n{}\n{} {} {} {}", glyph, text, prompt, a, b, a == b ? 0 : shift, showClear);
   if (now != s_field.drawn || shift != s_field.shift) {
     s_field.drawn = now, s_field.shift = shift;
     Repaint(s_field.text, [&](DC* dc) {
-      const float h = s_field.r.bottom - s_field.r.top, x = FieldX(), line = 10 * textScale;
+      const float w = s_field.r.right - s_field.r.left, h = s_field.r.bottom - s_field.r.top, x = FieldX(), line = 10 * textScale;
       Glyph(dc, glyph, 16, {gap::l, 0, gap::l + 16, h}, look.c.text2);
+      if (showClear) Glyph(dc, L"\xE711", 11, {w - 34, 0, w - 6, h}, look.c.text2);
       if (text.empty()) return Text(dc, prompt, Type::Body, {x + 2, 0, x + FieldW(), h}, look.c.text2);
       dc->PushAxisAlignedClip({x, 0, x + FieldW(), h}, D2D1_ANTIALIAS_MODE_ALIASED);
       const D2D1_RECT_F all{x + shift, 0, x + shift + 10000, h};
@@ -495,7 +512,7 @@ void BlinkCaret() {
 
 void StopCaret() { KillTimer(g.hwnd, kTimerCaret); }
 
-D2D1_RECT_F FieldText() { return {s_field.r.left + FieldX() - 4, s_field.r.top, s_field.r.right, s_field.r.bottom}; }
+D2D1_RECT_F FieldText() { return {s_field.r.left + FieldX() - 4, s_field.r.top, s_field.r.right - FieldClearW(), s_field.r.bottom}; }
 
 size_t FieldChar(float x) { return TextCharAt(Typed(), Type::Body, x - s_field.r.left - FieldX() - s_field.shift); }
 
@@ -622,7 +639,7 @@ void SetOver(Focus f, bool ring) {
   if (!(f == g.over)) {
     if (g.over) HoverOf(g.over).Hide();
     g.over = f;
-    if (f.list) f.list->hover.Show(Move(f.list->Rect(f.i), -f.list->view.left, f.list->scroll - f.list->view.top), kRadius);
+    if (f.list) f.list->hover.Show(Move(f.list->Rect(f.i), -f.list->view.left, f.list->scroll - f.list->view.top), ItemRadius());
     else if (f) HoverOf(f).Show(g.hots[f.i].r, g.hots[f.i].radius);
   }
   SetRing(ring);

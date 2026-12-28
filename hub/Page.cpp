@@ -157,6 +157,7 @@ PreviewState CurrentPreview()
     const Settings start(kStart), bar(kTaskbar);
     auto value = [](Settings const& s, HubApp const& app, const wchar_t* section, const wchar_t* key) { return s.Get(SchemaItem(app, section, key)); };
     p.startLayout = value(start, kStart, L"look", L"layout");
+    p.startStyle = value(start, kStart, L"look", L"style");
     p.startMaterial = value(start, kStart, L"look", L"material");
     p.startCompact = value(start, kStart, L"look", L"compact") == L"true";
     p.barShape = value(bar, kTaskbar, L"bar", L"shape");
