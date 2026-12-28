@@ -71,7 +71,7 @@ Lited answers before it starts, stops or waits for another program. An answer of
 | 4 | GET_STATUS | Nothing | Status value, see below |
 | 5 | QUIT | Stops the whole suite: closes LiteStart, removes the hotkey and the tray icon, exits. LiteBar's look stays. DISABLE turns off LiteSnip alone | 1, sent before the window closes |
 | 6 | CAPTURE | Starts a capture, as the hotkey does. It shows the screen as it is, so hide your own window first. Nothing happens while a capture is open | 1, or 0 when LiteSnip is off or not installed |
-| 7 | GET_VERSION | Nothing | `(major << 16) \| (minor << 8) \| patch`, so 0.1.0 is `0x000100` |
+| 7 | GET_VERSION | Nothing | `(major << 16) \| (minor << 8) \| patch`, so 1.0.0 is `0x010000`. A suffix such as `-beta.1` is not in it |
 | 8 | START_ON | Turns LiteStart on. It asks for admin rights | 1 |
 | 9 | START_OFF | Turns LiteStart off. It asks for admin rights | 1 |
 | 10 | START_SETTINGS | Opens the Hub at its Start page. The same as OPEN_HUB with 2 | 1 |
@@ -208,7 +208,7 @@ Lited must run as the normal user. An elevated Lited would run its captures elev
 
 ## 5. Install, update, uninstall
 
-`LiteShellSetup.exe` installs the suite, and LiteSnip is its component `litesnip`. The silent switches, exit codes and the uninstaller are in `installer/README.md`. The Win+Shift+S takeover is a keyboard hook that exists only while Lited runs, so an uninstall has nothing to undo.
+`LiteShellSetup.exe` installs the suite, and LiteSnip is its component `litesnip`. The silent switches, exit codes and the uninstaller are in `installer/README.md`. Win+Shift+S is taken from Windows only while Lited runs, so an uninstall has nothing to undo.
 
 ## 6. Versions
 

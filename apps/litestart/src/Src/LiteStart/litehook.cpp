@@ -16,8 +16,6 @@
 #include "litelog.h"
 
 #define LOG(...) LiteLog(L"hook", __VA_ARGS__)
-// The DLL's own version. It rises only when this file changes: setup asks for a restart when the file differs.
-#define LITEHOOK_VERSION L"2"
 
 static HMODULE g_self;
 static HHOOK g_prog, g_mouse, g_bar;
