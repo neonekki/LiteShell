@@ -1,6 +1,6 @@
 // The Hub's one window: Home (each app on or off, and its status), a settings page per app built
 // from its settings.schema.json, and About. It edits each app's settings.ini in place (comments
-// and unknown keys survive) and tells Neond, which passes the change on to the running app.
+// and unknown keys survive) and tells Lited, which passes the change on to the running app.
 #include "pch.h"
 #include "MainWindow.xaml.h"
 #if __has_include("MainWindow.g.cpp")
@@ -17,7 +17,7 @@
 #include "resource.h"
 #include "../installer/version.h"
 #include "ini_values.h"
-#include "../apps/neonsnip/src/common/protocol.h"
+#include "../apps/litesnip/src/common/protocol.h"
 
 using namespace winrt;
 using namespace Microsoft::UI::Xaml;
@@ -34,19 +34,19 @@ struct HubApp {
     const wchar_t* name;
     int schema;               // RCDATA id
     const wchar_t* exe;       // in the install folder, for About
-    WPARAM on, off, reload;   // Neond commands
-    WPARAM settings;          // nonzero: the app shows its own settings, and this Neond command opens them
+    WPARAM on, off, reload;   // Lited commands
+    WPARAM settings;          // nonzero: the app shows its own settings, and this Lited command opens them
 };
 
 static const HubApp kApps[] = {
-    { L"neonstart", L"NeonStart", IDR_SCHEMA_NEONSTART, L"NeonStart\\NeonTools.exe", NEOND_CMD_START_ON, NEOND_CMD_START_OFF, 0, NEOND_CMD_START_SETTINGS },
-    { L"neonsnip", L"NeonSnip", IDR_SCHEMA_NEONSNIP, L"NeonSnip\\NeonTools.exe", NEONSNIP_CMD_ENABLE, NEONSNIP_CMD_DISABLE, NEONSNIP_CMD_RELOAD, 0 },
-    { L"neonbar", L"NeonBar", IDR_SCHEMA_NEONBAR, L"NeonBar\\NeonTools.exe", NEOND_CMD_TASKBAR_ON, NEOND_CMD_TASKBAR_OFF, NEOND_CMD_TASKBAR_APPLY, 0 },
+    { L"litestart", L"LiteStart", IDR_SCHEMA_LITESTART, L"LiteStart\\LiteShell.exe", LITED_CMD_START_ON, LITED_CMD_START_OFF, 0, LITED_CMD_START_SETTINGS },
+    { L"litesnip", L"LiteSnip", IDR_SCHEMA_LITESNIP, L"LiteSnip\\LiteShell.exe", LITESNIP_CMD_ENABLE, LITESNIP_CMD_DISABLE, LITESNIP_CMD_RELOAD, 0 },
+    { L"litebar", L"LiteBar", IDR_SCHEMA_LITEBAR, L"LiteBar\\LiteShell.exe", LITED_CMD_TASKBAR_ON, LITED_CMD_TASKBAR_OFF, LITED_CMD_TASKBAR_APPLY, 0 },
 };
 
 // The list, as releases/latest leaves out pre-releases and every alpha is one.
-static const wchar_t kReleases[] = L"https://api.github.com/repos/neonekki/NeonTools/releases?per_page=10";
-static const wchar_t kVersion[] = L"" NEONTOOLS_VERSION_STR;
+static const wchar_t kReleases[] = L"https://api.github.com/repos/neonekki/LiteShell/releases?per_page=10";
+static const wchar_t kVersion[] = L"" LITESHELL_VERSION_STR;
 
 // The Hub sits in <install>\Hub with its Windows App SDK files; the apps sit in <install>.
 static std::wstring InstallDir()
@@ -61,7 +61,7 @@ static std::wstring InstallDir()
 static void LogHub(std::wstring const& text)
 {
     wchar_t path[MAX_PATH] = {};
-    if (!GetTempPathW(MAX_PATH, path) || wcscat_s(path, L"NeonHub.log") != 0) return;
+    if (!GetTempPathW(MAX_PATH, path) || wcscat_s(path, L"LiteShellHub.log") != 0) return;
     HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
@@ -94,21 +94,21 @@ static std::wstring SettingsFile(HubApp const& app)
     return path;
 }
 
-static HWND NeondWindow() { return FindWindowW(NEONSNIP_DAEMON_WINDOW_CLASS, nullptr); }
+static HWND LitedWindow() { return FindWindowW(LITESNIP_DAEMON_WINDOW_CLASS, nullptr); }
 
-static LRESULT Neond(WPARAM cmd)
+static LRESULT Lited(WPARAM cmd)
 {
-    HWND h = NeondWindow();
+    HWND h = LitedWindow();
     DWORD_PTR r = 0;
-    if (!h || !SendMessageTimeoutW(h, RegisterWindowMessageW(NEONSNIP_COMMAND_MESSAGE), cmd, 0, SMTO_ABORTIFHUNG, 3000, &r))
+    if (!h || !SendMessageTimeoutW(h, RegisterWindowMessageW(LITESNIP_COMMAND_MESSAGE), cmd, 0, SMTO_ABORTIFHUNG, 3000, &r))
         return 0;
     return static_cast<LRESULT>(r);
 }
 
-static bool StartNeond()
+static bool StartLited()
 {
-    if (NeondWindow()) return true;
-    const std::wstring dir = InstallDir(), exe = dir + L"\\NeonTools.exe";
+    if (LitedWindow()) return true;
+    const std::wstring dir = InstallDir(), exe = dir + L"\\LiteShell.exe";
     std::wstring cmd = L"\"" + exe + L"\"";
     STARTUPINFOW si{ sizeof(si) };
     PROCESS_INFORMATION pi{};
@@ -116,7 +116,7 @@ static bool StartNeond()
     WaitForInputIdle(pi.hProcess, 5000);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    return NeondWindow() != nullptr;
+    return LitedWindow() != nullptr;
 }
 
 static bool ReadIni(HubApp const& app, IniDoc* doc)
@@ -128,7 +128,7 @@ static bool ReadIni(HubApp const& app, IniDoc* doc)
 
 static std::wstring IniValue(IniDoc const& doc, std::wstring const& section, std::wstring const& key, std::wstring const& def)
 {
-    wchar_t buf[2048];  // NeonStart's [search] lists read up to 2047; a shorter buffer cut them and saved them cut
+    wchar_t buf[2048];  // LiteStart's [search] lists read up to 2047; a shorter buffer cut them and saved them cut
     return IniGet(&doc, section.c_str(), key.c_str(), buf, _countof(buf)) ? buf : def;
 }
 
@@ -137,12 +137,12 @@ static bool AppInstalled(HubApp const& app)
     return GetFileAttributesW((InstallDir() + L"\\" + app.exe).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-// Read as the apps and Neond read it: any case, and with no value only NeonSnip is on.
+// Read as the apps and Lited read it: any case, and with no value only LiteSnip is on.
 static bool AppEnabled(HubApp const& app)
 {
     if (!AppInstalled(app)) return false;
     IniDoc doc;
-    bool on = app.on == NEONSNIP_CMD_ENABLE;
+    bool on = app.on == LITESNIP_CMD_ENABLE;
     if (ReadIni(app, &doc)) IniGetBool(&doc, L"general", L"enabled", &on);
     IniFree(&doc);
     return on;
@@ -158,7 +158,7 @@ static bool SaveValue(HubApp const& app, std::wstring const& section, std::wstri
         ok = IniSet(&doc, section.c_str(), key.c_str(), value.c_str()) && IniSaveFile(&doc, file.c_str());
     }
     IniFree(&doc);
-    if (ok && app.reload) Neond(app.reload);
+    if (ok && app.reload) Lited(app.reload);
     return ok;
 }
 
@@ -181,7 +181,7 @@ static bool Newer(std::wstring const& tag, std::wstring const& have)
 static Windows::Web::Http::HttpClient GitHub()
 {
     Windows::Web::Http::HttpClient client;
-    client.DefaultRequestHeaders().UserAgent().ParseAdd(hstring(L"NeonHub/") + kVersion);
+    client.DefaultRequestHeaders().UserAgent().ParseAdd(hstring(L"LiteShellHub/") + kVersion);
     client.DefaultRequestHeaders().Accept().ParseAdd(L"application/vnd.github+json");
     return client;
 }
@@ -286,7 +286,7 @@ static Windows::Foundation::TimeSpan Ms(int ms)
     return std::chrono::milliseconds(ms);
 }
 
-namespace winrt::NeonHub::implementation
+namespace winrt::LiteShellHub::implementation
 {
     MainWindow::MainWindow()
     {
@@ -296,9 +296,9 @@ namespace winrt::NeonHub::implementation
         try { m_reduceMotion = !Windows::UI::ViewManagement::UISettings().AnimationsEnabled(); } catch (...) {}
 
         InitializeTitleBar();
-        NeonStartNavItem().Content(BuildNavLabel(L"NeonStart", &m_neonStartDot));
-        NeonSnipNavItem().Content(BuildNavLabel(L"NeonSnip", &m_neonSnipDot));
-        NeonBarNavItem().Content(BuildNavLabel(L"NeonBar", &m_neonBarDot));
+        LiteStartNavItem().Content(BuildNavLabel(L"LiteStart", &m_liteStartDot));
+        LiteSnipNavItem().Content(BuildNavLabel(L"LiteSnip", &m_liteSnipDot));
+        LiteBarNavItem().Content(BuildNavLabel(L"LiteBar", &m_liteBarDot));
 
         Nav().SelectionChanged([this](NavigationView const&, NavigationViewSelectionChangedEventArgs const& e) {
             if (auto item = e.SelectedItem().try_as<NavigationViewItem>()) ShowPage(unbox_value<hstring>(item.Tag()).c_str());
@@ -346,7 +346,7 @@ namespace winrt::NeonHub::implementation
     // every activation would remove the control being clicked.
     void MainWindow::RefreshStatus()
     {
-        const LRESULT status = Neond(NEONSNIP_CMD_GET_STATUS);
+        const LRESULT status = Lited(LITESNIP_CMD_GET_STATUS);
         if (status == m_status) return;
         if (m_page != L"about") return QueueShowPage(false);   // About may be showing an update's progress
         m_status = status;
@@ -402,17 +402,17 @@ namespace winrt::NeonHub::implementation
             state.statusText = L"On, but not running.";
             return state;
         }
-        if (app.on == NEOND_CMD_START_ON) {
-            if (!(status & NEOND_STATUS_START_RUNNING)) {
+        if (app.on == LITED_CMD_START_ON) {
+            if (!(status & LITED_STATUS_START_RUNNING)) {
                 state.kind = StatusKind::Warning;
                 state.statusText = L"On, but not running.";
             }
-        } else if (app.on == NEONSNIP_CMD_ENABLE) {
-            if (status & NEONSNIP_STATUS_HOTKEY_ACTIVE) {
+        } else if (app.on == LITESNIP_CMD_ENABLE) {
+            if (status & LITESNIP_STATUS_HOTKEY_ACTIVE) {
                 state.statusText = L"Ready: the capture hotkey is armed.";
             } else {
                 state.kind = StatusKind::Warning;
-                state.statusText = L"On, but the hotkey is not armed (error " + std::to_wstring(NEONSNIP_STATUS_ERROR(status)) + L").";
+                state.statusText = L"On, but the hotkey is not armed (error " + std::to_wstring(LITESNIP_STATUS_ERROR(status)) + L").";
             }
         }
         return state;
@@ -427,9 +427,9 @@ namespace winrt::NeonHub::implementation
                                                               : L"TextFillColorDisabledBrush";
             dot.Fill(SolidColorBrush{ ColorFromBrushResource(key, Windows::UI::Colors::Gray()) });
         };
-        setDot(m_neonStartDot, GetToolRuntimeState(kApps[0], status).kind);
-        setDot(m_neonSnipDot, GetToolRuntimeState(kApps[1], status).kind);
-        setDot(m_neonBarDot, GetToolRuntimeState(kApps[2], status).kind);
+        setDot(m_liteStartDot, GetToolRuntimeState(kApps[0], status).kind);
+        setDot(m_liteSnipDot, GetToolRuntimeState(kApps[1], status).kind);
+        setDot(m_liteBarDot, GetToolRuntimeState(kApps[2], status).kind);
     }
 
     Grid MainWindow::BuildPageHeader(std::wstring const& title, std::wstring const& subtitle, bool withRefreshButton)
@@ -557,7 +557,7 @@ namespace winrt::NeonHub::implementation
     {
         m_page = id;
         Body().Children().Clear();
-        const LRESULT status = m_status = Neond(NEONSNIP_CMD_GET_STATUS);
+        const LRESULT status = m_status = Lited(LITESNIP_CMD_GET_STATUS);
         UpdateNavigationIndicators(status);
         TitleBarStateText().Text(status ? L"Connected" : L"Not connected");
         if (id == L"home") return ShowHome(status);
@@ -570,7 +570,7 @@ namespace winrt::NeonHub::implementation
     {
         ToggleSwitch ts;
         if (!AppInstalled(app)) {
-            ts.OffContent(box_value(L"Not installed. Run NeonToolsSetup.exe again to add it."));
+            ts.OffContent(box_value(L"Not installed. Run LiteShellSetup.exe again to add it."));
             ts.IsEnabled(false);
             return ts;
         }
@@ -582,11 +582,11 @@ namespace winrt::NeonHub::implementation
         ts.Toggled([this, &app, reverting = std::make_shared<bool>(false)](IInspectable const& s, RoutedEventArgs const&) {
             if (*reverting) return;   // IsOn below fires Toggled again
             const bool on = s.as<ToggleSwitch>().IsOn();
-            if (!StartNeond() || !Neond(on ? app.on : app.off)) {
+            if (!StartLited() || !Lited(on ? app.on : app.off)) {
                 *reverting = true;
                 s.as<ToggleSwitch>().IsOn(!on);
                 *reverting = false;
-                ShowInfoBar(InfoBarSeverity::Error, L"NeonTools is not running. NeonTools.exe could not be started from " + InstallDir() + L".");
+                ShowInfoBar(InfoBarSeverity::Error, L"LiteShell is not running. LiteShell.exe could not be started from " + InstallDir() + L".");
             } else {
                 QueueShowPage(true);
             }
@@ -599,14 +599,14 @@ namespace winrt::NeonHub::implementation
         auto body = Body().Children();
         int active = 0;
         for (auto const& app : kApps) if (AppEnabled(app)) active++;
-        std::wstring headerText = !status ? L"NeonTools is not running. Turning an app on starts it."
+        std::wstring headerText = !status ? L"LiteShell is not running. Turning an app on starts it."
                                   : active == 3 ? L"All systems running"
                                                 : std::to_wstring(active) + L" of 3 tools active";
-        body.Append(BuildPageHeader(L"NeonTools", headerText, true));
+        body.Append(BuildPageHeader(L"LiteShell", headerText, true));
 
         if (!status) {
-            Button start = LinkButton(L"Start NeonTools", [this] {
-                StartNeond();
+            Button start = LinkButton(L"Start LiteShell", [this] {
+                StartLited();
                 ShowPage(m_page);
             });
             body.Append(start);
@@ -655,7 +655,7 @@ namespace winrt::NeonHub::implementation
             icon.FontSize(16);
             icon.HorizontalAlignment(HorizontalAlignment::Center);
             icon.VerticalAlignment(VerticalAlignment::Center);
-            icon.Glyph(app.id == std::wstring(L"neonstart") ? L"\uE8D6" : app.id == std::wstring(L"neonsnip") ? L"\uE7A8" : L"\uE792");
+            icon.Glyph(app.id == std::wstring(L"litestart") ? L"\uE8D6" : app.id == std::wstring(L"litesnip") ? L"\uE7A8" : L"\uE792");
             iconTile.Child(icon);
             top.Children().Append(iconTile);
             auto toggle = EnabledSwitch(app).as<ToggleSwitch>();
@@ -670,7 +670,7 @@ namespace winrt::NeonHub::implementation
             name.Text(app.name);
             name.Style(Application::Current().Resources().Lookup(box_value(L"CardTitleTextStyle")).as<Style>());
             std::wstring description = schema.GetNamedString(L"description").c_str();
-            if (app.id == std::wstring(L"neonsnip")) {
+            if (app.id == std::wstring(L"litesnip")) {
                 const size_t p = description.find(L" Every key: docs/SETTINGS.md.");
                 if (p != std::wstring::npos) description.erase(p);
             }
@@ -690,14 +690,14 @@ namespace winrt::NeonHub::implementation
             bottom.Spacing(8);
             bottom.Children().Append(BuildStatusLine(runtime.statusText, runtime.kind, std::wstring(app.name) + L" status"));
 
-            if (app.id == std::wstring(L"neonsnip")) {
+            if (app.id == std::wstring(L"litesnip")) {
                 HyperlinkButton viewSettings;
                 viewSettings.Content(box_value(L"View all settings"));
                 viewSettings.Click([](IInspectable const&, RoutedEventArgs const&) {
-                    ShellExecuteW(nullptr, L"open", L"https://github.com/neonekki/NeonTools/blob/main/apps/neonsnip/docs/SETTINGS.md",
+                    ShellExecuteW(nullptr, L"open", L"https://github.com/neonekki/LiteShell/blob/main/apps/litesnip/docs/SETTINGS.md",
                                   nullptr, nullptr, SW_SHOWNORMAL);
                 });
-                Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(viewSettings, L"View all NeonSnip settings");
+                Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(viewSettings, L"View all LiteSnip settings");
                 bottom.Children().Append(viewSettings);
             }
 
@@ -824,8 +824,8 @@ namespace winrt::NeonHub::implementation
 
         if (app.settings) {
             const HubApp* p = &app;
-            Button open = LinkButton(L"Open " + std::wstring(app.name) + L" settings", [p] { Neond(p->settings); });
-            open.IsEnabled(AppEnabled(app) && NeondWindow());
+            Button open = LinkButton(L"Open " + std::wstring(app.name) + L" settings", [p] { Lited(p->settings); });
+            open.IsEnabled(AppEnabled(app) && LitedWindow());
             body.Append(open);
             if (!open.IsEnabled()) body.Append(MakeText(L"Turn it on to open its settings."));
             return;
@@ -862,7 +862,7 @@ namespace winrt::NeonHub::implementation
         }
         IniFree(&doc);
 
-        if (std::wstring(app.id) == L"neonbar") AddExplorerCard(Body());
+        if (std::wstring(app.id) == L"litebar") AddExplorerCard(Body());
 
         const std::wstring file = SettingsFile(app);
         body.Append(LinkButton(L"Open settings.ini", [file] {
@@ -979,8 +979,8 @@ namespace winrt::NeonHub::implementation
         info.Children().Append(MakeText(L"Installed in " + dir));
         wchar_t hub[MAX_PATH];
         GetModuleFileNameW(nullptr, hub, MAX_PATH);
-        info.Children().Append(MakeText(L"NeonTools Hub " + FileVersion(hub)));
-        info.Children().Append(MakeText(L"Neond " + FileVersion(dir + L"\\NeonTools.exe")));
+        info.Children().Append(MakeText(L"LiteShell Hub " + FileVersion(hub)));
+        info.Children().Append(MakeText(L"Lited " + FileVersion(dir + L"\\LiteShell.exe")));
         for (auto const& app : kApps) info.Children().Append(MakeText(std::wstring(app.name) + L" " + FileVersion(dir + L"\\" + app.exe)));
         TextBlock status = MakeText(L"");
         Button check = LinkButton(L"Check for updates", [this, status] { CheckUpdates(status); });
@@ -998,7 +998,7 @@ namespace winrt::NeonHub::implementation
         try {
             const auto release = co_await FindUpdate(GitHub());
             if (!release || m_closed) co_return;
-            ShowInfoBar(InfoBarSeverity::Informational, L"NeonTools " + std::wstring(release.GetNamedString(L"tag_name").c_str()) + L" is available.", [this] {
+            ShowInfoBar(InfoBarSeverity::Informational, L"LiteShell " + std::wstring(release.GetNamedString(L"tag_name").c_str()) + L" is available.", [this] {
                 GlobalInfoBar().IsOpen(false);
                 Nav().SelectedItem(AboutNavItem());
                 CheckUpdates(m_updateStatus);
@@ -1017,24 +1017,24 @@ namespace winrt::NeonHub::implementation
             const auto client = GitHub();
             const auto release = co_await FindUpdate(client);
             if (!release) {
-                status.Text(L"NeonTools " + std::wstring(kVersion) + L" is the latest version.");
+                status.Text(L"LiteShell " + std::wstring(kVersion) + L" is the latest version.");
                 co_return;
             }
             const std::wstring tag = release.GetNamedString(L"tag_name").c_str();
             hstring exeUrl, sumsUrl;
             for (auto const& a : release.GetNamedArray(L"assets")) {
                 const auto asset = a.GetObject();
-                if (asset.GetNamedString(L"name") == L"NeonToolsSetup.exe") exeUrl = asset.GetNamedString(L"browser_download_url");
+                if (asset.GetNamedString(L"name") == L"LiteShellSetup.exe") exeUrl = asset.GetNamedString(L"browser_download_url");
                 if (asset.GetNamedString(L"name") == L"SHA256SUMS.txt") sumsUrl = asset.GetNamedString(L"browser_download_url");
             }
             if (exeUrl.empty() || sumsUrl.empty()) {
-                status.Text(L"Release " + tag + L" has no NeonToolsSetup.exe or SHA256SUMS.txt.");
+                status.Text(L"Release " + tag + L" has no LiteShellSetup.exe or SHA256SUMS.txt.");
                 co_return;
             }
 
             ContentDialog ask;
             ask.XamlRoot(Content().XamlRoot());
-            ask.Title(box_value(L"NeonTools " + tag + L" is available"));
+            ask.Title(box_value(L"LiteShell " + tag + L" is available"));
             ScrollViewer notes;
             notes.MaxHeight(320);
             notes.Content(MakeText(release.GetNamedString(L"body", L"").c_str()));
@@ -1053,7 +1053,7 @@ namespace winrt::NeonHub::implementation
             namespace crypto = Windows::Security::Cryptography;
             const auto sha = crypto::Core::HashAlgorithmProvider::OpenAlgorithm(crypto::Core::HashAlgorithmNames::Sha256());
             const std::wstring got = crypto::CryptographicBuffer::EncodeToHexString(sha.HashData(exe)).c_str();
-            const std::wstring want = ListedHash(sums, L"NeonToolsSetup.exe");
+            const std::wstring want = ListedHash(sums, L"LiteShellSetup.exe");
             if (want.empty() || _wcsicmp(got.c_str(), want.c_str())) {
                 status.Text(L"The download does not match its SHA256 in SHA256SUMS.txt. Nothing was installed.");
                 co_return;
@@ -1061,7 +1061,7 @@ namespace winrt::NeonHub::implementation
 
             wchar_t temp[MAX_PATH];
             GetTempPathW(MAX_PATH, temp);
-            const std::wstring dir = std::wstring(temp) + L"NeonToolsUpdate", path = dir + L"\\NeonToolsSetup.exe";
+            const std::wstring dir = std::wstring(temp) + L"LiteShellUpdate", path = dir + L"\\LiteShellSetup.exe";
             CreateDirectoryW(dir.c_str(), nullptr);
             com_array<uint8_t> bytes;
             crypto::CryptographicBuffer::CopyToByteArray(exe, bytes);

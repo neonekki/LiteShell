@@ -1,16 +1,16 @@
 #include "resource.h"
 
-1 ICON "..\\apps\\neonsnip\\res\\NeonTools.ico"
+1 ICON "..\\apps\\litesnip\\res\\LiteShell.ico"
 
-IDR_SCHEMA_NEONSTART RCDATA "..\\apps\\neonstart\\settings.schema.json"
-IDR_SCHEMA_NEONSNIP RCDATA "..\\apps\\neonsnip\\settings.schema.json"
-IDR_SCHEMA_NEONBAR RCDATA "..\\apps\\neonbar\\settings.schema.json"
+IDR_SCHEMA_LITESTART RCDATA "..\\apps\\litestart\\settings.schema.json"
+IDR_SCHEMA_LITESNIP RCDATA "..\\apps\\litesnip\\settings.schema.json"
+IDR_SCHEMA_LITEBAR RCDATA "..\\apps\\litebar\\settings.schema.json"
 
 #include <winver.h>
 #include "..\\installer\\version.h"
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION NEONTOOLS_VERSION_MAJOR, NEONTOOLS_VERSION_MINOR, NEONTOOLS_VERSION_PATCH, 0
-PRODUCTVERSION NEONTOOLS_VERSION_MAJOR, NEONTOOLS_VERSION_MINOR, NEONTOOLS_VERSION_PATCH, 0
+FILEVERSION LITESHELL_VERSION_MAJOR, LITESHELL_VERSION_MINOR, LITESHELL_VERSION_PATCH, 0
+PRODUCTVERSION LITESHELL_VERSION_MAJOR, LITESHELL_VERSION_MINOR, LITESHELL_VERSION_PATCH, 0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -18,11 +18,11 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
-      VALUE "FileDescription", "NeonTools Hub"
-      VALUE "FileVersion", NEONTOOLS_VERSION_STR
-      VALUE "ProductName", "NeonTools"
-      VALUE "ProductVersion", NEONTOOLS_VERSION_STR
-      VALUE "OriginalFilename", "NeonTools.exe"
+      VALUE "FileDescription", "LiteShell Hub"
+      VALUE "FileVersion", LITESHELL_VERSION_STR
+      VALUE "ProductName", "LiteShell"
+      VALUE "ProductVersion", LITESHELL_VERSION_STR
+      VALUE "OriginalFilename", "LiteShell.exe"
       VALUE "LegalCopyright", "Copyright (c) 2026 neonekki. All rights reserved"
     END
   END

@@ -1,0 +1,15 @@
+#include <windows.h>
+#include "version.h"
+#include "resource_ids.h"
+
+// settings.default.ini is embedded so a first run can create the user file
+// even when the file next to the exe is missing.
+IDR_DEFAULT_SETTINGS RCDATA "settings.default.ini"
+
+IDI_APP ICON "LiteShell.ico"
+IDI_APP_TRAY_DARK ICON "LiteShell-tray-dark.ico"
+IDI_APP_TRAY_LIGHT ICON "LiteShell-tray-light.ico"
+
+#define LITESNIP_FILE_DESC "LiteShell"   // Task Manager name; LiteStart, captures and the Hub run as its children and are grouped under it
+#define LITESNIP_ORIG_NAME "LiteShell.exe"
+#include "version_block.rc"

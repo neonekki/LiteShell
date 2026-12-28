@@ -2,7 +2,7 @@
 
 #include "App.xaml.g.h"
 
-namespace winrt::NeonHub::implementation
+namespace winrt::LiteShellHub::implementation
 {
     struct App : AppT<App>
     {

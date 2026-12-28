@@ -1,0 +1,34 @@
+{
+  "id": "litestart",
+  "name": "Start",
+  "description": "The menu behind the Win key and the Start button.",
+  "file": "%APPDATA%\\LiteStart\\settings.ini",
+  "groups": [
+    { "title": "Layout", "items": [
+      { "section": "look", "key": "layout", "type": "tiles", "label": "Layout", "default": "classic",
+        "choices": [["classic", "Classic"], ["bar", "Bar"]] }
+    ]},
+    { "title": "Look", "items": [
+      { "section": "look", "key": "material", "type": "choice", "label": "Material", "glyph": "E790", "default": "acrylic",
+        "choices": [["acrylic", "Acrylic"], ["mica", "Mica"], ["mica_alt", "Mica Alt"], ["solid", "Solid"]] },
+      { "section": "look", "key": "compact", "type": "bool", "label": "Compact view", "glyph": "E8C4", "description": "Shorter rows, so more fits at once", "default": "false" }
+    ]},
+    { "title": "Menu", "items": [
+      { "section": "menu", "key": "most_used", "type": "bool", "label": "Show most used apps", "glyph": "E823", "default": "true" },
+      { "section": "menu", "key": "show_recent", "type": "bool", "label": "Show recent files", "glyph": "E81C", "default": "true" }
+    ]},
+    { "title": "Search", "items": [
+      { "section": "search", "key": "windows", "type": "bool", "label": "Open windows", "glyph": "E737", "description": "Type a window's name to switch to it", "default": "true" },
+      { "section": "search", "key": "settings", "type": "bool", "label": "Windows settings", "glyph": "E713", "default": "true" },
+      { "section": "search", "key": "commands", "type": "bool", "label": "Commands", "glyph": "E756", "description": "Shut down, lock, empty the Recycle Bin, end a process", "default": "true" },
+      { "section": "search", "key": "files", "type": "bool", "label": "Files", "glyph": "E8A5", "default": "true" },
+      { "section": "search", "key": "web_engine", "type": "choice", "label": "Search the web with", "glyph": "E774", "default": "browser",
+        "choices": [["browser", "Your browser's choice"], ["google", "Google"], ["bing", "Bing"], ["duckduckgo", "DuckDuckGo"], ["brave", "Brave"], ["ecosia", "Ecosia"]] }
+    ]},
+    { "title": "File search", "glyph": "E8B7", "collapsed": true, "items": [
+      { "section": "search", "key": "locations", "type": "folders", "label": "Folders to search", "description": "Empty means Desktop, Documents, Downloads, Pictures, Videos and Music", "default": "", "when": { "section": "search", "key": "files", "is": ["true"] } },
+      { "section": "search", "key": "include_folders", "type": "bool", "label": "Find folders too", "default": "true", "when": { "section": "search", "key": "files", "is": ["true"] } },
+      { "section": "search", "key": "hide", "type": "text", "label": "Names to leave out", "description": "Patterns with ; between them, such as *.log;temp*", "default": "" }
+    ]}
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "id": "litebar",
+  "name": "Taskbar",
+  "description": "The look of Windows' own taskbar. Turn it off to get Windows' look back.",
+  "file": "%APPDATA%\\LiteBar\\settings.ini",
+  "groups": [
+    { "title": "Shape", "items": [
+      { "section": "bar", "key": "shape", "type": "tiles", "label": "Shape", "default": "windows",
+        "choices": [["windows", "Windows"], ["floating", "Floating"], ["islands", "Islands"]] }
+    ]},
+    { "title": "Material", "items": [
+      { "section": "bar", "key": "material", "type": "choice", "label": "Material", "glyph": "E790", "default": "windows",
+        "choices": [["windows", "Windows default"], ["acrylic", "Acrylic"], ["clear", "Clear"], ["tinted", "Tinted"], ["solid", "Solid"]] },
+      { "section": "bar", "key": "tint", "type": "color", "label": "Tint", "glyph": "E771", "default": "accent", "auto": ["accent", "Accent color"],
+        "when": { "section": "bar", "key": "material", "is": ["tinted"] } },
+      { "section": "bar", "key": "tint_strength", "type": "int", "label": "Tint strength", "glyph": "E793", "default": "40", "min": 0, "max": 100, "unit": "%",
+        "when": { "section": "bar", "key": "material", "is": ["tinted"] } }
+    ]},
+    { "title": "Apps", "items": [
+      { "section": "apps", "key": "indicator", "type": "tiles", "label": "Active app indicator", "default": "windows",
+        "choices": [["windows", "Windows"], ["wide", "Wide line"], ["dot", "Dot"]] }
+    ]},
+    { "title": "Clock and tray", "items": [
+      { "section": "clock", "key": "time_only", "type": "bool", "label": "Show only the time", "glyph": "E823", "description": "The date stays in the tooltip", "default": "false" },
+      { "section": "clock", "key": "semibold", "type": "bool", "label": "Semibold clock", "glyph": "E8DD", "default": "false" }
+    ]},
+    { "title": "Hover previews", "glyph": "E7C4", "collapsed": true, "items": [
+      { "section": "preview", "key": "mode", "type": "choice", "label": "Background", "default": "windows",
+        "choices": [["windows", "Windows default"], ["clear", "Clear"], ["color", "Color"]] },
+      { "section": "preview", "key": "color", "type": "color", "label": "Color", "default": "#000000", "when": { "section": "preview", "key": "mode", "is": ["color"] } },
+      { "section": "preview", "key": "opacity", "type": "int", "label": "Opacity", "default": "100", "min": 0, "max": 100, "unit": "%", "when": { "section": "preview", "key": "mode", "is": ["color"] } }
+    ]}
+  ]
+}

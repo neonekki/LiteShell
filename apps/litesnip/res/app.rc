@@ -1,0 +1,9 @@
+#include <windows.h>
+#include "version.h"
+#include "resource_ids.h"
+
+IDI_APP ICON "LiteShell-small.ico"
+
+#define LITESNIP_FILE_DESC "LiteSnip"   // Task Manager name
+#define LITESNIP_ORIG_NAME "LiteShell.exe"
+#include "version_block.rc"

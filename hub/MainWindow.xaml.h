@@ -5,7 +5,7 @@
 struct HubApp;
 struct ExplorerRestartResult;
 
-namespace winrt::NeonHub::implementation
+namespace winrt::LiteShellHub::implementation
 {
     struct MainWindow : MainWindowT<MainWindow>
     {
@@ -58,16 +58,16 @@ namespace winrt::NeonHub::implementation
         bool m_resizing{ false };
         bool m_closed{ false };
         int m_homeColumns{ 0 };
-        LRESULT m_status{ 0 };   // Neond's, as the page shows it
+        LRESULT m_status{ 0 };   // Lited's, as the page shows it
         std::function<void()> m_infoBarRetry;
         winrt::Microsoft::UI::Xaml::Controls::TextBlock m_updateStatus{ nullptr };   // on the About page
-        winrt::Microsoft::UI::Xaml::Shapes::Ellipse m_neonStartDot{ nullptr };
-        winrt::Microsoft::UI::Xaml::Shapes::Ellipse m_neonSnipDot{ nullptr };
-        winrt::Microsoft::UI::Xaml::Shapes::Ellipse m_neonBarDot{ nullptr };
+        winrt::Microsoft::UI::Xaml::Shapes::Ellipse m_liteStartDot{ nullptr };
+        winrt::Microsoft::UI::Xaml::Shapes::Ellipse m_liteSnipDot{ nullptr };
+        winrt::Microsoft::UI::Xaml::Shapes::Ellipse m_liteBarDot{ nullptr };
     };
 }
 
-namespace winrt::NeonHub::factory_implementation
+namespace winrt::LiteShellHub::factory_implementation
 {
     struct MainWindow : MainWindowT<MainWindow, implementation::MainWindow>
     {

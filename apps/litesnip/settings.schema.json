@@ -1,0 +1,58 @@
+{
+  "id": "litesnip",
+  "name": "Screenshots",
+  "description": "Capture a region, a window or the whole screen, then mark it up.",
+  "file": "%APPDATA%\\LiteSnip\\settings.ini",
+  "groups": [
+    { "title": "Shortcut", "items": [
+      { "section": "hotkey", "key": "capture", "type": "hotkey", "label": "Take a screenshot", "glyph": "E765", "default": "Win+Shift+S" },
+      { "section": "hotkey", "key": "takeover_windows_handler", "type": "bool", "label": "Take Win+Shift+S from Windows", "glyph": "E8C6", "default": "true" }
+    ]},
+    { "title": "After the capture", "items": [
+      { "section": "after_capture", "key": "on_confirm", "type": "choice", "label": "When you finish", "glyph": "E8FB", "default": "copy",
+        "choices": [["copy", "Copy"], ["copy,save", "Copy and save"]] },
+      { "section": "after_capture", "key": "show_toast", "type": "bool", "label": "Show a notification", "glyph": "EA8F", "default": "true" },
+      { "section": "after_capture", "key": "play_sound", "type": "bool", "label": "Play a sound", "glyph": "E767", "default": "false" }
+    ]},
+    { "title": "Saving", "items": [
+      { "section": "saving", "key": "auto_save", "type": "bool", "label": "Save every screenshot", "glyph": "E74E", "default": "false" },
+      { "section": "saving", "key": "folder", "type": "folder", "label": "Folder", "glyph": "E8B7", "default": "%PICTURES%\\LiteSnip" },
+      { "section": "saving", "key": "format", "type": "choice", "label": "Format", "glyph": "E91B", "default": "png",
+        "choices": [["png", "PNG"], ["jpg", "JPEG"], ["bmp", "BMP"]] }
+    ]},
+    { "title": "Hiding part of a picture", "items": [
+      { "section": "annotation", "key": "blur_mode", "type": "choice", "label": "Hide with", "glyph": "E727", "description": "A blur can be undone by someone who has the picture. The mosaic cannot.", "default": "mosaic",
+        "choices": [["mosaic", "Safe mosaic"], ["blur", "Blur, for looks only"]] },
+      { "section": "annotation", "key": "blur_strength", "type": "int", "label": "Strength", "glyph": "E793", "default": "12", "min": 4, "max": 48 }
+    ]},
+    { "title": "Capture", "glyph": "E722", "collapsed": true, "items": [
+      { "section": "capture", "key": "default_mode", "type": "choice", "label": "Start in", "default": "region",
+        "choices": [["region", "Region"], ["window", "Window"], ["fullscreen", "Full screen"]] },
+      { "section": "capture", "key": "remember_last_mode", "type": "bool", "label": "Remember the last mode", "default": "true" },
+      { "section": "capture", "key": "fullscreen_default_target", "type": "choice", "label": "Full screen captures", "default": "current_monitor",
+        "choices": [["current_monitor", "The current monitor"], ["all", "All monitors"]] },
+      { "section": "capture", "key": "show_dimensions", "type": "bool", "label": "Show the selection size", "default": "true" },
+      { "section": "capture", "key": "include_cursor", "type": "bool", "label": "Include the mouse cursor", "default": "false" }
+    ]},
+    { "title": "Markup", "glyph": "E76D", "collapsed": true, "items": [
+      { "section": "annotation", "key": "default_tool", "type": "choice", "label": "First tool", "default": "pen",
+        "choices": [["pen", "Pen"], ["rectangle", "Rectangle"], ["arrow", "Arrow"], ["text", "Text"], ["blur", "Hide"], ["select", "Select"]] },
+      { "section": "annotation", "key": "palette", "type": "text", "label": "Colors", "description": "#RRGGBB values with commas between them", "default": "#FF3B30,#34C759,#FFFFFF" },
+      { "section": "annotation", "key": "rectangle_filled", "type": "bool", "label": "Filled rectangles", "default": "false" },
+      { "section": "annotation", "key": "font", "type": "text", "label": "Text font", "default": "Segoe UI" },
+      { "section": "annotation", "key": "font_size", "type": "int", "label": "Text size", "default": "24", "min": 6, "max": 200 }
+    ]},
+    { "title": "More", "glyph": "E712", "collapsed": true, "items": [
+      { "section": "after_capture", "key": "close_after_copy", "type": "bool", "label": "Close after copying", "default": "true" },
+      { "section": "after_capture", "key": "close_after_save", "type": "bool", "label": "Close after saving", "default": "true" },
+      { "section": "after_capture", "key": "open_folder_after_save", "type": "bool", "label": "Open the folder after saving", "default": "false" },
+      { "section": "saving", "key": "subfolder_by_date", "type": "bool", "label": "One folder per month", "default": "false" },
+      { "section": "saving", "key": "jpeg_quality", "type": "int", "label": "JPEG quality", "default": "92", "min": 1, "max": 100, "when": { "section": "saving", "key": "format", "is": ["jpg"] } },
+      { "section": "saving", "key": "filename_pattern", "type": "text", "label": "File name", "default": "LiteSnip_{yyyy}-{MM}-{dd}_{HH}-{mm}-{ss}" },
+      { "section": "ui", "key": "bar_style", "type": "choice", "label": "Toolbar", "default": "blur",
+        "choices": [["blur", "Acrylic"], ["solid", "Solid"]] },
+      { "section": "ui", "key": "toolbar_position", "type": "choice", "label": "Toolbar position", "default": "auto",
+        "choices": [["auto", "Automatic"], ["below", "Below the selection"], ["above", "Above the selection"]] }
+    ]}
+  ]
+}

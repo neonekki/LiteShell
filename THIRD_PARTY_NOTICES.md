@@ -1,10 +1,10 @@
 # Third-party notices
 
-NeonTools includes or descends from the work below. Each keeps its own license.
+LiteShell includes or descends from the work below. Each keeps its own license.
 
-## Open-Shell (NeonStart's origin)
+## Open-Shell (LiteStart's origin)
 
-NeonStart began as a fork of Open-Shell (https://github.com/Open-Shell/Open-Shell-Menu), itself the continuation of Classic Shell by Ivo Beltchev. The early commits of `apps/neonstart` carry that code. The Start hook (`NeonHook.dll`) first used Open-Shell's `StartMenuDLL.dll` and was later rewritten. Open-Shell's license:
+LiteStart began as a fork of Open-Shell (https://github.com/Open-Shell/Open-Shell-Menu), itself the continuation of Classic Shell by Ivo Beltchev. The early commits of `apps/litestart` carry that code. The Start hook (`LiteHook.dll`) first used Open-Shell's `StartMenuDLL.dll` and was later rewritten. Open-Shell's license:
 
 ```
 =============================================================================
@@ -36,8 +36,8 @@ THE SOFTWARE.
 
 ## nlohmann/json
 
-`apps/neonstart/src/Src/NeonStart/third_party/nlohmann/json.hpp`, MIT license, Copyright (c) 2013-2022 Niels Lohmann. The license text is in that file's header.
+`apps/litestart/src/Src/LiteStart/third_party/nlohmann/json.hpp`, MIT license, Copyright (c) 2013-2022 Niels Lohmann. The license text is in that file's header.
 
 ## TaskbarLite
 
-NeonBar descends from TaskbarLite, also written by neonekki. TaskbarLite's public repository stays GPLv3. This copy is relicensed by its author under NeonTools's license, PolyForm Noncommercial 1.0.0.
+LiteBar descends from TaskbarLite, also written by neonekki. TaskbarLite's public repository stays GPLv3. This copy is relicensed by its author under LiteShell's license, PolyForm Noncommercial 1.0.0.

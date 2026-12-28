@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Window
-    x:Class="NeonHub.MainWindow"
+    x:Class="LiteShellHub.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="NeonTools Hub">
-    <!-- The tint over the acrylic: NeonStart's black theme (black at 60%). -->
+    Title="LiteShell Hub">
+    <!-- The tint over the acrylic: LiteStart's black theme (black at 60%). -->
     <Grid x:Name="RootGrid" Background="#99000000">
         <Grid.RowDefinitions>
             <RowDefinition Height="32" /><!-- TitleBarHeight: a Double resource cannot set a GridLength -->
@@ -27,7 +27,7 @@
             </Grid.ColumnDefinitions>
 
             <TextBlock Grid.Column="3"
-                       Text="NeonTools Hub"
+                       Text="LiteShell Hub"
                        Style="{StaticResource BodySecondaryTextStyle}"
                        FontSize="12"
                        VerticalAlignment="Center" />
@@ -57,17 +57,17 @@
                             <FontIcon Glyph="&#xE80F;" />
                         </NavigationViewItem.Icon>
                     </NavigationViewItem>
-                    <NavigationViewItem x:Name="NeonStartNavItem" Content="NeonStart" Tag="neonstart">
+                    <NavigationViewItem x:Name="LiteStartNavItem" Content="LiteStart" Tag="litestart">
                         <NavigationViewItem.Icon>
                             <FontIcon Glyph="&#xE8D6;" />
                         </NavigationViewItem.Icon>
                     </NavigationViewItem>
-                    <NavigationViewItem x:Name="NeonSnipNavItem" Content="NeonSnip" Tag="neonsnip">
+                    <NavigationViewItem x:Name="LiteSnipNavItem" Content="LiteSnip" Tag="litesnip">
                         <NavigationViewItem.Icon>
                             <FontIcon Glyph="&#xE7A8;" />
                         </NavigationViewItem.Icon>
                     </NavigationViewItem>
-                    <NavigationViewItem x:Name="NeonBarNavItem" Content="NeonBar" Tag="neonbar">
+                    <NavigationViewItem x:Name="LiteBarNavItem" Content="LiteBar" Tag="litebar">
                         <NavigationViewItem.Icon>
                             <FontIcon Glyph="&#xE792;" />
                         </NavigationViewItem.Icon>

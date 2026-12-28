@@ -1,11 +1,11 @@
 #include <winver.h>
 #include "version.h"
 
-1 ICON "..\\apps\\neonsnip\\res\\NeonTools.ico"
+1 ICON "..\\apps\\litesnip\\res\\LiteShell.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION NEONTOOLS_VERSION_MAJOR, NEONTOOLS_VERSION_MINOR, NEONTOOLS_VERSION_PATCH, 0
-PRODUCTVERSION NEONTOOLS_VERSION_MAJOR, NEONTOOLS_VERSION_MINOR, NEONTOOLS_VERSION_PATCH, 0
+FILEVERSION LITESHELL_VERSION_MAJOR, LITESHELL_VERSION_MINOR, LITESHELL_VERSION_PATCH, 0
+PRODUCTVERSION LITESHELL_VERSION_MAJOR, LITESHELL_VERSION_MINOR, LITESHELL_VERSION_PATCH, 0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -14,11 +14,11 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "CompanyName", "neonekki"
-      VALUE "FileDescription", "NeonTools Setup Helper"
-      VALUE "OriginalFilename", "NeonToolsSetupHelper.exe"
-      VALUE "FileVersion", NEONTOOLS_VERSION_STR
-      VALUE "ProductName", "NeonTools"
-      VALUE "ProductVersion", NEONTOOLS_VERSION_STR
+      VALUE "FileDescription", "LiteShell Setup Helper"
+      VALUE "OriginalFilename", "LiteShellSetupHelper.exe"
+      VALUE "FileVersion", LITESHELL_VERSION_STR
+      VALUE "ProductName", "LiteShell"
+      VALUE "ProductVersion", LITESHELL_VERSION_STR
       VALUE "LegalCopyright", "Copyright (c) 2026 neonekki. All rights reserved"
     END
   END

@@ -1,4 +1,4 @@
-namespace NeonHub
+namespace LiteShellHub
 {
     [default_interface]
     runtimeclass MainWindow : Microsoft.UI.Xaml.Window

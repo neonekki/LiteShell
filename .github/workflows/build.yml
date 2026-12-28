@@ -1,6 +1,6 @@
 name: Build
 
-# Tags do not build: a release ships a NeonToolsSetup.exe built from main (AGENTS.md).
+# Tags do not build: a release ships a LiteShellSetup.exe built from main (AGENTS.md).
 on:
   push:
     branches: [main]
@@ -40,7 +40,7 @@ jobs:
           if (-not (Test-Path "$dir\ISCC.exe")) { throw "Inno Setup install failed" }
           $dir | Out-File -FilePath $env:GITHUB_PATH -Append
 
-      # Every app, NeonStart's self-check, NeonSnip's unit tests, and the installer (out\NeonToolsSetup.exe).
+      # Every app, LiteStart's self-check, LiteSnip's unit tests, and the installer (out\LiteShellSetup.exe).
       - name: Build
         shell: cmd
         run: build.cmd
@@ -48,8 +48,8 @@ jobs:
       - name: Upload installer
         uses: actions/upload-artifact@v7
         with:
-          name: NeonToolsSetup-${{ github.run_number }}
+          name: LiteShellSetup-${{ github.run_number }}
           path: |
-            out/NeonToolsSetup.exe
+            out/LiteShellSetup.exe
             out/SHA256SUMS.txt
           if-no-files-found: error
