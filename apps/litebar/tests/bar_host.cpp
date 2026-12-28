@@ -240,14 +240,17 @@ static void Dump(const DependencyObject& o, std::wstring path, std::wstring& out
     const auto add = [&](const wchar_t* name, const DependencyProperty& p) {
         const auto v = o.ReadLocalValue(p);
         if (v == unset) return;
-        wchar_t s[120];
+        wchar_t s[200];
+        const auto hex = [](winrt::Windows::UI::Color c) { return (unsigned)c.A << 24 | (unsigned)c.R << 16 | (unsigned)c.G << 8 | c.B; };
         if (!v) swprintf_s(s, L" %s=null", name);
         else if (const auto d = v.try_as<double>()) swprintf_s(s, L" %s=%g", name, *d);
         else if (const auto t = v.try_as<Thickness>()) swprintf_s(s, L" %s=%g,%g,%g,%g", name, t->Left, t->Top, t->Right, t->Bottom);
         else if (const auto x = v.try_as<winrt::Windows::Foundation::Point>()) swprintf_s(s, L" %s=%g,%g", name, x->X, x->Y);
         else if (const auto w = v.try_as<winrt::Windows::UI::Text::FontWeight>()) swprintf_s(s, L" %s=%u", name, w->Weight);
         else if (const auto vis = v.try_as<Visibility>()) swprintf_s(s, L" %s=%d", name, (int)*vis);
-        else swprintf_s(s, L" %s=%s@%p", name, winrt::get_class_name(v).c_str(), winrt::get_abi(v));
+        else if (const auto a = v.try_as<AcrylicBrush>()) swprintf_s(s, L" %s=acrylic %08X %g %g %08X", name, hex(a.TintColor()), a.TintOpacity(), a.TintLuminosityOpacity().Value(), hex(a.FallbackColor()));
+        else if (const auto c = v.try_as<SolidColorBrush>()) swprintf_s(s, L" %s=solid %08X %g", name, hex(c.Color()), c.Opacity());
+        else swprintf_s(s, L" %s=%s", name, winrt::get_class_name(v).c_str());
         out += s;
     };
     if (e) {
@@ -259,7 +262,7 @@ static void Dump(const DependencyObject& o, std::wstring path, std::wstring& out
         add(L"Width", FrameworkElement::WidthProperty());
         if (o.try_as<TextBlock>()) add(L"FontWeight", TextBlock::FontWeightProperty());
         if (o.try_as<Border>()) add(L"Background", Border::BackgroundProperty());
-        if (o.try_as<Shapes::Rectangle>()) add(L"RadiusX", Shapes::Rectangle::RadiusXProperty()), add(L"RadiusY", Shapes::Rectangle::RadiusYProperty());
+        if (o.try_as<Shapes::Rectangle>()) add(L"RadiusX", Shapes::Rectangle::RadiusXProperty()), add(L"RadiusY", Shapes::Rectangle::RadiusYProperty()), add(L"Fill", Shapes::Shape::FillProperty());
     }
     out += L"\n";
     for (int i = 0, n = VisualTreeHelper::GetChildrenCount(o); i < n; i++) Dump(VisualTreeHelper::GetChild(o, i), path, out);
@@ -492,7 +495,7 @@ static void TestRounds(int rounds)
 }
 
 // Another XAML thread with a window of its own, as explorer has several.
-static DWORD WINAPI SecondThread(void* stop)
+static DWORD WINAPI SecondThread(void* cleanUp)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     const auto manager = WindowsXamlManager::InitializeForCurrentThread();
@@ -507,14 +510,17 @@ static DWORD WINAPI SecondThread(void* stop)
     }
     b.source.Close();
     DestroyWindow(b.window);
-    (void)stop;
+    if (cleanUp) {   // XAML leaves through the message loop
+        manager.Close();
+        for (int i = 0; i < 100; i++, Sleep(10)) while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    }
     return 0;
 }
 
 static void TestReload(int times)
 {
     DWORD id;
-    const HANDLE thread = CreateThread(nullptr, 0, SecondThread, nullptr, 0, &id);
+    const HANDLE thread = CreateThread(nullptr, 0, SecondThread, (void*)1, 0, &id);
     Sleep(1500);
     const std::wstring before = DumpAll();
     Write(kLooks[2]);
@@ -593,6 +599,33 @@ static void TestProbe()
           all.find("beside the buttons' row") != std::string::npos && all.find("LayoutUpdated in 10 seconds") != std::string::npos);
 }
 
+// A XAML thread that ended without cleaning up: Windows' part of the attaching then never returns, and it may or may not
+// have reported our bars before. Off has to be off all the same. Last, because this process never recovers from it.
+static void TestDeadThread()
+{
+    const std::wstring before = DumpAll();
+    DWORD id;
+    const HANDLE thread = CreateThread(nullptr, 0, SecondThread, nullptr, 0, &id);
+    Sleep(1000);
+    PostThreadMessageW(id, WM_APP + 2, 0, 0);
+    CHECK(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+    Write(kLooks[1]);
+    const HANDLE exe = Run(g_dir, L"--apply");
+    Until([] { return State() != 0; }, 15000);
+    const bool styled = State() == LITEBAR_STATE_APPLIED;
+    printf("with a dead XAML thread the look is %s\n", styled ? "on" : "waiting for a restart"), fflush(stdout);
+    CHECK(styled ? Plates(0) == 1 : State() == LITEBAR_STATE_NEEDS_RESTART);
+    CHECK(Exit(Run(g_dir, L"--off")) == 2);
+    CHECK(!State() && SameDump(before, DumpAll()));
+    if (styled) {   // and on again, with the DLL that could not leave
+        CloseHandle(Run(g_dir, L"--apply"));
+        CHECK(Until([] { return State() == LITEBAR_STATE_APPLIED && Plates(0) == 1; }));
+        CHECK(Exit(Run(g_dir, L"--off")) == 2);
+        CHECK(!State() && SameDump(before, DumpAll()));
+    }
+    CHECK(Exit(exe) == (styled ? 0 : 2));
+}
+
 // The user is told through Lited's window.
 static std::wstring g_told;
 static LRESULT CALLBACK LitedProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
@@ -658,6 +691,8 @@ static DWORD WINAPI TestThread(void*)
     TestOtherBuilds();
     puts("other builds: done"), fflush(stdout);
     TestProbe();
+    puts("probe: done"), fflush(stdout);
+    TestDeadThread();
     PostMessageW(g_bars[0].window, WM_CLOSE, 0, 0);
     return 0;
 }

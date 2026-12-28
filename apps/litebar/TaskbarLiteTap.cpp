@@ -94,6 +94,7 @@ static BarSettings g_set;
 static LiteLook g_look;
 static int g_mode;
 static bool g_applyPosted, g_platesPosted, g_stopped;
+static bool g_off;                   // Windows' look until the next TAP_APPLY
 static HANDLE g_attaching, g_sited;  // the attach thread, and the event SetSite sets
 static volatile LONG g_inside, g_unloading;   // g_inside: threads inside OnVisualTreeChange
 
@@ -523,13 +524,13 @@ static void Apply()
         if (!g_set.OwnBar()) RemoveWindowSubclass(w, SurfaceProc, 1);
         else if (!GetWindowSubclass(w, SurfaceProc, 1, &data) && SetWindowSubclass(w, SurfaceProc, 1, 0)) ClearSurface(w);
     }
-    if (styled) SetState(g->partial ? LITEBAR_STATE_PARTIAL : LITEBAR_STATE_APPLIED);
+    if (styled && !g_off) SetState(g->partial ? LITEBAR_STATE_PARTIAL : LITEBAR_STATE_APPLIED);
     if (styled && styled >= taskbars.size()) SignalReady();
 }
 
 static void Reload()
 {
-    g_set = BarSettingsLoad();
+    g_set = g_off ? BarSettings{} : BarSettingsLoad();
     LiteLookLoad(LITE_MODE_SYSTEM, &g_look);
     for (auto& b : g->bars) b->overruns = 0, b->quietUntil = 0;
     Apply();
@@ -824,14 +825,17 @@ static DWORD WINAPI AttachThread(void*)
 
 // ---- leaving
 
-// Puts everything back and stops the reports.
+static void TurnOff()
+{
+    g_off = true;
+    Reload();
+    SetState(LITEBAR_STATE_NONE);
+}
+
+// Runs once nothing can hold the DLL in explorer. The look is off already.
 static void Stop()
 {
-    if (g_mode == TAP_MODE_LOOK) {
-        g_set = BarSettings{};
-        Apply();
-        SetState(LITEBAR_STATE_NONE);
-    }
+    if (g_mode == TAP_MODE_LOOK) TurnOff();   // again: a taskbar may have come since
     g_stopped = true;
     g->bars.clear();
     if (g->diag)
@@ -840,9 +844,15 @@ static void Stop()
 
 static DWORD WINAPI UnloadThread(void*)
 {
+    // Windows' part of the attaching never ends when a XAML thread died without cleaning up. The DLL then stays, with
+    // Windows' look on, and the next TAP_APPLY uses it again.
+    if (WaitForSingleObject(g_attaching, 10000) != WAIT_OBJECT_0) {
+        LOG(L"Windows still attaches the DLL: it stays loaded until explorer restarts");
+        g_unloading = 0;
+        return 0;
+    }
     const HANDLE stopped = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (WaitForSingleObject(g_attaching, 30000) != WAIT_OBJECT_0 || !stopped || !PostMessageW(g_window, MSG_STOP, (WPARAM)stopped, 0) ||
-        WaitForSingleObject(stopped, 30000) != WAIT_OBJECT_0) {
+    if (!stopped || !PostMessageW(g_window, MSG_STOP, (WPARAM)stopped, 0) || WaitForSingleObject(stopped, 30000) != WAIT_OBJECT_0) {
         LOG(L"the taskbar did not answer: the DLL stays loaded until explorer restarts");
         return 0;
     }
@@ -885,10 +895,13 @@ static LRESULT Handle(HWND w, UINT m, WPARAM wp)
         }
         return 0;
     case TAP_APPLY:
+        g_off = false;
         if (live) Reload(), SignalReady();
         return 0;
     case TAP_UNLOAD:
-        if (w == g_window && !InterlockedExchange(&g_unloading, 1))
+        if (w != g_window) return 0;
+        if (live) TurnOff();   // at once, whatever keeps the DLL here
+        if (!InterlockedExchange(&g_unloading, 1))
             if (const HANDLE t = CreateThread(nullptr, 0, UnloadThread, nullptr, 0, nullptr)) CloseHandle(t);
         return 0;
     case MSG_CHANGED:

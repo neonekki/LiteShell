@@ -208,6 +208,7 @@ static int Look(HMODULE dll, DWORD mark, HWND tray, HANDLE explorer)
 {
     const HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, TAP_READY_EVENT);
     if (!ready) return 3;
+    ResetEvent(ready);   // it may be set from an earlier run, whose guard keeps it alive
     if (const HWND w = TapWindow()) {
         PostMessageW(w, TAP_APPLY, 0, 0);
         const bool done = WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0;
@@ -215,6 +216,7 @@ static int Look(HMODULE dll, DWORD mark, HWND tray, HANDLE explorer)
         return done ? 0 : 3;
     }
     for (int tries = 0; tries < 3; tries++) {
+        ResetEvent(ready);
         if (Inject(dll, tray, TAP_MODE_LOOK))
             for (int i = 0; i < 50 && TapWindow(); i++)   // it leaves by itself when it cannot attach
                 if (WaitForSingleObject(ready, 100) == WAIT_OBJECT_0) {
@@ -223,7 +225,12 @@ static int Look(HMODULE dll, DWORD mark, HWND tray, HANDLE explorer)
                 }
         if (GetPropW(tray, LITEBAR_STATE_PROPERTY)) return 0;   // some of the taskbars are done; the DLL hears about the rest
         LOG(L"try %d: the DLL did not find the taskbar", tries + 1);
-        if (!Unload(explorer, mark) || WaitForSingleObject(explorer, 0) == WAIT_OBJECT_0) break;
+        if (!Unload(explorer, mark)) {
+            LOG(L"the DLL cannot leave: the look starts after explorer restarts");
+            SetPropW(tray, LITEBAR_STATE_PROPERTY, (HANDLE)(INT_PTR)LITEBAR_STATE_NEEDS_RESTART);
+            return 2;
+        }
+        if (WaitForSingleObject(explorer, 0) == WAIT_OBJECT_0) break;
     }
     return 3;
 }
