@@ -112,9 +112,9 @@ void StartLoad() {
   g.loading = true;
   const bool full = std::exchange(g.stale, false) || g.apps.empty();  // else only run counts and recent files
   s_recentAt = RecentAt();
-  const bool needTree = Classic() && Lite();
-  std::thread([full, old = g.apps, tasks = g.tasks, oldPlaces = g.places, oldTree = needTree ? g.tree : std::vector<Node>{}, needTree, px = g.iconPx, hwnd = g.hwnd,
-               since = g.set.since, recent = g.set.recent]() mutable {
+  const bool needTree = Classic() && Lite(), needPlaces = Classic(), needPlaceIcons = Classic() && !Lite();
+  std::thread([full, old = g.apps, oldPlaces = needPlaces ? g.places : std::vector<PlaceItem>{}, oldTree = needTree ? g.tree : std::vector<Node>{},
+               needTree, needPlaces, needPlaceIcons, px = g.iconPx, hwnd = g.hwnd, since = g.set.since, recent = g.set.recent]() mutable {
     if (!old.empty()) {  // a reload while closed runs slowly on an efficient core; idle priority could starve it while it holds the heap's lock
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
       THREAD_POWER_THROTTLING_STATE slow{THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_EXECUTION_SPEED};
@@ -126,12 +126,12 @@ void StartLoad() {
       auto prev = std::move(old);  // released before the apartment closes
       auto prevTree = std::move(oldTree);
       auto prevPlaces = std::move(oldPlaces);
-      loaded.reset(new Loaded{LoadApps(prev, px, since, full), recent ? LoadRecent(8, px) : std::vector<Entry>{}});
+      auto usage = LoadUsage();
+      loaded.reset(new Loaded{LoadApps(prev, px, since, full, usage), recent ? LoadRecent(8, px) : std::vector<Entry>{}});
       loaded->full = full;
-      loaded->usage = LoadUsage();
+      loaded->usage = std::move(usage);
       if (needTree) loaded->tree = full || prevTree.empty() ? LoadPrograms(prevTree, loaded->apps, px) : std::move(prevTree);
-      loaded->tasks = tasks.empty() ? LoadTasks() : std::move(tasks);  // Windows' list does not change
-      loaded->places = prevPlaces.empty() ? LoadPlaces(px) : std::move(prevPlaces);
+      if (needPlaces) loaded->places = prevPlaces.empty() || (needPlaceIcons && !prevPlaces[0].icon) ? LoadPlaces(px, needPlaceIcons) : std::move(prevPlaces);
     } catch (...) {
       LogError(L"loading the apps");
     }
@@ -162,7 +162,7 @@ void TakeLoaded(std::unique_ptr<Loaded> loaded) {
   g.recent = std::move(loaded->recent);
   g.tree = std::move(loaded->tree);
   g.usage = std::move(loaded->usage);
-  g.tasks = std::move(loaded->tasks);
+  if (!loaded->tasks.empty()) g.tasks = std::move(loaded->tasks);
   if (!loaded->places.empty()) g.places = std::move(loaded->places);
   if (!g.set.hasPins && !g.apps.empty()) FirstRunPins();
   if (placesNew) g.dirty = true;

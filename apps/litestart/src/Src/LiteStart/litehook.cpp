@@ -258,12 +258,15 @@ static HWND StartAt(HWND hwnd, POINT pt) {
 // arrives later by another route, after it has taken focus from an open LiteStart and closed it.
 static LRESULT CALLBACK MouseHook(int code, WPARAM wp, LPARAM lp) {
   if (code == HC_ACTION) {
-    auto* m = reinterpret_cast<MOUSEHOOKSTRUCT*>(lp);
-    if (wp == WM_LBUTTONDOWN || wp == WM_NCLBUTTONDOWN || wp == WM_LBUTTONDBLCLK || wp == WM_NCLBUTTONDBLCLK) {
+    const bool down = wp == WM_LBUTTONDOWN || wp == WM_NCLBUTTONDOWN || wp == WM_LBUTTONDBLCLK || wp == WM_NCLBUTTONDBLCLK;
+    const bool up = g_startDown && (wp == WM_LBUTTONUP || wp == WM_NCLBUTTONUP);
+    if (down) {
+      auto* m = reinterpret_cast<MOUSEHOOKSTRUCT*>(lp);
       g_startDown = StartAt(m->hwnd, m->pt);
       if (HWND bar = g_startDown ? g_startDown : BarOf(m->hwnd)) NotePress(bar, MenuOpen());
       if (g_startDown) return 1;
-    } else if ((wp == WM_LBUTTONUP || wp == WM_NCLBUTTONUP) && g_startDown) {
+    } else if (up) {
+      auto* m = reinterpret_cast<MOUSEHOOKSTRUCT*>(lp);
       HWND bar = g_startDown;
       g_startDown = nullptr;
       if (StartAt(m->hwnd, m->pt) == bar) {  // released on the button: a click

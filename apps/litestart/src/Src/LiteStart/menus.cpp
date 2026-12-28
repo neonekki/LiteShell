@@ -129,6 +129,12 @@ void CloseMenu() {
   if (restore && Get(back)) SetOver(back, true);
 }
 
+void DropMenu() {
+  CloseMenu();
+  m.target = nullptr;
+  if (m.hwnd) DestroyWindow(m.hwnd), m.hwnd = nullptr;
+}
+
 bool MenuKey(UINT vk) {
   if (!m.open) return false;
   switch (vk) {

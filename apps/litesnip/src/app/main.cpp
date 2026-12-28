@@ -294,8 +294,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         else if (!lstrcmpiW(argv[i], L"--settings")) settingsOverride = argv[++i];
         else if (!lstrcmpiW(argv[i], L"--standby")) lited = (DWORD)_wtoi(argv[++i]);
     }
-    const bool paths = PathsInit(settingsOverride);   // before the wait: it asks the shell and takes a while
     if (lited && !WaitForGo(lited)) return 0;
+    const bool paths = PathsInit(settingsOverride);
     LARGE_INTEGER tMain, freq;
     QueryPerformanceCounter(&tMain);
     QueryPerformanceFrequency(&freq);

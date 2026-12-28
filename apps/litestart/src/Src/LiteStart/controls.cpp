@@ -543,6 +543,12 @@ void HideTooltip() {
   if (s_tip.hwnd) ShowWindow(s_tip.hwnd, SW_HIDE);
 }
 
+void DropTooltip() {
+  HideTooltip();
+  s_tip.target = nullptr;
+  if (s_tip.hwnd) DestroyWindow(s_tip.hwnd), s_tip.hwnd = nullptr;
+}
+
 static void ScheduleTooltip(Focus f) {
   std::wstring tip;
   D2D1_RECT_F r{};

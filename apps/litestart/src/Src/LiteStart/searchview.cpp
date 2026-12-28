@@ -764,12 +764,37 @@ void AskFiles() {
   FileSearch(g.hwnd, WM_APP_FILES, want ? g.query : L"", g.gen, g.iconPx, more ? 40 : 6);
 }
 
+static bool s_cmdsLoaded = false, s_tasksLoaded = false;
+
+static void EnsureSearchIndexes() {
+  if (!s_cmdsLoaded) {
+    s_cmdsLoaded = true;
+    Background([] {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+      LoadCommands();
+      OnUi([] { if (g.shown && Visible() == Find) UpdateResults(); });
+    });
+  }
+  if (!s_tasksLoaded && g.set.settings && g.tasks.empty()) {
+    s_tasksLoaded = true;
+    Background([] {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+      auto tasks = std::make_shared<std::vector<Entry>>(LoadTasks());
+      OnUi([tasks] {
+        g.tasks = std::move(*tasks);
+        if (g.shown && Visible() == Find) UpdateResults();
+      });
+    });
+  }
+}
+
 void OnQuery() {
   std::wstring q(GetWindowTextLengthW(g.edit), L'\0');
   GetWindowTextW(g.edit, q.data(), int(q.size()) + 1);
   if (g.renaming >= 0) return g.rename = std::move(q), UpdateField();
   if (q == g.query) return;
   g.query = std::move(q);
+  if (!g.query.empty()) EnsureSearchIndexes();
   CloseMenu();
   CloseLetterGrid();
   v.confirm.reset();

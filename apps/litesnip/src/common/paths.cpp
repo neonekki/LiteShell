@@ -48,7 +48,8 @@ bool PathsInit(const wchar_t* settingsOverride)
         g_overridden = true;
     } else {
         wchar_t appData[MAX_PATH];
-        if (!KnownFolder(FOLDERID_RoamingAppData, appData, MAX_PATH)) return false;
+        DWORD got = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+        if ((got == 0 || got >= MAX_PATH) && !KnownFolder(FOLDERID_RoamingAppData, appData, MAX_PATH)) return false;
         if (!Join(g_settingsDir, MAX_PATH, appData, L"LiteSnip")) return false;
         if (!Join(g_settingsFile, MAX_PATH, g_settingsDir, L"settings.ini")) return false;
     }

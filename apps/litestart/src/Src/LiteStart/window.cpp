@@ -263,6 +263,8 @@ static void TrimNow() {
 static void Release() {
   if (g.shown || g.closing) return;
   Drop();
+  DropMenu();
+  DropTooltip();
   GfxRelease();
   CompactHeaps();
   TrimWorkingSet(kColdFloor);

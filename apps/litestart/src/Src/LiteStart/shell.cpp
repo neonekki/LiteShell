@@ -17,10 +17,10 @@
 using namespace winrt;
 
 // Search's frequency bonus for each app: 60 per doubling of the run count, less when the last run is a week or a month old.
-static void Weigh(std::vector<Entry>& apps, uint64_t since) {
+static void Weigh(std::vector<Entry>& apps, uint64_t since, std::vector<Usage> const& usage) {
   auto lower = [](std::wstring s) { return CharLowerBuffW(s.data(), DWORD(s.size())), s; };
   std::map<std::wstring, Usage> seen;
-  for (auto& u : LoadUsage()) seen[lower(u.id)] = u;
+  for (auto& u : usage) seen[lower(u.id)] = u;
   FILETIME ft;
   GetSystemTimeAsFileTime(&ft);
   const uint64_t now = uint64_t(ft.dwHighDateTime) << 32 | ft.dwLowDateTime, day = 864'000'000'000;
@@ -32,11 +32,11 @@ static void Weigh(std::vector<Entry>& apps, uint64_t since) {
     }
 }
 
-std::vector<Entry> LoadApps(std::vector<Entry> const& old, int iconPx, uint64_t since, bool full) {
+std::vector<Entry> LoadApps(std::vector<Entry> const& old, int iconPx, uint64_t since, bool full, std::vector<Usage> const& usage) {
   if (!full) {
     std::vector<Entry> same = old;
     for (auto& e : same) e.use = 0;
-    Weigh(same, since);
+    Weigh(same, since, usage);
     return same;
   }
   auto wic = create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);
@@ -70,7 +70,7 @@ std::vector<Entry> LoadApps(std::vector<Entry> const& old, int iconPx, uint64_t 
     return CompareStringEx(LOCALE_NAME_USER_DEFAULT, LINGUISTIC_IGNORECASE, a.name.c_str(), -1, b.name.c_str(), -1, nullptr, nullptr, 0) ==
            CSTR_LESS_THAN;
   });
-  Weigh(apps, since);
+  Weigh(apps, since, usage);
   return apps;
 }
 
@@ -438,8 +438,8 @@ std::wstring UserName() {
   return GetUserNameW(name, &n) ? name : L"User";
 }
 
-std::vector<PlaceItem> LoadPlaces(int iconPx) {
-  auto wic = create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);
+std::vector<PlaceItem> LoadPlaces(int iconPx, bool withIcons) {
+  auto wic = withIcons ? create_instance<IWICImagingFactory>(CLSID_WICImagingFactory) : com_ptr<IWICImagingFactory>{};
   struct Spec { KNOWNFOLDERID const* id; wchar_t const *fallback, *target, *glyph; bool sep; };
   static const Spec kSpecs[] = {
       {&FOLDERID_Documents, L"Documents", L"shell:Personal", L"\xE8A5", false},

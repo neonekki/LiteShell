@@ -183,6 +183,7 @@ void BlinkCaret();                             // the caret's timer
 void StopCaret();
 void TooltipTimer();
 void HideTooltip();
+void DropTooltip();
 D2D1_RECT_F FieldText();                       // where clicks select text
 size_t FieldChar(float x);
 
@@ -225,6 +226,7 @@ struct MenuItem {
 };
 void OpenMenu(std::vector<MenuItem> items, bool keyboard = false);  // beside g.anchor. keyboard: starts on the first item
 void CloseMenu();
+void DropMenu();
 bool MenuOpen();
 bool MenuKey(UINT vk);
 bool MenuChar(wchar_t ch);

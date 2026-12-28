@@ -110,11 +110,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     Connect();
     g.user = UserName();
     g.avatar = UserPicture();
-    // Icons load once and are drawn 24 DIPs large. Above 48 px the shell keeps its 256 px icon list in this process: 23 MB for 134 apps.
-    if (const float scale = LargestScale(); scale > 2) g.iconPx = int(std::ceil(24 * scale));
+    // Decode app icons to match display scale (32 px at 100%, 40 px at 125%, 48 px at 150%+): ~55% less icon RAM at 100%.
+    g.iconPx = std::clamp(int(std::ceil(32 * LargestScale())), 32, 48);
     WatchApps();
     StartLoad();
-    Background(LoadCommands);
     LOG(L"ready; stock blocked %d, %s", StockBlocked(), hooked ? L"hook already in explorer" : L"hooking now");
     if (!hooked) {
       if (!StockBlocked()) RunElevated(L"-stock off");  // the installer's admin prompt was refused, or the block was removed
