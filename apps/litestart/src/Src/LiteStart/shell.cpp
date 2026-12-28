@@ -1,5 +1,7 @@
-// Apps, recent files, launching, power actions and the signed-in user.
+// Apps, open windows, recent files, launching, power actions and the signed-in user.
 #include "litestart.h"
+#include <appmodel.h>
+#include <dwmapi.h>
 #include <propkey.h>
 #include <shlobj.h>
 #include <powrprof.h>
@@ -7,8 +9,10 @@
 #define SECURITY_WIN32
 #include <security.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <map>
+#include <mutex>
 
 using namespace winrt;
 
@@ -102,12 +106,15 @@ std::vector<Entry> LoadRecent(size_t count, int iconPx) {
   std::vector<Entry> recent;
   for (auto& [time, path] : links) {
     if (recent.size() == count) break;
-    com_ptr<IShellItem> item;
-    PWSTR name = nullptr;
+    com_ptr<IShellItem2> item;
+    PWSTR name = nullptr, file = nullptr;
     if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(item.put()))) &&
-        SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &name)))
-      recent.push_back({name, path, Ago(time), IconOf(wic.get(), item.get(), iconPx), uint64_t(time.dwHighDateTime) << 32 | time.dwLowDateTime});
+        SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &name)) && SUCCEEDED(item->GetString(PKEY_Link_TargetParsingPath, &file)) &&
+        file[0] && file[1] == L':' && !Hidden(name))  // on a drive: asking a server that is gone takes seconds
+      if (const DWORD attr = GetFileAttributesW(file); attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
+        recent.push_back({name, file, Ago(time), IconOf(wic.get(), item.get(), iconPx), uint64_t(time.dwHighDateTime) << 32 | time.dwLowDateTime});
     CoTaskMemFree(name);
+    CoTaskMemFree(file);
   }
   return recent;
 }
@@ -193,16 +200,30 @@ std::vector<Node> LoadPrograms(std::vector<Node> const& old, std::vector<Entry> 
   return tree;
 }
 
+constexpr wchar_t kUserAssist[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist\\{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}\\Count";
+static std::atomic<uint64_t> s_usageAt;  // when Windows had last written the key at the last LoadUsage
+static uint64_t WrittenAt(HKEY key) {
+  FILETIME t{};
+  RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &t);
+  return uint64_t(t.dwHighDateTime) << 32 | t.dwLowDateTime;
+}
+bool UsageChanged() {
+  HKEY key;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kUserAssist, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return false;
+  const uint64_t at = WrittenAt(key);
+  RegCloseKey(key);
+  return at != s_usageAt;
+}
+
 std::vector<Usage> LoadUsage() {
   std::vector<Usage> out;
   DWORD track = 1, size = sizeof track;  // Settings > Privacy > General: "Let Windows improve Start and search results by tracking app launches"
   RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", L"Start_TrackProgs", RRF_RT_REG_DWORD, nullptr,
                &track, &size);
   HKEY key;
-  if (!track || RegOpenKeyExW(HKEY_CURRENT_USER,
-                              L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist\\{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}\\Count",
-                              0, KEY_READ, &key) != ERROR_SUCCESS)
-    return out;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kUserAssist, 0, KEY_READ, &key) != ERROR_SUCCESS) return out;
+  s_usageAt = WrittenAt(key);
+  if (!track) return RegCloseKey(key), out;
   wchar_t name[1024];
   BYTE data[72];  // Windows 7 and later: run count at 4, last run FILETIME at 60
   for (DWORD i = 0;; ++i) {
@@ -221,17 +242,110 @@ std::vector<Usage> LoadUsage() {
   return out;
 }
 
-void Launch(std::wstring const& target, bool admin) {
-  SHELLEXECUTEINFOW sei{sizeof sei};
+// ---- open windows
+
+struct Program {
+  std::wstring name;
+  Bitmap icon;
+};
+// The program a window belongs to: the app with its app ID, the app it is named after (Steam's window is a helper's), or else
+// what its exe file says. Kept, so each file is looked up once.
+static Program ProgramOf(HWND h, wchar_t const* title, HANDLE process, std::wstring const& exe, std::vector<Entry> const& apps, IWICImagingFactory* wic, int px) {
+  static std::mutex lock;
+  static std::map<std::wstring, Program> known;
+  std::wstring id;
+  com_ptr<IPropertyStore> store;
+  PROPVARIANT v{};
+  if (SUCCEEDED(SHGetPropertyStoreForWindow(h, IID_PPV_ARGS(store.put()))) && SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &v)) && v.vt == VT_LPWSTR) id = v.pwszVal;
+  PropVariantClear(&v);
+  wchar_t own[APPLICATION_USER_MODEL_ID_MAX_LENGTH];
+  UINT32 n = ARRAYSIZE(own);
+  if (id.empty() && process && GetApplicationUserModelId(process, &n, own) == ERROR_SUCCESS) id = own;
+  if (id.empty() && exe.ends_with(L"\\explorer.exe")) id = L"Microsoft.Windows.Explorer";
+  id.insert(0, L"shell:AppsFolder\\");
+  for (auto& a : apps)
+    if (!_wcsicmp(a.target.c_str(), id.c_str())) return {a.name, a.icon};
+  for (auto& a : apps)
+    if (!_wcsicmp(a.name.c_str(), title)) return {a.name, a.icon};
+  std::lock_guard l(lock);
+  auto [it, added] = known.try_emplace(exe);
+  if (!added || exe.empty()) return it->second;
+  Program& p = it->second;
+  p.name = exe.substr(exe.rfind(L'\\') + 1);
+  if (p.name.ends_with(L".exe")) p.name.resize(p.name.size() - 4);
+  com_ptr<IShellItem2> item;
+  PWSTR name = nullptr;
+  if (SUCCEEDED(SHCreateItemFromParsingName(exe.c_str(), nullptr, IID_PPV_ARGS(item.put())))) {
+    if (SUCCEEDED(item->GetString(PKEY_FileDescription, &name)) && *name) p.name = name;
+    CoTaskMemFree(name);
+    p.icon = IconOf(wic, item.get(), px);
+  }
+  return p;
+}
+
+// Alt+Tab's rules: on screen or minimized, with a title, no tool window, and no window of another one that is shown itself.
+// Cloaked: suspended Store apps, and windows on another virtual desktop, which Alt+Tab leaves out by default too.
+static bool InAltTab(HWND h) {
+  const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+  const HWND owner = GetWindow(h, GW_OWNER);
+  DWORD cloaked = 0;
+  return IsWindowVisible(h) && GetWindowTextLengthW(h) &&
+         (ex & WS_EX_APPWINDOW || (!(ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) && !(owner && IsWindowVisible(owner)))) &&
+         !GetPropW(h, L"ITaskList_Deleted") &&  // ITaskbarList::DeleteTab
+         (FAILED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) || !cloaked);
+}
+
+std::vector<OpenWindow> ListWindows(std::vector<Entry> const& apps, int iconPx) {
+  auto wic = create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);
+  std::vector<HWND> found;
+  EnumWindows([](HWND h, LPARAM p) -> BOOL {  // top to bottom, so the last used come first
+    if (InAltTab(h)) reinterpret_cast<std::vector<HWND>*>(p)->push_back(h);
+    return TRUE;
+  }, LPARAM(&found));
+  std::vector<OpenWindow> out;
+  for (HWND h : found) {
+    wchar_t title[512], exe[1024];
+    DWORD pid = 0, n = ARRAYSIZE(exe);
+    GetWindowThreadProcessId(h, &pid);
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process || !QueryFullProcessImageNameW(process, 0, exe, &n)) *exe = 0;
+    std::wstring path = exe;
+    CharLowerBuffW(path.data(), DWORD(path.size()));
+    if (pid != GetCurrentProcessId() && !path.ends_with(L"\\liteshell.exe") && GetWindowTextW(h, title, ARRAYSIZE(title))) {
+      Program p = ProgramOf(h, title, process, path, apps, wic.get(), iconPx);
+      out.push_back({h, title, std::move(p.name), std::move(p.icon)});
+    }
+    if (process) CloseHandle(process);
+  }
+  return out;
+}
+
+// ---- launching
+
+DWORD Execute(SHELLEXECUTEINFOW& sei) {
+  sei.cbSize = sizeof sei;
+  sei.fMask |= SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;  // no async: the thread ends right after. No UI: the menu says what went wrong
+  sei.nShow = SW_SHOWNORMAL;
+  if (ShellExecuteExW(&sei)) return 0;
+  if (GetLastError() == ERROR_NO_ASSOCIATION) {  // Windows' "How do you want to open this file?" is UI too
+    sei.fMask &= ~SEE_MASK_FLAG_NO_UI;
+    if (ShellExecuteExW(&sei)) return 0;
+  }
+  return GetLastError() ? GetLastError() : ERROR_GEN_FAILURE;
+}
+
+DWORD Launch(std::wstring const& target, bool admin, std::wstring const& args, std::wstring const& folder) {
+  SHELLEXECUTEINFOW sei{};
   sei.lpFile = target.c_str();
   sei.lpVerb = admin ? L"runas" : nullptr;
-  sei.nShow = SW_SHOWNORMAL;
-  if (ShellExecuteExW(&sei)) Used(target);
+  sei.lpParameters = args.empty() ? nullptr : args.c_str();
+  sei.lpDirectory = folder.empty() ? nullptr : folder.c_str();
+  return Execute(sei);
 }
 
 bool IsPackaged(std::wstring const& target) { return target.find(L'!') != target.npos; }  // Store apps: Family!App
 
-void OpenLocation(std::wstring const& target) {
+DWORD OpenLocation(std::wstring const& target) {
   std::wstring path = target;
   constexpr std::wstring_view apps = L"shell:AppsFolder\\";
   if (target.starts_with(apps)) {
@@ -252,10 +366,30 @@ void OpenLocation(std::wstring const& target) {
     CoTaskMemFree(base);
   }
   PIDLIST_ABSOLUTE pidl = nullptr;
-  if (!path.empty() && SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr))) {
-    SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
-    CoTaskMemFree(pidl);
-  }
+  if (path.empty() || FAILED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr))) return ERROR_FILE_NOT_FOUND;
+  const HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+  CoTaskMemFree(pidl);
+  return SUCCEEDED(hr) ? 0 : ERROR_GEN_FAILURE;
+}
+
+DWORD OpenInTerminal(std::wstring const& path) {
+  const DWORD attr = GetFileAttributesW(path.c_str());
+  std::wstring dir = path;
+  if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) dir.resize(std::min(dir.size(), dir.find_last_of(L"\\/")));
+  if (dir.ends_with(L':')) dir += L'\\';
+  wchar_t found[MAX_PATH];
+  if (SearchPathW(nullptr, L"wt.exe", nullptr, MAX_PATH, found, nullptr)) return Launch(found, false, L"-d " + QuoteArg(dir), dir);
+  return Launch(L"powershell.exe", false, {}, dir);
+}
+
+DWORD MoveToRecycleBin(std::wstring const& path) {
+  const std::wstring list = path + L'\0';  // a list of one, which ends with an empty name
+  SHFILEOPSTRUCTW op{};
+  op.wFunc = FO_DELETE;
+  op.pFrom = list.c_str();
+  op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT | FOF_NOERRORUI;  // Windows asks when the file is too big for the bin
+  const int error = SHFileOperationW(&op);
+  return error ? error : op.fAnyOperationsAborted ? ERROR_CANCELLED : 0;
 }
 
 static void EnableShutdownPrivilege() {
