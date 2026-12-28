@@ -110,8 +110,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     Connect();
     g.user = UserName();
     g.avatar = UserPicture();
-    // Decode app icons to match display scale (32 px at 100%, 40 px at 125%, 48 px at 150%+): ~55% less icon RAM at 100%.
-    g.iconPx = std::clamp(int(std::ceil(32 * LargestScale())), 32, 48);
+    // 48 px is Windows Shell's native crisp SHIL_EXTRALARGE bucket (avoiding non-standard upscaling like 40 px,
+    // and staying <= 48 px so Windows never loads the 256 px jumbo icon list into this process).
+    if (const float scale = LargestScale(); scale > 2) g.iconPx = int(std::ceil(24 * scale));
     WatchApps();
     StartLoad();
     LOG(L"ready; stock blocked %d, %s", StockBlocked(), hooked ? L"hook already in explorer" : L"hooking now");
