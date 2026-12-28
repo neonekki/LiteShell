@@ -275,7 +275,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR args, int)
             RemovePropW(tray, LITEBAR_STATE_PROPERTY);
             return gone ? 0 : 2;
         }
-        if (!gone && FindDll(explorer, mark).other) {
+        if (!gone && (probe || FindDll(explorer, mark).other)) {
             LOG(L"an older DLL is in explorer: the new one starts after explorer restarts");
             SetPropW(tray, LITEBAR_STATE_PROPERTY, (HANDLE)(INT_PTR)LITEBAR_STATE_NEEDS_RESTART);
             return 2;

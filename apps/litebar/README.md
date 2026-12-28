@@ -1,151 +1,56 @@
 # LiteBar
 
-The LiteShell taskbar app: taskbar color and opacity, the 1px separator line along its top edge,
-the hover-preview background and the right-click menus. It grew out of TaskbarLite, whose public
-GPLv3 repo stays as it was; this copy is part of LiteShell and is under
-LiteShell's license, PolyForm Noncommercial 1.0.0.
+LiteShell's taskbar app. It restyles Windows 11's own taskbar: material (acrylic, clear, tinted, solid), a floating bar or
+split islands, the app indicators, the clock and the hover previews. Every setting starts at Windows' own look, and then
+LiteBar loads nothing into Explorer. It is under LiteShell's license, PolyForm Noncommercial 1.0.0.
 
-Lited runs `TaskbarLite.exe --apply --lited` when LiteBar is turned on, at login and after
-Explorer restarts. It reads `%APPDATA%\LiteBar\settings.ini`, applies the look and exits.
-The installed exe is `LiteBar\LiteShell.exe`. The LiteShell Hub edits that file (`settings.schema.json` lists every key).
+The settings are in `%APPDATA%\LiteBar\settings.ini`. The LiteShell Hub writes them; `settings.schema.json` lists every key.
+Colors, light or dark mode and OLED black come from `libs/litelib/appearance.h`, like in the rest of the suite.
+
+## The program
+
+`TaskbarLite.exe`, installed as `LiteBar\LiteShell.exe`, does its work and exits:
+
+| Switch | What it does |
+| --- | --- |
+| `--apply` | makes the taskbar look like the settings say. Lited runs it at sign-in, after Explorer restarts and after a change |
+| `--off` | puts Windows' look back at once and takes the DLL out of Explorer |
+| `--probe` | writes what the DLL sees to `%TEMP%\LiteBar.probe.log` and leaves again. Changes nothing, takes about 12 seconds |
+
+Exit codes: 0 done, 2 an older DLL is in Explorer until it restarts, 3 failed, 4 Explorer crashed. `%TEMP%\LiteBar.log` has
+the last run.
+
+## How it works
+
+The taskbar is XAML inside `explorer.exe`. `TaskbarLite.exe` loads `TaskbarLiteTap.dll` there with a message hook, and the DLL
+attaches to XAML diagnostics, the interface behind Visual Studio's live visual tree. From then on Windows tells it when a
+taskbar, a button or a preview appears. A changed setting is one posted message and shows in a few milliseconds. No timer
+runs and nothing polls while the taskbar rests.
+
+**It undoes itself.** Every write to an element of Windows goes through one function that keeps the value from before. `--off`
+puts all of them back, removes LiteBar's own plates and unloads the DLL, so an update needs no Explorer restart. When Windows
+holds the DLL, the look still goes and the DLL sleeps until Explorer restarts. Two builds are never loaded at once.
+
+**It guards Explorer.** After an apply, `TaskbarLite.exe` watches Explorer for 15 seconds. When Explorer crashes in that time,
+LiteBar turns itself off in the settings and says so. A normal restart does not count.
 
 ## Files
 
 | File | What it is |
 | --- | --- |
-| `TaskbarLite.cpp` | `TaskbarLite.exe`: window-level transparency, injects the TAP, exits |
-| `TaskbarLiteTap.cpp` | `TaskbarLiteTap.dll`: styles the XAML inside explorer and ShellExperienceHost |
-| `settings_ini.h` | INI keys and the file template |
-| `settings.schema.json` | Every setting, for the Hub's page |
-| `tests/settings_test.cpp` | Settings mapping and the AppContainer read check |
-| `build.bat` | Builds both (the root `build.cmd` calls it) |
+| `TaskbarLite.cpp` | the program: loads and unloads the DLL, guards Explorer |
+| `TaskbarLiteTap.cpp` | the DLL: finds the elements, styles them, puts them back |
+| `look.h` | the rules for materials and islands, without XAML |
+| `settings_ini.h`, `tap.h` | the settings, and what the program and the DLL agree on |
+| `tests/settings_test.cpp` | checks the settings and `look.h`; the root build runs it |
+| `tests/bar_host.cpp` | three imitation taskbars in a process of their own, for everything else |
+| `build.bat`, `tests/test.cmd` | the build, and all tests |
 
-## How it works
+`tests\out\bar_host.exe --show` shows the imitation taskbars on the screen.
 
-The taskbar is a normal Win32 window (`Shell_TrayWnd`, plus `Shell_SecondaryTrayWnd` per extra
-monitor) whose client area is a XAML island. Styling it therefore takes two steps.
+## Limits
 
-### 1. Window level (`TaskbarLite.exe`)
-
-For every taskbar window:
-
-- `SetWindowCompositionAttribute` with `ACCENT_ENABLE_TRANSPARENTGRADIENT` and a fully
-  transparent colour, so the window itself is per-pixel transparent instead of painting an
-  opaque backdrop behind the XAML.
-- `DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE)` when the separator line is
-  set to be removed - that 1px DWM border is what is left of it once the XAML stroke is gone.
-
-### 2. XAML level (`TaskbarLiteTap.dll`, inside `explorer.exe`)
-
-The taskbar's visual tree on current builds is:
-
-```
-Taskbar.TaskbarFrame
-└─ Grid#RootGrid                  (missing on newer 26300 updates)
-   └─ Taskbar.TaskbarBackground#BackgroundControl
-      └─ Grid
-         ├─ Rectangle#BackgroundFill     <- the background
-         └─ Rectangle#BackgroundStroke   <- the top separator line
-```
-
-`TaskbarLiteTap.dll` attaches to **XAML diagnostics** (the same interface Visual Studio's Live
-Visual Tree uses), subscribes to visual-tree changes, then:
-
-- `BackgroundFill`: at 0% opacity the fill is hidden (fully clear); above that it gets a solid
-  `SolidColorBrush` in the chosen colour with that opacity as its alpha.
-- `BackgroundStroke`: hidden when the separator should go, left alone when it should stay.
-- `BackgroundControl`: hidden only in fully-clear mode, so nothing is painted behind the fill.
-
-Elements are re-sent as `Add` mutations whenever the shell rebuilds the taskbar, so the styles are
-re-applied instead of relying on a timer.
-
-### 3. The hover preview window
-
-That popup reuses the same element names one level deeper:
-
-```
-Taskbar.FlyoutFrame
-└─ Canvas#HoverFlyoutCanvas
-   └─ Grid#HoverFlyoutGrid
-      ├─ Border#HoverFlyoutBackgroundShadowReceiver
-      └─ Border#HoverFlyoutBackground       <- this is the layer TaskbarLite paints
-         └─ Taskbar.TaskbarBackground#HoverFlyoutBackgroundControl
-            └─ Grid
-               └─ Rectangle#BackgroundFill  <- an AcrylicBrush the shell applies
-```
-
-The visible grey comes from the **AcrylicBrush on `Rectangle#BackgroundFill`**, and the shell
-re-applies that brush after the element is added - which is why writing to the fill itself never
-stuck. The writable layer is the `Border#HoverFlyoutBackground` around it: the shell never sets
-that border's background, so TaskbarLite hides the acrylic fill and paints the border instead.
-
-| Style | What happens |
-| --- | --- |
-| Clear | fill hidden, border tint cleared |
-| Windows default | fill restored, border tint cleared |
-| Custom colour | fill hidden, border painted with the chosen colour and opacity |
-
-The TAP tells taskbar and preview elements apart by walking the parent chain for a
-`BackgroundControl` + `RootGrid` pair. The chain comes from the `ParentChildRelation` the
-diagnostics API reports with every element, because `FrameworkElement.Parent` is null for elements
-created inside templates. Those links live in a fixed-size open-addressing table (4096 slots,
-bounded probe), and the walk plus the settings read only happen for the handful of `Background*`
-elements rather than for every element in the tree.
-
-Settings are re-read whenever a preview appears, so a change shows up on the next hover.
-
-### 4. The right-click menus
-
-Both the taskbar's menu and the Start button's menu (Win+X) are XAML `MenuFlyout`s inside
-explorer on current builds:
-
-```
-MenuFlyoutPresenter
-└─ Border                                   <- this is the layer TaskbarLite paints
-   └─ ScrollViewer#MenuFlyoutPresenterScrollViewer
-      └─ MenuFlyoutItem ...
-```
-
-Setting `MenuFlyoutPresenter.Background` has no visible effect, so the TAP paints the `Border`
-that is the parent of `MenuFlyoutPresenterScrollViewer`. Menus are rebuilt on every open and the
-settings are re-read each time, so a change shows up on the next right-click.
-
-An app's menu (jump list) lives in `ShellExperienceHost.exe`, an AppContainer process. The DLL
-and the settings folder get read access for "ALL APPLICATION PACKAGES" so it can load there. The TAP
-colours `Border#JumpListRestyledAcrylic`, `Border#JumpListAcrylic` and `Border#SystemItemsAcrylic`.
-
-### Why the DLL is loaded from the inside
-
-`InitializeXamlDiagnosticsEx` (exported by `Windows.UI.Xaml.dll`) fails with `0x80070490`
-(`ERROR_NOT_FOUND`) when it is called by an external process targeting explorer. The sequence
-used here:
-
-1. `TaskbarLite.exe` installs a `WH_CALLWNDPROC` hook into explorer's taskbar thread, which
-   makes Windows load `TaskbarLiteTap.dll` into `explorer.exe`.
-2. A sent message (`WM_NULL`) fires the hook on that thread - the thread that owns the taskbar's
-   XAML objects.
-3. From inside, the DLL calls
-   `InitializeXamlDiagnosticsEx(L"VisualDiagConnection<n>", GetCurrentProcessId(), L"", <dll>, CLSID, nullptr)`,
-   retrying connection names while it returns `ERROR_NOT_FOUND`.
-4. Explorer creates the TAP object, `SetSite` receives `IXamlDiagnostics`, the visual tree is
-   advised, and the elements above are styled - all on the UI thread, which XAML requires.
-
-Once attached, the DLL stays pinned in explorer for the rest of that explorer session; the host
-exits immediately after.
-
-### Overhead
-
-The only resident code is `TaskbarLiteTap.dll` inside `explorer.exe`: an event-driven visual-tree
-callback with no timers, no polling, no IPC and no process of its own. `TaskbarLite.exe` lives
-for a second or two per apply. Lited re-runs it when the shell broadcasts `TaskbarCreated`.
-
-## Requirements and caveats
-
-- Windows 11 **x64**, 22H2 or newer. Developed and tested on build 26300 (26H2).
-- **Other taskbar tools fight over the same layers.** Several XAML diagnostics consumers can be
-  attached at once, but whichever one writes `BackgroundFill` / `HoverFlyoutBackground` last
-  wins, so TranslucentTB, Windhawk taskbar mods and similar may undo the look.
-- The element names above are internal to Windows and are not a stable public API; a future
-  build may need them adjusted.
-- The binaries are **unsigned**, so SmartScreen may warn about an unknown publisher on first run
-  (`More info` -> `Run anyway`).
+- Windows 11 x64, 22H2 or newer. The element names are Windows' own and can change with any update. What LiteBar does not
+  find stays as Windows made it.
+- Only one tool at a time can attach to Explorer's XAML. Windhawk's taskbar mods and TranslucentTB get in the way.
+- A taskbar at the side of the screen gets a material but no floating shape. A contrast theme keeps Windows' colors.

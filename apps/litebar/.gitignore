@@ -8,6 +8,7 @@
 *.ilk
 *.res
 vs_path.tmp
+/tests/out/
 
 # tooling
 .freebuff/

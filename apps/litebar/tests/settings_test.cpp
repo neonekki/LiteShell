@@ -1,145 +1,95 @@
-// LiteBar settings test. Checks the INI mapping, then reads the file from inside an AppContainer,
-// as ShellExperienceHost does, to prove %APPDATA% expands there and the folder grant works.
-// Build and run (x64 tools prompt, from apps\litebar):
-//   cl /nologo /EHsc /DUNICODE /D_UNICODE /I..\..\libs\litelib tests\settings_test.cpp ..\..\libs\litelib\ini.cpp advapi32.lib userenv.lib && settings_test.exe
-// It uses a scratch folder %APPDATA%\LiteBarTest and removes it and its AppContainer profile at the end.
+// LiteBar's plain rules: what settings.ini means, where the islands are, what fills a plate.
+// The root build compiles and runs it; tests\test.cmd too.
 #include <windows.h>
-#include <aclapi.h>
-#include <sddl.h>
-#include <userenv.h>
 #include <stdio.h>
-#include "../settings_ini.h"
+#include "../look.h"
+#pragma comment(lib, "user32.lib")
 
 static int g_fail = 0;
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); g_fail++; } } while (0)
 
-static const wchar_t kDir[] = L"%APPDATA%\\LiteBarTest";
-static const wchar_t kFile[] = L"%APPDATA%\\LiteBarTest\\settings.ini";
-
-static int ReadInContainer()   // child: runs inside the AppContainer
+static BarSettings Read(const wchar_t* text)
 {
-    wchar_t path[MAX_PATH];
-    ExpandEnvironmentStringsW(kFile, path, MAX_PATH);
     IniDoc d;
     IniInit(&d);
-    const IniLoadResult r = IniLoadFile(&d, path);
-    DWORD mode = 99, color = 0;
-    const bool ok = r == INI_OK && IniReadDword(&d, L"PreviewMode", &mode) && IniReadDword(&d, L"MenuColor", &color);
+    IniLoadText(&d, text);
+    const BarSettings s = BarSettingsFrom(&d);
     IniFree(&d);
-    return ok && mode == 2 && color == 0x123456 ? 0 : 10 + r;
+    return s;
 }
 
-int wmain(int argc, wchar_t** argv)
+static void TestSettings()
 {
-    if (argc > 1 && !lstrcmpW(argv[1], L"--child")) return ReadInContainer();
+    CHECK(Read(L"").WindowsLook() && Read(L"").enabled);
 
-    // 1. mapping round trip, and invalid values fall back to the caller's default
-    IniDoc d;
-    IniInit(&d);
-    IniLoadText(&d, kIniTemplate);
-    CHECK(IniWriteDword(&d, L"TaskbarColor", 0xABCDEF));
-    CHECK(IniWriteDword(&d, L"RemoveSeparator", 0));
-    CHECK(IniWriteDword(&d, L"PreviewMode", 2));
-    CHECK(IniWriteDword(&d, L"MenuColor", 0x123456));
-    CHECK(IniWriteDword(&d, L"BackgroundMode", 1));
-    CHECK(!IniWriteDword(&d, L"PreviewMode", 7));
-    DWORD v = 0;
-    CHECK(IniReadDword(&d, L"TaskbarColor", &v) && v == 0xABCDEF);
-    CHECK(IniReadDword(&d, L"RemoveSeparator", &v) && v == 0);
-    CHECK(IniReadDword(&d, L"PreviewMode", &v) && v == 2);
-    CHECK(IniReadDword(&d, L"BackgroundMode", &v) && v == 1);
-    wchar_t s[32];
-    CHECK(IniGet(&d, L"preview", L"mode", s, 32) && !lstrcmpW(s, L"color"));
-    CHECK(IniGet(&d, L"taskbar", L"color", s, 32) && !lstrcmpW(s, L"#ABCDEF"));
-    IniSet(&d, L"taskbar", L"opacity", L"250");
-    CHECK(IniReadDword(&d, L"TaskbarOpacity", &v) && v == 100);   // clamped
-    IniSet(&d, L"taskbar", L"opacity", L"lots");
-    v = 42;
-    CHECK(!IniReadDword(&d, L"TaskbarOpacity", &v) && v == 42);  // invalid: default kept
-    CHECK(!IniReadDword(&d, L"NoSuchValue", &v));
+    BarSettings s = Read(L"[general]\nenabled=false\n[bar]\nmaterial=tinted\ntint=#D13438\ntint_strength=70\nshape=islands\n"
+                         L"[apps]\nindicator=dot\n[clock]\ntime_only=true\nsemibold=true\n[preview]\nmode=color\ncolor=#203040\nopacity=50\n");
+    CHECK(!s.enabled && s.material == MATERIAL_TINTED && !s.tintAccent && s.tint == 0xD13438 && s.tintStrength == 70);
+    CHECK(s.shape == SHAPE_ISLANDS && s.indicator == INDICATOR_DOT && s.timeOnly && s.semibold);
+    CHECK(s.preview == PREVIEW_COLOR && s.previewColor == 0x203040 && s.previewOpacity == 50);
+    CHECK(s.OwnBar() && !s.WindowsLook());
 
-    // 2. the AppContainer reads the file
-    wchar_t dir[MAX_PATH], file[MAX_PATH], exe[MAX_PATH];
-    ExpandEnvironmentStringsW(kDir, dir, MAX_PATH);
-    ExpandEnvironmentStringsW(kFile, file, MAX_PATH);
-    CreateDirectoryW(dir, nullptr);
-    CHECK(IniSaveFile(&d, file));
-    IniFree(&d);
+    // Nonsense and the alpha's keys mean Windows' own look; a number out of range stops at the limit.
+    CHECK(Read(L"[bar]\nmaterial=glass\nshape=7\n[taskbar]\ncolor=#FFFFFF\nopacity=20\n[apps]\nindicator=\n").WindowsLook());
+    s = Read(L"[bar]\nmaterial=tinted\ntint=accent\ntint_strength=250\n");
+    CHECK(s.tintAccent && s.tintStrength == 100);
+    CHECK(!Read(L"[clock]\nsemibold=true\n").WindowsLook() && !Read(L"[clock]\nsemibold=true\n").OwnBar());
+}
 
-    PSID all = nullptr;
-    ConvertStringSidToSidW(L"S-1-15-2-1", &all);
-    PACL oldDacl = nullptr, newDacl = nullptr;
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    GetNamedSecurityInfoW(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &oldDacl, nullptr, &sd);
-    EXPLICIT_ACCESSW ea = {};
-    ea.grfAccessPermissions = GENERIC_READ;
-    ea.grfAccessMode = GRANT_ACCESS;
-    ea.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;   // same grant TaskbarLite.exe makes
-    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-    ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
-    ea.Trustee.ptstrName = (LPWSTR)all;
-    CHECK(SetEntriesInAclW(1, &ea, oldDacl, &newDacl) == ERROR_SUCCESS);
-    CHECK(SetNamedSecurityInfoW(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, newDacl, nullptr) == ERROR_SUCCESS);
-    LocalFree(newDacl);
-    LocalFree(sd);
+static void TestIslands()
+{
+    // Centered buttons and the tray: two plates, 2 wider on both sides, never closer than 8 to the screen's edge.
+    std::vector<Span> r = Islands({ { 900, 1200 }, { 444, 488 }, { 400, 444 }, { 488, 532 } }, 1200);
+    CHECK(SameSpans(r, { { 398, 534 }, { 898, 1192 } }));
+    CHECK(SameSpans(Islands({ { 0, 44 }, { 68, 112 } }, 1200), { { 8, 114 } }));                 // a gap of 24 stays together
+    CHECK(SameSpans(Islands({ { 20, 64 }, { 89, 133 } }, 1200), { { 18, 66 }, { 87, 135 } }));   // 25 does not
+    CHECK(SameSpans(Islands({ { 100, 300 }, { 120, 160 } }, 1200), { { 98, 302 } }));            // one inside another
+    CHECK(SameSpans(Islands({ { 100, 144 }, { 500, 500 }, { -9000, -8956 }, { 1300, 1344 } }, 1200), { { 98, 146 } }));   // hidden or parked
+    CHECK(Islands({}, 1200).empty());
+}
 
-    // The exe must be readable from the container too: copy it into the granted folder.
-    wchar_t self[MAX_PATH];
-    GetModuleFileNameW(nullptr, self, MAX_PATH);
-    swprintf(exe, MAX_PATH, L"%s\\child.exe", dir);
-    CHECK(CopyFileW(self, exe, FALSE));
-    {
-        PACL o = nullptr, n = nullptr;
-        PSECURITY_DESCRIPTOR sd2 = nullptr;
-        GetNamedSecurityInfoW(exe, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &o, nullptr, &sd2);
-        ea.grfAccessPermissions = GENERIC_READ | GENERIC_EXECUTE;
-        ea.grfInheritance = NO_INHERITANCE;
-        SetEntriesInAclW(1, &ea, o, &n);
-        SetNamedSecurityInfoW(exe, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, n, nullptr);
-        LocalFree(n);
-        LocalFree(sd2);
-    }
+static void TestFills()
+{
+    LiteLook look = {};
+    look.c = kLiteDark;
+    look.transparency = true;
+    look.accent = 0x60CDFF;
+    BarSettings s;
+    s.material = MATERIAL_ACRYLIC;
+    CHECK(PlateFillFor(s, look).kind == PlateFill::ACRYLIC && PlateFillFor(s, look).m.tint == kLiteDark.panel.tint);
+    s.material = MATERIAL_CLEAR;
+    CHECK(PlateFillFor(s, look).kind == PlateFill::NONE);
+    s.material = MATERIAL_SOLID;
+    CHECK(PlateFillFor(s, look).kind == PlateFill::SOLID);
 
-    const wchar_t* name = L"LiteBar.SettingsTest";
-    PSID container = nullptr;
-    DeleteAppContainerProfile(name);
-    HRESULT hr = CreateAppContainerProfile(name, name, name, nullptr, 0, &container);
-    CHECK(SUCCEEDED(hr));
-    DWORD code = 999;
-    if (SUCCEEDED(hr)) {
-        SECURITY_CAPABILITIES caps = {};
-        caps.AppContainerSid = container;
-        SIZE_T size = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-        auto list = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, size);
-        InitializeProcThreadAttributeList(list, 1, 0, &size);
-        UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps, sizeof(caps), nullptr, nullptr);
-        STARTUPINFOEXW si = {};
-        si.StartupInfo.cb = sizeof(si);
-        si.lpAttributeList = list;
-        PROCESS_INFORMATION pi = {};
-        wchar_t cmd[MAX_PATH + 16];
-        swprintf(cmd, MAX_PATH + 16, L"\"%s\" --child", exe);
-        if (CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &si.StartupInfo, &pi)) {
-            WaitForSingleObject(pi.hProcess, 10000);
-            GetExitCodeProcess(pi.hProcess, &code);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        } else {
-            printf("CreateProcess in AppContainer failed (%lu)\n", GetLastError());
-        }
-        DeleteProcThreadAttributeList(list);
-        HeapFree(GetProcessHeap(), 0, list);
-        FreeSid(container);
-        DeleteAppContainerProfile(name);
-    }
-    printf("AppContainer read: exit code %lu (0 = read the right values)\n", code);
-    CHECK(code == 0);
+    // Whatever the tint, Windows' white or black text reads on it.
+    s.material = MATERIAL_TINTED;
+    s.tintStrength = 100;
+    CHECK(LiteContrast(PlateFillFor(s, look).m.solid, 0xFFFFFF) >= 4.5f);
+    s.tintAccent = false;
+    s.tint = 0x101010;
+    look.light = true;
+    look.c = kLiteLight;
+    CHECK(LiteContrast(PlateFillFor(s, look).m.solid, 0x000000) >= 4.5f);
+    s.tintStrength = 0;
+    CHECK(PlateFillFor(s, look).m.tint == kLiteLight.panel.tint);
 
-    DeleteFileW(exe);
-    DeleteFileW(file);
-    RemoveDirectoryW(dir);
-    LocalFree(all);
-    printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);
+    look.transparency = false;
+    CHECK(PlateFillFor(s, look).kind == PlateFill::SOLID);
+    look.c = kLiteOled;
+    s.material = MATERIAL_SOLID;
+    CHECK(PlateFillFor(s, look).m.solid == 0);
+    look.highContrast = true;   // a contrast theme is never see-through
+    s.material = MATERIAL_CLEAR;
+    CHECK(PlateFillFor(s, look).kind == PlateFill::SOLID);
+}
+
+int wmain()
+{
+    TestSettings();
+    TestIslands();
+    TestFills();
+    if (g_fail) printf("%d FAILED\n", g_fail);
+    else puts("ALL PASSED");
     return g_fail;
 }

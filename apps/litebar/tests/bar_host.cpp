@@ -11,6 +11,7 @@
 #include <windows.h>
 #undef GetCurrentTime
 #include <objidl.h>
+#include <inspectable.h>
 #include <gdiplus.h>
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -108,6 +109,12 @@ static Grid Tray()
     return frame;
 }
 
+// Window.Current has it, no header does: without it XAML paints an opaque page behind our bars, which explorer's have not.
+struct __declspec(uuid("06636c29-5a17-458d-8ea2-2422d997a922")) IWindowPrivate : ::IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_TransparentBackground(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE put_TransparentBackground(boolean value) = 0;
+};
+
 struct TestBar {
     HWND window = nullptr;
     DesktopWindowXamlSource source{ nullptr };
@@ -164,6 +171,7 @@ static void MakeBar(TestBar& b, const wchar_t* cls, int x, int y, int w, int h)
     struct { int attribute; void* data; SIZE_T size; } data = { 19, &accent, sizeof accent };
     const auto set = (BOOL(WINAPI*)(HWND, void*))GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
     set(b.window, &data);
+    winrt::check_hresult(Window::Current().as<IWindowPrivate>()->put_TransparentBackground(TRUE));
     b.source = DesktopWindowXamlSource();
     const auto native = b.source.as<IDesktopWindowXamlSourceNative>();
     winrt::check_hresult(native->AttachToWindow(b.window));
@@ -707,10 +715,8 @@ static LRESULT CALLBACK BackProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     const HDC dc = BeginPaint(w, &ps);
     RECT r;
     GetClientRect(w, &r);
-    wchar_t file[MAX_PATH] = L"";
-    SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, file, 0);
     Gdiplus::Graphics g(dc);
-    Gdiplus::Image image(file);
+    Gdiplus::Image image(g_light ? L"C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg" : L"C:\\Windows\\Web\\Wallpaper\\Windows\\img19.jpg");
     if (image.GetLastStatus() == Gdiplus::Ok) {
         const float scale = max(r.right / (float)image.GetWidth(), r.bottom / (float)image.GetHeight());
         g.DrawImage(&image, 0.f, 0.f, image.GetWidth() * scale, image.GetHeight() * scale);
