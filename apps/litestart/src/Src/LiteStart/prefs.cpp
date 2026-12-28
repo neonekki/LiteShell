@@ -1,35 +1,31 @@
-// Settings in %APPDATA%\LiteStart\settings.ini (people and the LiteShell Hub edit it), pins and the
+// Settings in %APPDATA%\LiteStart\settings.ini (people and the LiteShell Hub write it), pins and the
 // most used list in state.json beside it (only LiteStart writes it).
 #include "litestart.h"
 #include <shlobj.h>
 #include <algorithm>
-#include <fstream>
+#include <mutex>
+#include <thread>
 #include <nlohmann/json.hpp>
 #include "ini_values.h"
 
 using json = nlohmann::json;
 
-static const wchar_t* const kThemes[] = {L"black", L"gray", L"light", L"custom", L"windows"};
-static const wchar_t* const kBackdrops[] = {L"acrylic", L"mica", L"mica_alt", L"solid"};
-// The styles, then the ones removed after 0.7.1, which read as the style closest to them.
-static constexpr const wchar_t* kMotions[] = {L"instant", L"snappy", L"springy", L"cascade", L"fluid", L"unfold",
-                                              L"snappy2", L"springy2", L"jelly", L"bounce", L"cascade2", L"wave", L"zoom", L"flip"};
-static constexpr int kMotionNow[] = {0, 1, 2, 3, 4, 5, 1, 2, 2, 2, 3, 3, 4, 4};
-static_assert(std::size(kMotions) == std::size(kMotionNow) && kMotionNow[kMotionCount - 1] == kMotionCount - 1);
-static const wchar_t* const kLayouts[] = {L"modern", L"classic", L"bar"};
+static const wchar_t* const kLayouts[] = {L"classic", L"bar"};
+static const wchar_t* const kMaterials[] = {L"acrylic", L"mica", L"mica_alt", L"solid"};
 static const wchar_t* const kWebs[] = {L"browser", L"google", L"bing", L"duckduckgo", L"brave", L"ecosia"};
 
 static const wchar_t kTemplate[] =
     L"; LiteStart settings\r\n"
     L"; Every key is optional. A missing or invalid value falls back to the default.\r\n"
     L"; Pins and the most used list are in state.json beside this file.\r\n"
-    L"; theme: black|gray|light|custom|windows. backdrop: acrylic|mica|mica_alt|solid.\r\n"
-    L"; motion: instant|snappy|springy|cascade|fluid|unfold. motion_speed: 25 to 400.\r\n"
-    L"; layout: modern|classic|bar. menu_size: 80 to 125. bar_rows: 4 to 12.\r\n"
-    L"; [search] web_engine: browser|google|bing|duckduckgo|brave|ecosia. hide: name patterns to leave out, ';' between them (*.log;temp*).\r\n"
+    L"; [general] enabled: true|false, LiteStart replaces Windows' Start menu.\r\n"
+    L"; [look] layout: classic|bar. material: acrylic|mica|mica_alt|solid. compact: true|false.\r\n"
+    L"; [menu] most_used, show_recent: true|false.\r\n"
+    L"; [search] windows, settings, commands, files, include_folders: true|false.\r\n"
+    L"; [search] web_engine: browser|google|bing|duckduckgo|brave|ecosia.\r\n"
+    L"; [search] hide: name patterns to leave out, ';' between them (*.log;temp*).\r\n"
     L"; [search] locations: folders to search for files, ';' between them. Empty: Desktop, Documents, Downloads, Pictures, Videos, Music.\r\n"
-    L"; Colors are #RRGGBB. Power buttons: with none on, one button opens the power menu.\r\n"
-    L"\r\n[meta]\r\nschema_version=1\r\n";
+    L"\r\n[meta]\r\nschema_version=2\r\n";
 
 static std::string Utf8(std::wstring const& s) {
   std::string out(WideCharToMultiByte(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0, nullptr, nullptr), '\0');
@@ -42,169 +38,191 @@ static std::wstring Wide(std::string const& s) {
   return out;
 }
 
-static std::wstring Folder(KNOWNFOLDERID const& id) {
+static std::wstring Roaming(wchar_t const* name) {
   PWSTR p = nullptr;
-  std::wstring dir;
-  if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p))) dir = std::wstring(p) + L"\\LiteStart";
+  std::wstring file;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) file = std::wstring(p) + L"\\" + name;
   CoTaskMemFree(p);
-  return dir;
+  return file;
 }
 
-// Pins, favorites, aliases and the most used list.
-static void ReadState(json const& j, Settings& s) {
-  s.since = j.value("since", uint64_t{0});
-  if (j.contains("used"))
-    for (auto const& u : j.at("used")) s.used.push_back({Wide(u.at("app").get<std::string>()), u.at("at").get<uint64_t>()});
-  if (j.contains("pins")) {
-    s.hasPins = true;
-    for (auto const& p : j.at("pins")) {
-      Pin pin{Wide(p.value("folder", std::string()))};
-      for (auto const& a : p.at("apps")) pin.apps.push_back(Wide(a.get<std::string>()));
-      if (!pin.apps.empty()) s.pins.push_back(std::move(pin));
-    }
+// ---- settings.ini
+
+// Another program holds the file for a moment (the Hub saving, a backup): worth half a second before giving up.
+static IniLoadResult LoadIni(IniDoc* d, std::wstring const& file) {
+  IniLoadResult r = IniLoadFile(d, file.c_str());
+  for (int i = 0; r == INI_READ_ERROR && i < 10; ++i) Sleep(50), r = IniLoadFile(d, file.c_str());
+  return r;
+}
+
+void ReloadSettings(Settings& s) {
+  IniDoc d;
+  IniInit(&d);
+  if (LoadIni(&d, Roaming(L"LiteStart\\settings.ini")) == INI_READ_ERROR) return LOG(L"settings.ini cannot be read; the settings stay as they are");
+  Settings n;
+  int layout = int(n.layout);
+  IniGetBool(&d, L"general", L"enabled", &n.enabled);
+  IniGetChoice(&d, L"look", L"layout", kLayouts, 2, &layout);
+  n.layout = Layout(layout);
+  IniGetChoice(&d, L"look", L"material", kMaterials, 4, &n.material);
+  IniGetBool(&d, L"look", L"compact", &n.compact);
+  IniGetBool(&d, L"menu", L"most_used", &n.mostUsed);
+  IniGetBool(&d, L"menu", L"show_recent", &n.recent);
+  IniGetBool(&d, L"search", L"windows", &n.windows);
+  IniGetBool(&d, L"search", L"settings", &n.settings);
+  IniGetBool(&d, L"search", L"commands", &n.commands);
+  IniGetBool(&d, L"search", L"files", &n.files);
+  IniGetBool(&d, L"search", L"include_folders", &n.folders);
+  IniGetChoice(&d, L"search", L"web_engine", kWebs, 6, &n.web);
+  wchar_t list[2048];
+  if (IniGet(&d, L"search", L"hide", list, 2048)) n.hide = list;
+  if (IniGet(&d, L"search", L"locations", list, 2048)) n.locations = list;
+  IniFree(&d);
+  n.hasPins = s.hasPins, n.unread = s.unread, n.since = s.since;
+  n.pins = std::move(s.pins), n.used = std::move(s.used);
+  s = std::move(n);
+}
+
+bool SaveEnabled(bool on) {
+  const std::wstring dir = Roaming(L"LiteStart"), file = dir + L"\\settings.ini";
+  CreateDirectoryW(dir.c_str(), nullptr);
+  IniDoc d;
+  IniInit(&d);
+  const IniLoadResult r = LoadIni(&d, file);
+  if (r == INI_BAD_ENCODING) MoveFileExW(file.c_str(), (file + L".bak").c_str(), MOVEFILE_REPLACE_EXISTING);
+  if (r != INI_OK) IniLoadText(&d, kTemplate);
+  bool was = !on;
+  IniGetBool(&d, L"general", L"enabled", &was);
+  const bool ok = r != INI_READ_ERROR && (was == on || (IniSetBool(&d, L"general", L"enabled", on) && IniSaveFile(&d, file.c_str())));
+  IniFree(&d);
+  if (!ok) LOG(L"settings.ini cannot be written: enabled=%d is lost", on);
+  return ok;
+}
+
+// ---- state.json
+
+enum class Read { Ok, Missing, Locked, Damaged };
+
+static bool Pinned(Settings const& s, std::wstring const& app) {
+  return std::ranges::any_of(s.pins, [&](Pin const& p) { return std::ranges::find(p.apps, app) != p.apps.end(); });
+}
+
+// j[key], or null when j is no object or has no such key.
+static json const& At(json const& j, char const* key) {
+  static const json none;
+  const auto it = j.find(key);
+  return it == j.end() ? none : *it;
+}
+static std::wstring Str(json const& j) { return j.is_string() ? Wide(j.get_ref<std::string const&>()) : L""; }
+static uint64_t Number(json const& j) { return j.is_number_unsigned() ? j.get<uint64_t>() : 0; }
+
+// Entries of the wrong shape are left out one by one, so one bad entry never costs the others.
+static bool Parse(std::string const& text, Settings& s) {
+  const json j = json::parse(text, nullptr, false);
+  json const& pins = At(j, "pins");
+  if (!j.is_object() || !(pins.is_null() || pins.is_array())) return false;
+  s.since = Number(At(j, "since"));
+  for (auto const& u : At(j, "used"))
+    if (auto app = Str(At(u, "app")); !app.empty()) s.used.push_back({std::move(app), Number(At(u, "at"))});
+  for (auto const& p : pins) {
+    Pin pin{Str(At(p, "folder"))};
+    for (auto const& a : At(p, "apps"))
+      if (auto app = Str(a); !app.empty()) pin.apps.push_back(std::move(app));
+    if (!pin.apps.empty()) s.pins.push_back(std::move(pin));
   }
-  if (j.contains("favorites"))
-    for (auto const& f : j.at("favorites"))
-      if (f.is_string()) s.favorites.push_back(Wide(f.get<std::string>()));
-  if (j.contains("aliases") && j.at("aliases").is_object())
-    for (auto const& [k, v] : j.at("aliases").items())
-      if (v.is_string()) s.aliases.push_back({Wide(k), Wide(v.get<std::string>())});
+  for (auto const& f : At(j, "favorites"))  // the Bar's own list until 0.11: "app:" and an app target, or a command
+    if (const auto id = Str(f); id.starts_with(L"app:") && !Pinned(s, id.substr(4))) s.pins.push_back({L"", {id.substr(4)}});
+  s.hasPins = pins.is_array() || !s.pins.empty();
+  return true;
 }
 
-// Parses a JSON file; a damaged one is kept as <file>.bak for the user and reads as empty.
-static bool ReadJson(std::wstring const& file, json& j) {
-  std::ifstream in(file, std::ios::binary);
-  if (!in) return false;
-  try {
-    j = json::parse(in);
-    return true;
-  } catch (std::exception const&) {
-    in.close();
-    MoveFileExW(file.c_str(), (file + L".bak").c_str(), MOVEFILE_REPLACE_EXISTING);
-    return false;
+static Read ReadOnce(std::wstring const& file, Settings& s) {
+  const HANDLE f = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+  if (f == INVALID_HANDLE_VALUE) {
+    const DWORD e = GetLastError();
+    return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? Read::Missing : Read::Locked;
   }
+  LARGE_INTEGER size{};
+  std::string text;
+  DWORD got = 0;
+  bool ok = GetFileSizeEx(f, &size) && size.QuadPart < 16 << 20;
+  if (ok) text.resize(size_t(size.QuadPart)), ok = ReadFile(f, text.data(), DWORD(text.size()), &got, nullptr) && got == text.size();
+  CloseHandle(f);
+  return !ok ? Read::Locked : Parse(text, s) ? Read::Ok : Read::Damaged;
+}
+static Read ReadFrom(std::wstring const& file, Settings& s, int tries) {
+  Read r = ReadOnce(file, s);
+  while (r == Read::Locked && --tries > 0) Sleep(50), r = ReadOnce(file, s);
+  return r;
 }
 
-static void Choice(IniDoc const* d, wchar_t const* sec, wchar_t const* key, wchar_t const* const* names, int count, int& v) {
-  IniGetChoice(d, sec, key, names, count, &v);
+// Fills the pins and the used list of a new Settings. False when they are on disk but cannot be read now.
+static bool LoadState(Settings& s, int tries) {
+  const std::wstring file = Roaming(L"LiteStart\\state.json");
+  Read r = ReadFrom(file, s, tries);
+  if (r == Read::Ok) return true;
+  if (r == Read::Damaged) {
+    r = ReadFrom(file + L".bak", s, tries);  // the save before
+    if (r == Read::Locked) return false;
+    LOG(L"state.json is damaged and kept as state.json.damaged; the copy of the save before %s", r == Read::Ok ? L"takes its place" : L"is no better");
+    MoveFileExW(file.c_str(), (file + L".damaged").c_str(), MOVEFILE_REPLACE_EXISTING);
+  }
+  if (r == Read::Missing || r == Read::Damaged) {
+    r = ReadFrom(Roaming(L"NeonStart\\state.json"), s, tries);  // LiteStart's name until 0.11; that file stays as it is
+    if (r == Read::Ok) LOG(L"pins taken over from NeonStart: %zu", s.pins.size());
+  }
+  if (r == Read::Ok) SaveState(s, true);  // now: uninstalling NeonTools may delete its file
+  return r != Read::Locked;
 }
 
 Settings LoadSettings() {
   Settings s;
-  const std::wstring dir = Folder(FOLDERID_RoamingAppData);
-  if (dir.empty()) return s;
-  IniDoc d;
-  IniInit(&d);
-  const IniLoadResult r = IniLoadFile(&d, (dir + L"\\settings.ini").c_str());
-  if (r == INI_MISSING) return IniFree(&d), s;
-  // An unreadable settings.ini (bad encoding, too big) reads as defaults; SaveSettings keeps a copy of it.
-  Choice(&d, L"look", L"theme", kThemes, 5, s.theme);
-  Choice(&d, L"look", L"backdrop", kBackdrops, 4, s.backdrop);
-  Choice(&d, L"look", L"motion", kMotions, int(std::size(kMotions)), s.anim);
-  s.anim = kMotionNow[s.anim];
-  IniGetInt(&d, L"look", L"motion_speed", 25, 400, &s.speed);
-  Choice(&d, L"look", L"layout", kLayouts, 3, s.layout);
-  IniGetInt(&d, L"look", L"bar_rows", 4, 12, &s.rows);
-  IniGetInt(&d, L"look", L"menu_size", 80, 125, &s.zoom);
-  IniGetColor(&d, L"look", L"accent", &s.accent);
-  IniGetBool(&d, L"look", L"use_windows_accent", &s.winAccent);
-  IniGetColor(&d, L"look", L"custom_color", &s.custom);
-  IniGetBool(&d, L"look", L"compact", &s.compact);
-  IniGetBool(&d, L"look", L"less_padding", &s.lessPadding);
-  IniGetBool(&d, L"look", L"search_underline", &s.underline);
-  IniGetBool(&d, L"general", L"enabled", &s.enabled);
-  IniGetBool(&d, L"menu", L"search_on_top", &s.top);
-  IniGetBool(&d, L"menu", L"show_recent", &s.recent);
-  IniGetBool(&d, L"menu", L"most_used", &s.mostUsed);
-  IniGetBool(&d, L"search", L"files", &s.files);
-  IniGetBool(&d, L"search", L"settings", &s.settings);
-  IniGetBool(&d, L"search", L"include_folders", &s.folders);
-  IniGetBool(&d, L"search", L"commands", &s.commands);
-  IniGetBool(&d, L"search", L"actions", &s.actions);
-  Choice(&d, L"search", L"web_engine", kWebs, 6, s.web);
-  wchar_t list[2048];
-  if (IniGet(&d, L"search", L"hide", list, 2048)) s.hide = list;
-  if (IniGet(&d, L"search", L"locations", list, 2048)) s.locations = list;
-  if (IniGet(&d, L"search", L"scripts_dir", list, 2048)) s.scriptsDir = list;
-  IniGetBool(&d, L"power", L"lock", &s.pLock);
-  IniGetBool(&d, L"power", L"sign_out", &s.pSignOut);
-  IniGetBool(&d, L"power", L"sleep", &s.pSleep);
-  IniGetBool(&d, L"power", L"hibernate", &s.pHibernate);
-  IniGetBool(&d, L"power", L"restart", &s.pRestart);
-  IniGetBool(&d, L"power", L"shut_down", &s.pShutDown);
-  IniFree(&d);
-  json j;
-  if (ReadJson(dir + L"\\state.json", j)) {
-    try {
-      ReadState(j, s);
-    } catch (std::exception const&) {  // wrong shape: no pins, so the first-run pins come back
-      s.pins.clear(), s.used.clear(), s.hasPins = false;
-    }
+  ReloadSettings(s);
+  if (!LoadState(s, 20)) {
+    LOG(L"state.json is there but cannot be read; nothing is saved over it");
+    s.unread = s.hasPins = true;  // hasPins: no first-run pins either
   }
   return s;
 }
 
-static bool SaveIni(std::wstring const& file, Settings const& s) {
-  IniDoc d;
-  IniInit(&d);
-  // Start from the file as it is, so comments and unknown keys survive; a damaged one is kept as .bak.
-  const IniLoadResult r = IniLoadFile(&d, file.c_str());
-  if (r != INI_OK) {
-    if (r != INI_MISSING) MoveFileExW(file.c_str(), (file + L".bak").c_str(), MOVEFILE_REPLACE_EXISTING);
-    IniLoadText(&d, kTemplate);
+static std::mutex s_text, s_disk;   // s_disk is held while the file is written
+static std::string s_want, s_have;  // the state to save, and what the file holds
+
+static void WriteState() {
+  std::lock_guard disk(s_disk);
+  std::string now;
+  {
+    std::lock_guard l(s_text);
+    now = s_want;
   }
-  const std::wstring before(d.text, d.len);
-  bool ok = IniSetBool(&d, L"general", L"enabled", s.enabled);
-  ok = IniSet(&d, L"look", L"theme", kThemes[std::clamp(s.theme, 0, 4)]) && ok;
-  ok = IniSet(&d, L"look", L"backdrop", kBackdrops[std::clamp(s.backdrop, 0, 3)]) && ok;
-  ok = IniSet(&d, L"look", L"motion", kMotions[std::clamp(s.anim, 0, kMotionCount - 1)]) && ok;
-  ok = IniSetInt(&d, L"look", L"motion_speed", s.speed) && ok;
-  ok = IniSet(&d, L"look", L"layout", kLayouts[std::clamp(s.layout, 0, 2)]) && ok;
-  ok = IniSetInt(&d, L"look", L"bar_rows", s.rows) && ok;
-  ok = IniSetInt(&d, L"look", L"menu_size", s.zoom) && ok;
-  ok = IniSetColor(&d, L"look", L"accent", s.accent) && ok;
-  ok = IniSetBool(&d, L"look", L"use_windows_accent", s.winAccent) && ok;
-  ok = IniSetColor(&d, L"look", L"custom_color", s.custom) && ok;
-  ok = IniSetBool(&d, L"look", L"compact", s.compact) && ok;
-  ok = IniSetBool(&d, L"look", L"less_padding", s.lessPadding) && ok;
-  ok = IniSetBool(&d, L"look", L"search_underline", s.underline) && ok;
-  ok = IniSetBool(&d, L"menu", L"search_on_top", s.top) && ok;
-  ok = IniSetBool(&d, L"menu", L"show_recent", s.recent) && ok;
-  ok = IniSetBool(&d, L"menu", L"most_used", s.mostUsed) && ok;
-  ok = IniSetBool(&d, L"search", L"files", s.files) && ok;
-  ok = IniSetBool(&d, L"search", L"settings", s.settings) && ok;
-  ok = IniSetBool(&d, L"search", L"include_folders", s.folders) && ok;
-  ok = IniSetBool(&d, L"search", L"commands", s.commands) && ok;
-  ok = IniSetBool(&d, L"search", L"actions", s.actions) && ok;
-  ok = IniSet(&d, L"search", L"web_engine", kWebs[std::clamp(s.web, 0, 5)]) && ok;
-  ok = IniSet(&d, L"search", L"hide", s.hide.c_str()) && ok;
-  ok = IniSet(&d, L"search", L"locations", s.locations.c_str()) && ok;
-  if (!s.scriptsDir.empty()) ok = IniSet(&d, L"search", L"scripts_dir", s.scriptsDir.c_str()) && ok;
-  ok = IniSetBool(&d, L"power", L"lock", s.pLock) && ok;
-  ok = IniSetBool(&d, L"power", L"sign_out", s.pSignOut) && ok;
-  ok = IniSetBool(&d, L"power", L"sleep", s.pSleep) && ok;
-  ok = IniSetBool(&d, L"power", L"hibernate", s.pHibernate) && ok;
-  ok = IniSetBool(&d, L"power", L"restart", s.pRestart) && ok;
-  ok = IniSetBool(&d, L"power", L"shut_down", s.pShutDown) && ok;
-  ok = ok && ((r == INI_OK && before == std::wstring_view(d.text, d.len)) || IniSaveFile(&d, file.c_str()));  // unchanged: no write
-  IniFree(&d);
-  return ok;
+  const std::wstring dir = Roaming(L"LiteStart"), file = dir + L"\\state.json", tmp = file + L".tmp";
+  if (now == s_have && GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+  CreateDirectoryW(dir.c_str(), nullptr);
+  const HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+  DWORD written = 0;
+  bool ok = f != INVALID_HANDLE_VALUE && WriteFile(f, now.data(), DWORD(now.size()), &written, nullptr) && written == now.size() && FlushFileBuffers(f);
+  if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+  if (ok) {
+    CopyFileW(file.c_str(), (file + L".bak").c_str(), FALSE);
+    // Replaced in one step: a crash leaves the old file or the new one, never half of one.
+    for (int i = 0; !(ok = MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) && i < 10; ++i) Sleep(50);
+  }
+  if (ok) s_have = std::move(now);
+  else LOG(L"state.json cannot be written (error %lu)", GetLastError());
 }
 
-void SaveSettings(Settings const& s) {
-  const std::wstring dir = Folder(FOLDERID_RoamingAppData);
-  if (dir.empty()) return;
-  CreateDirectoryW(dir.c_str(), nullptr);
-  SaveIni(dir + L"\\settings.ini", s);
-  SaveState(s);
-}
-
-void SaveState(Settings const& s) {
-  const std::wstring dir = Folder(FOLDERID_RoamingAppData);
-  if (dir.empty()) return;
-  CreateDirectoryW(dir.c_str(), nullptr);
+void SaveState(Settings& s, bool wait) {
+  if (s.unread) {  // the file could not be read at start: what it holds comes first, then what changed since
+    Settings old;
+    if (!LoadState(old, 1)) return;
+    for (auto& p : s.pins)
+      if (std::erase_if(p.apps, [&](auto const& app) { return Pinned(old, app); }); !p.apps.empty()) old.pins.push_back(std::move(p));
+    for (auto& u : old.used)
+      if (std::ranges::none_of(s.used, [&](auto const& x) { return x.first == u.first; })) s.used.push_back(std::move(u));
+    s.pins = std::move(old.pins), s.hasPins = old.hasPins || !s.pins.empty(), s.since = std::max(s.since, old.since), s.unread = false;
+  }
   json j{{"version", 1}};
-  if (s.hasPins) {  // no "pins" key: the first start adds the first-run pins (the installer saves before that)
+  if (s.hasPins) {  // no "pins" key: the first start adds the first-run pins
     json pins = json::array();
     for (auto const& p : s.pins) {
       json apps = json::array();
@@ -218,27 +236,11 @@ void SaveState(Settings const& s) {
   json used = json::array();
   for (auto const& [app, at] : s.used) used.push_back({{"app", Utf8(app)}, {"at", at}});
   j["used"] = used;
-  if (!s.favorites.empty()) {
-    json favs = json::array();
-    for (auto const& f : s.favorites) favs.push_back(Utf8(f));
-    j["favorites"] = favs;
-  }
-  if (!s.aliases.empty()) {
-    json al = json::object();
-    for (auto const& [k, v] : s.aliases)
-      if (!v.empty()) al[Utf8(k)] = Utf8(v);
-    if (!al.empty()) j["aliases"] = al;
-  }
   if (s.since) j["since"] = s.since;
-  const std::wstring file = dir + L"\\state.json", tmp = file + L".tmp";
-  static std::string last;  // what this process wrote last; only LiteStart writes the file
-  std::string now = j.dump(2);
-  if (now == last && GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES) return;
   {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    out << now;
-    if (!out.flush()) return;
+    std::lock_guard l(s_text);
+    s_want = j.dump(2);
   }
-  // Atomic replace: a crash mid-write leaves the old file intact.
-  if (MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) last = std::move(now);
+  if (wait) WriteState();
+  else std::thread(WriteState).detach();
 }

@@ -1,5 +1,6 @@
 # Builds out\LiteShellSetup.exe with Inno Setup from the staged folder -Dist, stamped with the suite version
-# from version.h, plus out\SHA256SUMS.txt for the release. build.cmd builds the helper first and calls this.
+# from version.h. For the release it adds the same file as out\NeonToolsSetup.exe, the name the updater of
+# NeonTools 0.11.1 looks for, and out\SHA256SUMS.txt. The root build.ps1 calls this; build.cmd has built the helper by then.
 param(
     [Parameter(Mandatory = $true)][string]$Dist,
     [string]$Helper,
@@ -10,7 +11,9 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path   # $PSScriptRoot is emp
 if (-not $Helper) { $Helper = Join-Path $here 'build\LiteShellSetupHelper.exe' }
 if (-not $OutDir) { $OutDir = Join-Path $here '..\out' }
 
-$version = (Select-String -Path (Join-Path $here 'version.h') -Pattern 'LITESHELL_VERSION_STR "([^"]+)"').Matches[0].Groups[1].Value
+$versionH = Get-Content -Raw (Join-Path $here 'version.h')
+$version = [regex]::Match($versionH, 'VERSION_STR "([^"]+)"').Groups[1].Value
+$fileVersion = ('MAJOR', 'MINOR', 'PATCH', 'BUILD' | ForEach-Object { [regex]::Match($versionH, "VERSION_$_ (\d+)").Groups[1].Value }) -join '.'
 
 # ISCC.exe: on PATH, or where the Inno Setup 6 installer put it (per user or for all users).
 $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
@@ -31,11 +34,12 @@ function Hash([string]$rel) {
 
 $dist = (Resolve-Path $Dist).Path
 $out = [IO.Path]::GetFullPath($OutDir)
-& $iscc /Qp "/DAppVersion=$version" "/DSourceDir=$dist" "/DHelperExe=$((Resolve-Path $Helper).Path)" "/DOutputDir=$out" `
+& $iscc /Qp "/DAppVersion=$version" "/DFileVersion=$fileVersion" "/DSourceDir=$dist" "/DHelperExe=$((Resolve-Path $Helper).Path)" "/DOutputDir=$out" `
     "/DHookHash=$(Hash 'LiteStart\LiteHook.dll')" "/DTapHash=$(Hash 'LiteBar\TaskbarLiteTap.dll')" (Join-Path $here 'LiteShell.iss')
 if ($LASTEXITCODE) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
 $setup = Join-Path $out 'LiteShellSetup.exe'
+Copy-Item $setup (Join-Path $out 'NeonToolsSetup.exe') -Force
 $sha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
-Set-Content (Join-Path $out 'SHA256SUMS.txt') "$sha  LiteShellSetup.exe" -Encoding ascii
+Set-Content (Join-Path $out 'SHA256SUMS.txt') "$sha  LiteShellSetup.exe", "$sha  NeonToolsSetup.exe" -Encoding ascii
 Write-Host "LiteShellSetup.exe $version, $((Get-Item $setup).Length) bytes"

@@ -1,4 +1,5 @@
 #include "ini.h"
+#include <stdio.h>
 
 static const int kMaxFileBytes = 1024 * 1024;
 
@@ -104,10 +105,9 @@ bool IniSaveFile(const IniDoc* doc, const wchar_t* path)
     if (doc->bom) { CopyMemory(buf, "\xEF\xBB\xBF", 3); off = 3; }
     if (n) WideCharToMultiByte(CP_UTF8, 0, doc->text, doc->len, buf + off, n, nullptr, nullptr);
 
-    wchar_t tmp[MAX_PATH + 8];
+    wchar_t tmp[MAX_PATH + 24];
     if (lstrlenW(path) >= MAX_PATH) { Free(buf); return false; }
-    lstrcpyW(tmp, path);
-    lstrcatW(tmp, L".tmp");
+    swprintf_s(tmp, L"%s.%lu.tmp", path, GetCurrentThreadId());   // two programs saving at once must not share it
     HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) { Free(buf); return false; }
     DWORD written = 0;

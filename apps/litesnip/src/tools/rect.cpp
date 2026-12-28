@@ -1,6 +1,8 @@
 // Rectangle: drag from corner to corner. Outline by default, filled with rectangle_filled.
 #include "tools/tool.h"
 
+static const float kCorner = 4.0f;   // radius of the inner edge
+
 static RECT Box(const Shape* s)   // inclusive corners as a right/bottom exclusive rectangle
 {
     POINT a = s->pts[0], b = s->pts[s->count > 1 ? 1 : 0];
@@ -14,12 +16,6 @@ public:
     int Id() const override { return TOOL_RECTANGLE; }
     const wchar_t* Name() const override { return L"Rectangle"; }
     wchar_t Key() const override { return L'B'; }
-
-    void DrawIcon(Canvas* c, float x, float y, float size, DWORD rgb) const override
-    {
-        CanvasRectStroke(c, x + size * 0.2f, y + size * 0.28f, x + size * 0.8f, y + size * 0.72f, size * 0.06f);
-        CanvasFill(c, rgb);
-    }
 
     void Begin(Shape* s, POINT p) const override
     {
@@ -36,20 +32,21 @@ public:
 
     void Draw(const Shape* s, Canvas* c) const override
     {
-        RECT r = Box(s);
-        if (s->filled) {
-            CanvasRoundRect(c, (float)r.left, (float)r.top, (float)r.right, (float)r.bottom, 0.0f);
-        } else {
-            // Centered on the outer pixel rows, so the stroke grows both ways from the drag.
-            CanvasRectStroke(c, r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f, s->width * 0.5f);
-        }
-        CanvasFill(c, s->color);
+        const RECT r = Box(s);
+        const float hw = s->width * 0.5f;
+        CanvasInk(c, s->color, (float)s->width, [&] {
+            if (s->filled)
+                CanvasRoundRect(c, (float)r.left, (float)r.top, (float)r.right, (float)r.bottom, kCorner);
+            else   // centered on the outer pixel rows, so the stroke grows both ways from the drag
+                CanvasRoundRectStroke(c, r.left + 0.5f - hw, r.top + 0.5f - hw, r.right - 0.5f + hw, r.bottom - 0.5f + hw,
+                                      kCorner + hw, (float)s->width);
+        });
     }
 
     RECT Bounds(const Shape* s) const override
     {
         RECT r = Box(s);
-        int pad = s->width / 2 + 2;
+        int pad = s->width / 2 + 2 + kShadowReach;
         InflateRect(&r, pad, pad);
         return r;
     }

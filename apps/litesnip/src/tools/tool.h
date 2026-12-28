@@ -23,7 +23,7 @@ struct Shape {
     wchar_t face[LF_FACESIZE];   // text font family, empty for [annotation] font
     bool bold, italic, underline;   // text only
     bool filled;
-    int effect;         // blur tool: BLUR_PIXELATE or BLUR_GAUSSIAN; width holds the strength
+    int effect;         // blur tool: BLUR_MOSAIC or BLUR_GAUSSIAN; width holds the strength
     POINT* pts;         // meaning depends on the tool: pen path, two corners, tail and head, text anchor
     int count, cap;
     wchar_t* text;      // text tool only, zero-terminated
@@ -33,7 +33,6 @@ struct Shape {
 
 bool ShapeAddPoint(Shape* s, POINT p);
 bool ShapeAppendText(Shape* s, const wchar_t* t, int n);
-void ShapeBackspace(Shape* s);
 bool ShapeCopy(Shape* dst, const Shape* src);   // deep copy; dst must be free
 void ShapeFree(Shape* s);
 void ShapeOffset(Shape* s, int dx, int dy);
@@ -44,8 +43,6 @@ public:
     virtual int Id() const = 0;
     virtual const wchar_t* Name() const = 0;    // tooltip, also the settings.ini name
     virtual wchar_t Key() const = 0;            // keyboard shortcut, an upper-case letter
-    // Toolbar icon centered in a box of size px at (x, y).
-    virtual void DrawIcon(Canvas* c, float x, float y, float size, DWORD rgb) const = 0;
 
     // Making a shape: Begin at the press, Drag on every move, End at the release. End
     // returns false when the shape is empty and should be dropped.
@@ -76,8 +73,14 @@ const ITool* ToolAt(int i);   // toolbar order
 void ToolsInit(const Settings* s);
 void ToolsShutdown();
 
-// Where the text caret goes: after the last character of a text shape.
-RECT TextCaretRect(const Shape* s);
+// Places in a text shape, as indexes into its characters. DirectWrite answers them, so they fit what is drawn.
+RECT TextCaretRect(const Shape* s, int at = -1);        // the caret before character at, -1: behind the last one
+int TextHit(const Shape* s, POINT p);                   // the place closest to p
+int TextStep(const Shape* s, int at, int dir);          // the next (1) or previous (-1) place between two characters,
+                                                        // never inside an emoji or between a letter and its accent
+
+// What a pen stroke's last Drag changed, for repainting only that.
+RECT PenTail(const Shape* s);
 
 // Shared geometry helpers for tools.
 float DistToSegment(float px, float py, float x0, float y0, float x1, float y1);

@@ -1,8 +1,39 @@
 # Performance log
 
-These rows predate the rename and Lited: `LiteSnipd.exe` was the standalone daemon that Lited replaced. Lited has no rows yet. The scripts and `spike_*` programs named here are in the git history.
+One section per build. A regression in idle memory is a bug.
 
-One row per build or phase. A regression in idle memory is a bug.
+## 1.0.0-beta.1 capture (2026-12-28)
+
+Test machine 1 with its three monitors (below), Lited's waiting process woken by its event, 11 runs each unless noted, medians in ms with the maximum in brackets. "Alpha" is commit 2694a03 measured the same way on the same day.
+
+| | Alpha | Beta |
+|---|---|---|
+| Event to the process running | 0 | 0 |
+| Event to the first picture on the screen (after `DwmFlush`) | 100.6 | 27.9 to 28.5 (31) |
+| Copying a whole 2560x1440 monitor: the picture is on the clipboard | 99 (152) | 16.3 (18) |
+| ... the next capture may start | 120 | 25.5 (28) |
+| ... the process is gone | 127 | 95 (106) |
+| The same with `auto_save`: on the clipboard (3 runs) | | 17.7 (19) |
+
+- The first picture is the monitor under the cursor, here 1920x1080. The other monitors follow when they are grabbed.
+- Peak private commit: 33,824 KB for a cancelled capture; about 77,000 KB when a whole 2560x1440 monitor is copied (alpha: about 47,500 KB), because the clipboard, the encoder and the notification's picture now work beside each other. It lasts for about 70 ms, until the process exits.
+- A notification costs 16 ms, 9 more modules and about 1.1 MB, after the overlay closed.
+- `LiteSnip.exe` is 402,432 B (alpha: 289,280 B).
+
+Drawing on a 2560x1440 canvas, medians of 15, one thread:
+
+| | ms |
+|---|---|
+| Rectangle outline / filled rectangle over the whole monitor | 2.6 / 7.6 |
+| Arrow over the whole monitor, 6 px / 32 px wide | 1.5 / 3.6 |
+| Pen stroke of 1,500 points, all of it / its end while drawing | 16 / 0.05 |
+| First text / one more letter at 32 px / at 200 px | 2.0 / 0.3 / 12.5 |
+| Mosaic at the default strength over 300x40 / 800x600 / the whole monitor | 0.04 / 1.7 / 14 |
+| Blur, the same areas | 0.1 / 3.7 / 30 |
+
+## Before Lited
+
+These rows predate the rename: `LiteSnipd.exe` was the standalone daemon that Lited replaced. The scripts and `spike_*` programs named here are in the git history.
 
 Test machine 1: Windows 11 Pro 26H2 build 26300, RTX 3080, SDR.
 - Phase 0 and 1: 1920x1080 + 1080x1920 portrait, both 100%.

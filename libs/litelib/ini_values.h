@@ -1,7 +1,8 @@
-// Typed values on top of ini.h: true/false, integers, #RRGGBB colors and named choices.
+// Typed values on top of ini.h: booleans, integers, #RRGGBB colors and named choices.
 // A value that does not parse counts as missing, so the caller keeps its default.
 #pragma once
 #include "ini.h"
+#include <initializer_list>
 #include <stdlib.h>
 #include <wchar.h>
 
@@ -9,8 +10,10 @@ inline bool IniGetBool(const IniDoc* d, const wchar_t* sec, const wchar_t* key, 
 {
     wchar_t v[16];
     if (!IniGet(d, sec, key, v, 16)) return false;
-    if (!_wcsicmp(v, L"true")) { *out = true; return true; }
-    if (!_wcsicmp(v, L"false")) { *out = false; return true; }
+    for (const wchar_t* yes : { L"true", L"1", L"yes", L"on" })
+        if (!_wcsicmp(v, yes)) { *out = true; return true; }
+    for (const wchar_t* no : { L"false", L"0", L"no", L"off" })
+        if (!_wcsicmp(v, no)) { *out = false; return true; }
     return false;
 }
 

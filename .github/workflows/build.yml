@@ -1,6 +1,6 @@
 name: Build
 
-# Tags do not build: a release ships a LiteShellSetup.exe built from main (AGENTS.md).
+# Tags do not build: a release ships the files of the LiteShellSetup artifact that main's run made (AGENTS.md).
 on:
   push:
     branches: [main]
@@ -40,16 +40,39 @@ jobs:
           if (-not (Test-Path "$dir\ISCC.exe")) { throw "Inno Setup install failed" }
           $dir | Out-File -FilePath $env:GITHUB_PATH -Append
 
-      # Every app, LiteStart's self-check, LiteSnip's unit tests, and the installer (out\LiteShellSetup.exe).
+      # The Hub's Windows App SDK packages.
+      - uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ hashFiles('hub/LiteShellHub.vcxproj') }}
+
+      # Every app with its tests, and the installer (out\LiteShellSetup.exe).
       - name: Build
         shell: cmd
         run: build.cmd
 
+      # NeonToolsSetup.exe is the same file: the updater of NeonTools 0.11.1 looks for that name.
       - name: Upload installer
         uses: actions/upload-artifact@v7
         with:
           name: LiteShellSetup-${{ github.run_number }}
           path: |
             out/LiteShellSetup.exe
+            out/NeonToolsSetup.exe
             out/SHA256SUMS.txt
           if-no-files-found: error
+
+      # For crash dumps of exactly this build.
+      - name: Upload symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: symbols-${{ github.run_number }}
+          path: out/symbols
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-${{ github.run_number }}
+          path: out/logs

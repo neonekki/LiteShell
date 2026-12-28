@@ -9,7 +9,6 @@ void SettingsDefaults(Settings* s)
     s->schemaVersion = LITESNIP_SCHEMA_VERSION;
 
     s->enabled = true;
-    s->startWithWindows = true;
     s->logLevel = LOG_OFF;
 
     lstrcpyW(s->hotkeyText, L"Win+Shift+S");
@@ -20,7 +19,7 @@ void SettingsDefaults(Settings* s)
     s->defaultMode = MODE_REGION;
     s->rememberLastMode = true;
     s->fullscreenDefaultTarget = FS_CURRENT_MONITOR;
-    s->dimOpacity = 0.5f;
+    s->dimOpacity = 0.45f;
     s->showDimensions = true;
     s->includeCursor = false;
 
@@ -36,14 +35,13 @@ void SettingsDefaults(Settings* s)
     s->rectangleFilled = false;
     lstrcpyW(s->font, L"Segoe UI");
     s->fontSize = 24;
-    s->blurMode = BLUR_PIXELATE;
+    s->blurMode = BLUR_MOSAIC;
     s->blurStrength = 12;
 
     s->onConfirm = ACTION_COPY;
     s->closeAfterCopy = true;
     s->closeAfterSave = true;
-    s->showToast = false;
-    s->toastDurationMs = 1500;
+    s->showToast = true;
     s->playSound = false;
     s->openFolderAfterSave = false;
 
@@ -59,7 +57,6 @@ void SettingsDefaults(Settings* s)
 
     s->clipboardFormats = CLIP_PNG | CLIP_DIB;
 
-    s->theme = THEME_SYSTEM;
     s->barStyle = BAR_BLUR;
     s->toolbarPosition = TOOLBAR_AUTO;
 }
@@ -220,7 +217,6 @@ void SettingsLoad(Settings* s, const IniDoc* doc, SettingsReport* report)
 
     L.section = L"general";
     L.Bool(L"enabled", &s->enabled);
-    L.Bool(L"start_with_windows", &s->startWithWindows);
     static const wchar_t* const kLog[] = { L"off", L"error", L"debug" };
     L.Enum(L"log_level", kLog, 3, &s->logLevel);
 
@@ -275,9 +271,10 @@ void SettingsLoad(Settings* s, const IniDoc* doc, SettingsReport* report)
     L.Bool(L"rectangle_filled", &s->rectangleFilled);
     L.Text(L"font", s->font, ARRAYSIZE(s->font), nullptr);
     L.Int(L"font_size", 6, 200, &s->fontSize);
-    static const wchar_t* const kBlur[] = { L"pixelate", L"blur" };
-    L.Enum(L"blur_mode", kBlur, 2, &s->blurMode);
-    L.Int(L"blur_strength", 1, 100, &s->blurStrength);
+    static const wchar_t* const kBlur[] = { L"mosaic", L"blur", L"pixelate" };
+    L.Enum(L"blur_mode", kBlur, 3, &s->blurMode);
+    if (s->blurMode == 2) s->blurMode = BLUR_MOSAIC;   // its name in the alpha, where it could be undone
+    L.Int(L"blur_strength", 4, 48, &s->blurStrength);
 
     L.section = L"after_capture";
     if (L.Get(L"on_confirm")) {
@@ -288,7 +285,6 @@ void SettingsLoad(Settings* s, const IniDoc* doc, SettingsReport* report)
     L.Bool(L"close_after_copy", &s->closeAfterCopy);
     L.Bool(L"close_after_save", &s->closeAfterSave);
     L.Bool(L"show_toast", &s->showToast);
-    L.Int(L"toast_duration_ms", 500, 10000, &s->toastDurationMs);
     L.Bool(L"play_sound", &s->playSound);
     L.Bool(L"open_folder_after_save", &s->openFolderAfterSave);
 
@@ -322,8 +318,6 @@ void SettingsLoad(Settings* s, const IniDoc* doc, SettingsReport* report)
     }
 
     L.section = L"ui";
-    static const wchar_t* const kThemes[] = { L"system", L"dark", L"light" };
-    L.Enum(L"theme", kThemes, 3, &s->theme);
     static const wchar_t* const kBarStyles[] = { L"solid", L"blur" };
     L.Enum(L"bar_style", kBarStyles, 2, &s->barStyle);
     static const wchar_t* const kToolbar[] = { L"auto", L"below", L"above" };

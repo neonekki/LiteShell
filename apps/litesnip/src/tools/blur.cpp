@@ -1,6 +1,6 @@
-// Blur: drag a rectangle; what is under it is pixelated or blurred ([annotation]
+// Hide: drag a rectangle; what is under it becomes a mosaic that cannot be undone, or a blur ([annotation]
 // blur_mode and blur_strength). c->source holds the screen with the earlier annotations
-// drawn in (DrawShapes), so paint, boxes and text under a blur are blurred with it.
+// drawn in (DrawShapes), so paint, boxes and text under it are hidden too.
 #include "tools/tool.h"
 #include "tools/effect.h"
 
@@ -15,23 +15,8 @@ static RECT Box(const Shape* s)   // inclusive corners as a right/bottom exclusi
 class BlurTool : public ITool {
 public:
     int Id() const override { return TOOL_BLUR; }
-    const wchar_t* Name() const override { return L"Blur"; }
+    const wchar_t* Name() const override { return L"Hide"; }
     wchar_t Key() const override { return L'U'; }
-
-    // A 3 x 3 checker of squares: what pixelated content looks like.
-    void DrawIcon(Canvas* c, float x, float y, float size, DWORD rgb) const override
-    {
-        float cell = size * 0.2f, x0 = x + size * 0.2f, y0 = y + size * 0.2f;
-        for (int i = 0; i < 3; i++)
-            for (int j = 0; j < 3; j++) {
-                if ((i + j) % 2) continue;
-                float l = x0 + j * cell, t = y0 + i * cell;
-                CanvasRoundRect(c, l, t, l + cell, t + cell, 0.0f);
-            }
-        CanvasFill(c, rgb);
-        CanvasRectStroke(c, x0, y0, x0 + 3 * cell, y0 + 3 * cell, size * 0.03f);
-        CanvasFill(c, rgb, 160);
-    }
 
     void Begin(Shape* s, POINT p) const override
     {
@@ -54,8 +39,9 @@ public:
             if (!IntersectRect(&r, &box, &b)) return;   // nothing of it is in the image
         }
         if (!IntersectRect(&u, &r, &c->clip)) return;
-        const DWORD* e = EffectGet(c->source, r, POINT{ box.left, box.top }, s->effect, s->width, s->pts);
+        const DWORD* e = EffectGet(c->source, r, POINT{ 0, 0 }, s->effect, s->width, s->pts);
         if (!e) {
+            c->failed = true;
             // No source, or out of memory: cover the area so nothing under it shows.
             CanvasRoundRect(c, (float)u.left, (float)u.top, (float)u.right, (float)u.bottom, 0.0f);
             CanvasFill(c, 0x808080);
