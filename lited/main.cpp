@@ -70,6 +70,7 @@ static const wchar_t kTitle[] = L"LiteShell";
 static const int kAnyPage = -1;   // the Hub stays where it is
 static const UINT_PTR kStartRetryTimer = 1;
 static const UINT_PTR kTaskbarApplyTimer = 2;
+static const UINT_PTR kStandbyTimer = 3;
 
 // ---- helpers ----
 
@@ -291,6 +292,7 @@ static HANDLE SpawnCapture(const wchar_t* args, DWORD* pid)
         StringCchCatW(cmd, _countof(cmd), L"\"");
     }
     STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_FORCEOFFFEEDBACK;   // no busy pointer over the open capture
     PROCESS_INFORMATION pi;
     if (!CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, 0, nullptr, PathExeDir(), &si, &pi)) {
         DWORD err = GetLastError();
@@ -325,6 +327,8 @@ static void EnsureStandby()
 
 static void Trigger()
 {
+    LARGE_INTEGER pressed;
+    QueryPerformanceCounter(&pressed);
     if (!g.settings.enabled) return;
     // A capture is already open: ignore the press (the capture process also checks).
     HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, LITESNIP_CAPTURE_MUTEX);
@@ -337,18 +341,19 @@ static void Trigger()
     DWORD pid;
     if (g.standby && WaitForSingleObject(g.standby, 0) == WAIT_TIMEOUT && SetEvent(g.goEvent)) {
         process = g.standby, pid = g.standbyPid;
-        g.standby = nullptr;   // the next one starts once this capture ends, not while it grabs the screen
+        g.standby = nullptr;
     } else {
-        LARGE_INTEGER t0;
-        QueryPerformanceCounter(&t0);
         wchar_t args[64];
-        StringCchPrintfW(args, _countof(args), L"--capture --t0 %I64d", t0.QuadPart);
+        StringCchPrintfW(args, _countof(args), L"--capture --t0 %I64d", pressed.QuadPart);
         if (!(process = SpawnCapture(args, &pid))) return;
     }
     AllowSetForegroundWindow(pid);
-    if (g.capture) CloseHandle(g.capture);   // an earlier one still showing its toast is no longer watched
+    // The next one waits long before this capture frees its mutex, which nobody can wait on: a handle to it means it is taken.
+    // Not at once, while this one grabs the screen. The event wakes only one process, so there is never a second overlay.
+    SetTimer(g.hwnd, kStandbyTimer, 1000, nullptr);
+    if (g.capture) CloseHandle(g.capture);   // an earlier one still saving its picture is no longer watched
     g.capture = process;
-    LogDebug(L"capture started, pid %lu", pid);
+    LogDebug(L"capture started, pid %lu, qpc: pressed %I64d", pid, pressed.QuadPart);
 }
 
 // LiteSnip.exe ended. It reports its own failures (exit code 1); a crash cannot, so the
@@ -611,6 +616,11 @@ static LRESULT DoCommand(WPARAM cmd, LPARAM arg)
     case LITESNIP_CMD_DISABLE: SetEnabled(false); return 1;
     case LITESNIP_CMD_GET_STATUS: return Status();
     case LITESNIP_CMD_QUIT: PostMessageW(g.hwnd, WM_CLOSE, 0, 0); return 1;
+    case LITESNIP_CMD_CAPTURE:
+        if (!g.settings.enabled) return 0;
+        ReplyMessage(1);
+        Trigger();
+        return 1;
     case LITED_CMD_START_ON: SetStart(true); return 1;
     case LITED_CMD_START_OFF: if (AppsStartEnabled()) SetStart(false); return 1;
     case LITED_CMD_START_SETTINGS: OpenHub(LITE_PAGE_START); return 1;
@@ -631,7 +641,7 @@ static LRESULT DoCommand(WPARAM cmd, LPARAM arg)
     case LITESNIP_CMD_INTERNAL_ALREADY_RUNNING:
         Notify(NIIF_INFO, LITE_PAGE_HOME, L"LiteShell is already running. Its icon is next to the clock.");
         return 1;
-    default: return 0;   // includes the reserved CAPTURE
+    default: return 0;
     }
 }
 
@@ -693,6 +703,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             KillTimer(hwnd, kTaskbarApplyTimer);
             g.applyPending = false;
             if (AppsTaskbarEnabled()) AppsTaskbarRun(L"--apply");
+        } else if (wp == kStandbyTimer) {
+            KillTimer(hwnd, kStandbyTimer);
+            EnsureStandby();
         }
         return 0;
     case WM_HOTKEY:

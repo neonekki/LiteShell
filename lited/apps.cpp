@@ -73,6 +73,7 @@ static bool Spawn(const wchar_t* exeName, const wchar_t* args, HANDLE* process, 
     StringCchPrintfW(exe, _countof(exe), L"%s\\%s", PathExeDir(), exeName);
     StringCchPrintfW(cmd, _countof(cmd), L"\"%s\" %s", exe, args);
     STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_FORCEOFFFEEDBACK;   // no busy pointer while a slider in the Hub changes the taskbar
     PROCESS_INFORMATION pi;
     if (!CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, 0, nullptr, PathExeDir(), &si, &pi)) {
         LogError(L"could not start %s (error %lu)", cmd, GetLastError());

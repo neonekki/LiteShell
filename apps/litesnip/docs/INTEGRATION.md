@@ -70,7 +70,7 @@ Lited answers before it starts, stops or waits for another program. An answer of
 | 3 | DISABLE | Writes `[general] enabled=false` to settings.ini and disarms the hotkey | 1 |
 | 4 | GET_STATUS | Nothing | Status value, see below |
 | 5 | QUIT | Stops the whole suite: closes LiteStart, removes the hotkey and the tray icon, exits. LiteBar's look stays. DISABLE turns off LiteSnip alone | 1, sent before the window closes |
-| 6 | CAPTURE | Reserved, not in v1 | 0 |
+| 6 | CAPTURE | Starts a capture, as the hotkey does. It shows the screen as it is, so hide your own window first. Nothing happens while a capture is open | 1, or 0 when LiteSnip is off or not installed |
 | 7 | GET_VERSION | Nothing | `(major << 16) \| (minor << 8) \| patch`, so 0.1.0 is `0x000100` |
 | 8 | START_ON | Turns LiteStart on. It asks for admin rights | 1 |
 | 9 | START_OFF | Turns LiteStart off. It asks for admin rights | 1 |
@@ -87,7 +87,7 @@ Lited answers before it starts, stops or waits for another program. An answer of
 | 101 | (internal) | `WM_COPYDATA` only, from LiteSnip.exe: shows its error as a tray notification. Not for Toolkit | 1 |
 | other | | Nothing | 0 |
 
-Before OPEN_HUB and START_SETTINGS, call `AllowSetForegroundWindow` with Lited's process id. Without it Windows may leave the Hub behind your window.
+Before CAPTURE, OPEN_HUB and START_SETTINGS, call `AllowSetForegroundWindow` with Lited's process id. Without it Windows may keep the keyboard on your window, or leave the Hub behind it.
 
 ENABLE and DISABLE write the file, so the state survives a restart. If the file cannot be written, the change still applies until Lited restarts, and GET_STATUS reports error 6.
 
@@ -168,7 +168,7 @@ static class LiteSnip
     const uint SMTO_ABORTIFHUNG = 0x0002;
     static readonly uint CommandMessage = RegisterWindowMessage("LiteSnip.Command");
 
-    public enum Command { Reload = 1, Enable = 2, Disable = 3, GetStatus = 4, Quit = 5, GetVersion = 7 }
+    public enum Command { Reload = 1, Enable = 2, Disable = 3, GetStatus = 4, Quit = 5, Capture = 6, GetVersion = 7 }
 
     [Flags]
     public enum Status { Running = 0x1, Enabled = 0x2, HotkeyActive = 0x4, TakeoverActive = 0x8,
