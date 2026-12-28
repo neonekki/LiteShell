@@ -54,27 +54,13 @@ static fx::IGraphicsEffectSource Mix(GUID const& id, UINT32 mode, fx::IGraphicsE
   return winrt::make<Effect>(id, std::vector{PropertyValue::CreateUInt32(mode)}, std::vector{below, above});
 }
 
-// WinUI's acrylic: the first blend gives the backdrop the tint's brightness, which keeps text readable over any window, the second
-// its color, and noise hides banding. Direct2D's COLOR and LUMINOSITY do the opposite of their names, as WinUI's source notes.
+// WinUI's acrylic: the first blend gives the backdrop the tint's brightness, which keeps text readable over any window,
+// and the second its color. Direct2D's COLOR and LUMINOSITY do the opposite of their names, as WinUI's source notes.
 static wuc::CompositionBrush Backdrop(wuc::CompositionBrush const& behind, unsigned tint, float opacity, float luminosity) {
   const auto lit = Mix(CLSID_D2D1Blend, D2D1_BLEND_MODE_COLOR, wuc::CompositionEffectSourceParameter(L"behind"), Flood(tint, luminosity));
   const auto tinted = Mix(CLSID_D2D1Blend, D2D1_BLEND_MODE_LUMINOSITY, lit, Flood(tint, opacity));
-  const auto wrap = PropertyValue::CreateUInt32(D2D1_BORDER_EDGE_MODE_WRAP);
-  const fx::IGraphicsEffectSource tiled = winrt::make<Effect>(CLSID_D2D1Border, std::vector{wrap, wrap},
-                                                              std::vector<fx::IGraphicsEffectSource>{wuc::CompositionEffectSourceParameter(L"noise")});
-  const fx::IGraphicsEffectSource noise = winrt::make<Effect>(CLSID_D2D1Opacity, std::vector{PropertyValue::CreateSingle(.02f)}, std::vector{tiled});
-  const auto all = Mix(CLSID_D2D1Composite, D2D1_COMPOSITE_MODE_SOURCE_OVER, tinted, noise);
-  constexpr int size = 128;
-  std::vector<uint32_t> px(size * size);
-  for (uint32_t seed = 1; auto& p : px) {
-    seed = seed * 1664525 + 1013904223;
-    p = 0xFF000000 | (seed >> 24) * 0x010101;
-  }
-  auto grain = Pixels(size, size, px);
-  grain.Scale({1 / g.scale, 1 / g.scale});
-  auto brush = g.comp.CreateEffectFactory(all.as<fx::IGraphicsEffect>()).CreateBrush();
+  auto brush = g.comp.CreateEffectFactory(tinted.as<fx::IGraphicsEffect>()).CreateBrush();
   brush.SetSourceParameter(L"behind", behind);
-  brush.SetSourceParameter(L"noise", grain);
   return brush;
 }
 

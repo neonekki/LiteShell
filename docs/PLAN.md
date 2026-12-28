@@ -38,7 +38,7 @@ The goal of the beta: every surface passes as Microsoft's own, nothing runs whil
 
 | Topic | Decision |
 |---|---|
-| Start layouts | Classic (the default) and Bar. Modern is gone |
+| Start layouts | Bar (the default) and Classic. Modern is gone |
 | Bar | Opens small: the search box and one row of pinned and recent apps. Grows when typing, results left and details right |
 | Classic | Pins are a list, like Windows 7, with one scrolling list of every program below |
 | Pins | One list for both layouts; the old favorites joined it |

@@ -354,7 +354,6 @@ static bool Acrylic(Layer* l, const RECT& monitor, UINT dpi, const LiteMaterial&
     for (int i = 0; i < gw * gh; i++) Tint(grid + i * 3, m);
 
     const int w = l->box.right - l->box.left, h = l->box.bottom - l->box.top;
-    unsigned noise = 0x9E3779B9;
     for (int y = 0; y < h; y++) {
         const float fy = (l->box.top + y + .5f - in.top) / cell - .5f;
         const int y0 = (int)floorf(fy);
@@ -369,12 +368,8 @@ static bool Acrylic(Layer* l, const RECT& monitor, UINT dpi, const LiteMaterial&
             const float tx = fx - x0;
             const float* p = row + (x0 < 0 ? 0 : x0 >= gw ? gw - 1 : x0) * 3;
             const float* q = row + (x0 + 1 < 0 ? 0 : x0 + 1 >= gw ? gw - 1 : x0 + 1) * 3;
-            noise ^= noise << 13;
-            noise ^= noise >> 17;
-            noise ^= noise << 5;
-            const float n = (noise >> 24) * .02f + .5f;   // WinUI's 2% noise; it hides banding too
-            const int cr = (int)((p[0] + (q[0] - p[0]) * tx) * .98f + n), cg = (int)((p[1] + (q[1] - p[1]) * tx) * .98f + n),
-                      cb = (int)((p[2] + (q[2] - p[2]) * tx) * .98f + n);
+            const int cr = (int)(p[0] + (q[0] - p[0]) * tx + .5f), cg = (int)(p[1] + (q[1] - p[1]) * tx + .5f),
+                      cb = (int)(p[2] + (q[2] - p[2]) * tx + .5f);
             d[x] = 0xFF000000 | (DWORD)cr << 16 | (DWORD)cg << 8 | (DWORD)cb;
         }
     }

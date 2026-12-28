@@ -189,7 +189,7 @@ struct Pin {
 enum class Layout { Classic, Bar };
 struct Settings {
   bool enabled = false;  // LiteStart replaces the Windows Start menu
-  Layout layout = Layout::Classic;
+  Layout layout = Layout::Bar;
   int material = 0;      // 0 acrylic, 1 Mica, 2 Mica Alt, 3 solid
   bool compact = false;  // Compact view: rows of 32 instead of 40
   bool mostUsed = true, recent = true;

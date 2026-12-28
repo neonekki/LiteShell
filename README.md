@@ -22,7 +22,7 @@ A Start and search menu, a screenshot tool and a taskbar styler, all managed fro
 
 ## LiteStart layouts
 
-Two layouts, chosen in LiteShell Hub (`layout=classic|bar` in `settings.ini`). Classic is the default.
+Two layouts, chosen in LiteShell Hub (`layout=bar|classic` in `settings.ini`). Bar is the default.
 
 - **Classic**: 664 x 720 Windows 11 Start surface with a search pill, content-layer scrolling list (Pinned with drag-to-sort and drag-to-folder, Most used, Recent, A-Z with sticky letter header and jump grid), localized Places with Windows' colored icons, and a 64 px footer with account menu, settings and power.
 - **Bar**: opens small (640 x 152) with a seamless search bar and one horizontal shelf of pinned and recent tiles, then grows smoothly to 760 x 560 with two-column search results and a details pane when you type or press Down.

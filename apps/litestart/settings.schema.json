@@ -5,8 +5,8 @@
   "file": "%APPDATA%\\LiteStart\\settings.ini",
   "groups": [
     { "title": "Layout", "items": [
-      { "section": "look", "key": "layout", "type": "tiles", "label": "Layout", "default": "classic",
-        "choices": [["classic", "Classic"], ["bar", "Bar"]] }
+      { "section": "look", "key": "layout", "type": "tiles", "label": "Layout", "default": "bar",
+        "choices": [["bar", "Bar"], ["classic", "Classic"]] }
     ]},
     { "title": "Look", "items": [
       { "section": "look", "key": "material", "type": "choice", "label": "Material", "glyph": "E790", "default": "acrylic",

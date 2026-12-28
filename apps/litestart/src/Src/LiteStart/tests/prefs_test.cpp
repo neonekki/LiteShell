@@ -54,13 +54,13 @@ int wmain(int argc, wchar_t** argv) {
 
   // 3. every key, a comment and an unknown key; turning LiteStart off changes that one value only
   const std::string text =
-      "; my note\r\n[general]\r\nenabled=true ; yes\r\n[look]\r\nlayout=bar\r\nmaterial=mica_alt\r\ncompact=true\r\n[menu]\r\nmost_used=false\r\n"
+      "; my note\r\n[general]\r\nenabled=true ; yes\r\n[look]\r\nlayout=classic\r\nmaterial=mica_alt\r\ncompact=true\r\n[menu]\r\nmost_used=false\r\n"
       "show_recent=false\r\n[search]\r\nwindows=false\r\nsettings=false\r\ncommands=false\r\nfiles=false\r\ninclude_folders=false\r\nweb_engine=brave\r\n"
       "hide=*.log;temp*\r\nlocations=D:\\A;D:\\B\r\n[extra]\r\nmine=1\r\n";
   Put(ini, text);
   Settings all;
   all.enabled = all.compact = true;
-  all.layout = Layout::Bar, all.material = 2, all.web = 4;
+  all.layout = Layout::Classic, all.material = 2, all.web = 4;
   all.mostUsed = all.recent = all.windows = all.settings = all.commands = all.files = all.folders = false;
   all.hide = L"*.log;temp*", all.locations = L"D:\\A;D:\\B";
   CHECK(Same(LoadSettings(), all));
