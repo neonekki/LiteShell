@@ -3,7 +3,7 @@
 #pragma once
 #include "resource.h"
 #include "ini_values.h"
-#include "../apps/litesnip/src/common/protocol.h"
+#include "protocol.h"
 
 struct HubApp {
     const wchar_t* id;
@@ -12,9 +12,11 @@ struct HubApp {
     WPARAM on, off;       // Lited's commands
     LRESULT flag;         // set in Lited's status while the app is on
     int page;             // LiteHubPage
+    const wchar_t* glyph; // sidebar & Appearance icon
 };
 extern const HubApp kSuite, kStart, kTaskbar, kScreenshots;
 inline const HubApp* const kApps[] = { &kStart, &kTaskbar, &kScreenshots };
+HubApp const* AppByPage(int page);
 
 struct SuiteStatus {
     LRESULT lited = 0;    // GET_STATUS, 0 when Lited does not run
@@ -38,7 +40,7 @@ class Settings
 {
 public:
     explicit Settings(HubApp const& app);
-    ~Settings();
+    ~Settings() = default;
     Settings(Settings const&) = delete;
     std::wstring Get(std::wstring const& section, std::wstring const& key, std::wstring const& fallback) const;
     std::wstring Get(winrt::Windows::Data::Json::JsonObject const& item) const;
@@ -47,8 +49,11 @@ public:
 
 private:
     HubApp const& m_app;
-    IniDoc m_doc;
+    IniDoc const* m_doc;
 };
+
+void InvalidateSettings(HubApp const* app = nullptr);   // UI thread: forces re-read from disk on next Settings()
+int ReadBarState();                                     // reads Explorer's LiteBar state property directly
 
 // Writes a value a moment later, together with other changes made meanwhile, and tells the app through Lited.
 // `failed` runs on the UI thread when the file could not be written.

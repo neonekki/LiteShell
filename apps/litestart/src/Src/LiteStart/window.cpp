@@ -7,43 +7,25 @@
 #include <dwmapi.h>
 #include <windowsx.h>
 #include <windows.ui.composition.interop.h>
-#include "common/protocol.h"
+#include "protocol.h"
 
 State g;
 float W, H;
 
 static float2 s_built{};             // the size the layout was built for
-constexpr UINT kTrimAfter = 1'000;   // ms closed before cold pages go back to Windows (keeps open path warm)
+constexpr UINT kTrimAfter = 1'000;   // ms closed before cold scratch buffers are released
 constexpr UINT kKeepDrawn = 15'000;  // ms after closing until visuals & WARP device are released completely
-constexpr SIZE_T kWarmFloor = 6 << 20;  // private working set floor while warm
-constexpr SIZE_T kColdFloor = 4 << 20;  // private working set floor once visuals are dropped
 
-static SIZE_T PrivateMemory(SIZE_T* total = nullptr) {
-  PROCESS_MEMORY_COUNTERS_EX2 m{sizeof m};
-  if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m), sizeof m)) return 0;
-  if (total) *total = m.WorkingSetSize;
-  return m.PrivateWorkingSetSize;
+void SetIdleEco(bool idle) {
+  PROCESS_POWER_THROTTLING_STATE eco{PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                                     idle ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0u};
+  SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &eco, sizeof eco);
 }
 
 static void CompactHeaps() {
   HEAP_OPTIMIZE_RESOURCES_INFORMATION all{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0};
   HeapSetInformation(nullptr, HeapOptimizeResources, &all, sizeof all);
   HeapCompact(GetProcessHeap(), 0);
-}
-
-// Trims private working set down to `floor` while keeping recently-touched open-path pages resident.
-static void TrimWorkingSet(SIZE_T floor) {
-  const HANDLE self = GetCurrentProcess();
-  SIZE_T total = 0, mine = PrivateMemory(&total), keep = mine ? total : (16 << 20);
-  for (int pass = 0; pass < 6 && (!mine || mine > floor + (512 << 10)); ++pass) {
-    if (mine) keep = total > (mine - floor) ? total - (mine - floor) : (2 << 20);
-    SetProcessWorkingSetSizeEx(self, 1 << 20, std::max<SIZE_T>(2 << 20, keep), QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
-    if (!mine) break;
-    mine = PrivateMemory(&total);
-    keep = total;
-  }
-  if (!SetProcessWorkingSetSizeEx(self, keep, 512 << 20, QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE))
-    SetProcessWorkingSetSizeEx(self, 1 << 20, keep, QUOTA_LIMITS_HARDWS_MAX_DISABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE);
 }
 
 void ScheduleTrim() {
@@ -186,8 +168,11 @@ static bool GameOrFullscreenActive() {
 
 void Show(HMONITOR mon) {  // the Start button's monitor
   KillTimer(g.hwnd, kTimerRelease), KillTimer(g.hwnd, kTimerLoad), KillTimer(g.hwnd, kTimerTrim), KillTimer(g.hwnd, kTimerTrimCheck);
+  SetIdleEco(false);
   const bool reopening = std::exchange(g.closing, false);  // back from where the closing panel is
   if (reopening) Reset();
+  if (std::exchange(g.lookDirty, false) && LoadLook()) g.dirty = true;
+  if (std::exchange(g.cmdsDirty, false)) Background(LoadCommands);
   POINT pt;
   GetCursorPos(&pt);
   const bool other = SetMonitor(mon ? mon : MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY));
@@ -195,6 +180,7 @@ void Show(HMONITOR mon) {  // the Start button's monitor
   if (other || g.dirty || !g.root) {
     Build();
   } else {
+    if (g.target) g.target.Root(g.root);
     if (g.outdated) Refresh();
     for (auto* l : g.lists) l->Scroll(0, false);
     UpdateField();
@@ -222,10 +208,12 @@ void Reset() {  // the menu opens with an empty search box and everything folded
 }
 
 static void Closed() {
+  if (g.target) g.target.Root(nullptr);  // stop DWM from tracking hidden acrylic backdrop
   ShowWindow(g.hwnd, SW_HIDE);
   EndBoost();
   Reset();
   if (std::exchange(g.saveUsed, false)) SaveState(g.set);
+  SetIdleEco(true);
   SetTimer(g.hwnd, kTimerTrim, kTrimAfter, nullptr);
   SetTimer(g.hwnd, kTimerLoad, 3000, nullptr);  // Windows has counted what was started by then
   SetTimer(g.hwnd, kTimerRelease, kKeepDrawn, nullptr);
@@ -256,8 +244,6 @@ static void TrimNow() {
   if (g.shown || g.closing) return;
   GfxTrim();
   CompactHeaps();
-  TrimWorkingSet(g.root ? kWarmFloor : kColdFloor);
-  SetTimer(g.hwnd, kTimerTrimCheck, 3000, nullptr);  // one follow-up after DComp finishes committing
 }
 
 static void Release() {
@@ -267,7 +253,8 @@ static void Release() {
   DropTooltip();
   GfxRelease();
   CompactHeaps();
-  TrimWorkingSet(kColdFloor);
+  // Gentle one-shot trim when no game or fullscreen app is active; avoids hard-WS page faults.
+  if (!GameOrFullscreenActive()) SetProcessWorkingSetSizeEx(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1), 0);
 }
 
 // From LiteHook.dll. wParam bit 1: the menu was open when the Start button was pressed. That press took focus and closed
@@ -535,7 +522,13 @@ static LRESULT Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g.set.enabled) Hook();
     return 0;
   }
-  if ((msg == WM_SETTINGCHANGE || LiteLookChanged(msg, wp, lp)) && LoadLook()) Rebuild();  // the text size has no notice of its own
+  if (msg == WM_SETTINGCHANGE || LiteLookChanged(msg, wp, lp)) {  // the text size has no notice of its own
+    if (g.shown) {
+      if (LoadLook()) Rebuild();
+    } else {
+      g.lookDirty = true;
+    }
+  }
   const float x = (GET_X_LPARAM(lp) - Room()) / g.scale, y = (GET_Y_LPARAM(lp) - Room()) / g.scale;  // panel DIPs
   switch (msg) {
     case WM_TIMER:
@@ -546,10 +539,7 @@ static LRESULT Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           return 0;
         case kTimerRelease: return KillTimer(hwnd, wp), Release(), 0;
         case kTimerTrim: return KillTimer(hwnd, wp), TrimNow(), 0;
-        case kTimerTrimCheck:
-          KillTimer(hwnd, wp);
-          if (!g.shown && !g.closing && PrivateMemory() > (g.root ? kWarmFloor : kColdFloor) + (1 << 20)) TrimWorkingSet(g.root ? kWarmFloor : kColdFloor);
-          return 0;
+        case kTimerTrimCheck: return KillTimer(hwnd, wp), 0;
         case kTimerFocus: return KillTimer(hwnd, wp), CheckFocus(), 0;
         case kTimerStatus: return KillTimer(hwnd, wp), Say({}), 0;
         case kTimerCaret: return BlinkCaret(), 0;
@@ -652,7 +642,10 @@ static LRESULT Handle(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DPICHANGED:
       return Reposition(), 0;  // while closed, nothing: Show() sizes the window for its monitor
     case WM_SETTINGCHANGE:
-      if (lp && !wcscmp(LPCWSTR(lp), L"Environment")) Background(LoadCommands);  // PATH may have changed
+      if (lp && !wcscmp(LPCWSTR(lp), L"Environment")) {
+        if (g.shown) Background(LoadCommands);  // PATH may have changed
+        else g.cmdsDirty = true;
+      }
       if (wp == SPI_SETWORKAREA) Reposition();  // the taskbar moves after WM_DISPLAYCHANGE
       return 0;
     case WM_CLOSE:

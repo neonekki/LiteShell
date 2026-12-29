@@ -50,28 +50,6 @@ add_library(litesnip_common STATIC
 target_include_directories(litesnip_common PUBLIC src ${GEN_DIR} ${LITELIB_DIR})
 target_link_libraries(litesnip_common PUBLIC shell32 ole32 advapi32 shlwapi runtimeobject)
 
-# Lited.exe, the LiteShell supervisor: one tray icon, the capture hotkey, LiteStart as a child,
-# LiteBar re-applied after Explorer restarts.
-# shortcut: Lited builds in LiteSnip's project because it reuses litesnip_common; give it a root CMake when the Hub needs one.
-set(LITED_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../lited)
-configure_file(${LITED_DIR}/Lited.manifest.in ${GEN_DIR}/Lited.manifest @ONLY)
-add_executable(Lited WIN32
-    ${LITED_DIR}/main.cpp
-    ${LITED_DIR}/apps.cpp
-    ${LITED_DIR}/hotkey.cpp
-    ${LITED_DIR}/tray.cpp
-    ${LITED_DIR}/startup.cpp
-    ${LITED_DIR}/lited.rc
-    ${GEN_DIR}/Lited.manifest
-)
-target_include_directories(Lited PRIVATE res ${LITED_DIR})
-# The resource compiler's dependency scan misses ICON and RCDATA files: list them so a
-# changed icon or default settings file rebuilds the exe.
-set_source_files_properties(${LITED_DIR}/lited.rc PROPERTIES OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/res/LiteShell.ico;${CMAKE_CURRENT_SOURCE_DIR}/res/LiteShell-tray-dark.ico;${CMAKE_CURRENT_SOURCE_DIR}/res/LiteShell-tray-light.ico;${CMAKE_CURRENT_SOURCE_DIR}/res/settings.default.ini")
-target_link_libraries(Lited PRIVATE litesnip_common user32 gdi32 dwmapi shcore)
-add_executable(lited_tests ${LITED_DIR}/tests/lited_test.cpp)
-
 # Capture core: grab, crop, encode, clipboard, file names. No UI, so other tools can reuse it.
 add_library(litesnip_core STATIC
     src/core/capture.cpp
@@ -104,12 +82,20 @@ target_link_libraries(litesnip_tools PUBLIC litesnip_core dwrite)
 set_source_files_properties(src/core/capture.cpp src/core/export.cpp src/core/hdr.cpp src/tools/canvas.cpp src/tools/effect.cpp
     src/tools/render.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/O2>")
 
+set(OVERLAY_SOURCES
+    src/app/overlay/overlay_paint.cpp
+    src/app/overlay/overlay_annotate.cpp
+    src/app/overlay/overlay_bars.cpp
+    src/app/overlay/overlay_input.cpp
+    src/app/overlay/overlay_win.cpp
+)
+
 # Capture process. Delay-loaded: WIC maps only when a capture is encoded, Direct3D only when an HDR
-# monitor is grabbed, DirectWrite with the first text.
+# monitor is grabbed, DirectWrite with the first text, COM/Shell helpers only on save/toast/a11y.
 add_executable(LiteSnip WIN32
     src/app/main.cpp
     src/app/access.cpp
-    src/app/overlay.cpp
+    ${OVERLAY_SOURCES}
     src/app/panel.cpp
     src/app/toolbar.cpp
     src/app/saveas.cpp
@@ -120,23 +106,26 @@ target_include_directories(LiteSnip PRIVATE res)
 set_source_files_properties(res/app.rc PROPERTIES OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/res/LiteShell-small.ico")
 target_link_libraries(LiteSnip PRIVATE litesnip_tools dwmapi delayimp)
-target_link_options(LiteSnip PRIVATE /DELAYLOAD:windowscodecs.dll /DELAYLOAD:d3d11.dll /DELAYLOAD:dxgi.dll /DELAYLOAD:dwrite.dll)
+target_link_options(LiteSnip PRIVATE
+    /DELAYLOAD:windowscodecs.dll /DELAYLOAD:d3d11.dll /DELAYLOAD:dxgi.dll /DELAYLOAD:dwrite.dll
+    /DELAYLOAD:ole32.dll /DELAYLOAD:oleaut32.dll /DELAYLOAD:shlwapi.dll)
 
 # Unit tests (console).
 add_executable(litesnip_tests tests/unit_tests.cpp)
 target_link_libraries(litesnip_tests PRIVATE litesnip_tools)
 target_compile_definitions(litesnip_tests PRIVATE LITESNIP_SOURCE_DIR=L"${CMAKE_SOURCE_DIR}")
 
-# The overlay on made-up screens, without a visible window. Includes overlay.cpp itself.
+# The overlay on made-up screens, without a visible window.
 add_executable(litesnip_overlay_tests
     tests/overlay_tests.cpp
     src/app/access.cpp
+    ${OVERLAY_SOURCES}
     src/app/panel.cpp
     src/app/toolbar.cpp
 )
 target_link_libraries(litesnip_overlay_tests PRIVATE litesnip_tools dwmapi)
+target_compile_definitions(litesnip_overlay_tests PRIVATE LITESNIP_OVERLAY_TEST)
 
 enable_testing()
 add_test(NAME unit COMMAND litesnip_tests)
 add_test(NAME overlay COMMAND litesnip_overlay_tests)
-add_test(NAME lited COMMAND lited_tests)

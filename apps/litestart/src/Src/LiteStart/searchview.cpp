@@ -23,7 +23,7 @@ struct {
   size_t detailsHotFirst = 0, detailsHotLast = 0;
   // Empty state "Search the web" accent button
   wuc::ContainerVisual emptyBox{nullptr};
-  size_t emptyBtnHot = 0;
+  size_t emptyBtnHot = size_t(-1);
   // File preview state
   std::unique_ptr<FilePreview> file;
   std::wstring filePath;
@@ -124,7 +124,13 @@ MenuItem CopyItem(wchar_t const* label, std::wstring text, Key key = {'C', true,
 Result const* Selected() { return v.list.sel >= 0 && size_t(v.list.sel) < g.results.size() ? &g.results[v.list.sel] : nullptr; }
 
 void ClearDetailsHots() {
-  for (size_t i = v.detailsHotFirst; i < v.detailsHotLast && i < g.hots.size(); ++i) g.hots[i].off = true;
+  if (v.detailsHotFirst < v.detailsHotLast && v.detailsHotLast <= g.hots.size()) {
+    if (!g.over.list && g.over.i >= int(v.detailsHotFirst) && g.over.i < int(v.detailsHotLast)) g.over = {};
+    if (!g.held.list && g.held.i >= int(v.detailsHotFirst) && g.held.i < int(v.detailsHotLast)) g.held = {};
+    if (v.detailsHotLast == g.hots.size()) g.hots.resize(v.detailsHotFirst);
+    else for (size_t i = v.detailsHotFirst; i < v.detailsHotLast; ++i) g.hots[i].off = true;
+  }
+  v.detailsHotFirst = v.detailsHotLast = 0;
   v.actions.clear();
   if (v.details) v.details.Children().RemoveAll();
 }
@@ -271,7 +277,13 @@ void ShowEmptyWebButton(bool show, std::wstring const& msg) {
     Remove(v.emptyBox);
     v.emptyBox = nullptr;
   }
-  if (v.emptyBtnHot < g.hots.size()) g.hots[v.emptyBtnHot].off = true;
+  if (v.emptyBtnHot < g.hots.size()) {
+    if (!g.over.list && g.over.i == int(v.emptyBtnHot)) g.over = {};
+    if (!g.held.list && g.held.i == int(v.emptyBtnHot)) g.held = {};
+    if (v.emptyBtnHot + 1 == g.hots.size()) g.hots.pop_back();
+    else g.hots[v.emptyBtnHot].off = true;
+  }
+  v.emptyBtnHot = size_t(-1);
   if (!show || !g.pages[Find]) return;
   const float x = v.list.view.left, y = v.list.view.top + gap::l, w = v.list.ViewW(), h = 120.f;
   v.emptyBox = g.comp.CreateContainerVisual();

@@ -1,6 +1,7 @@
 #include "core/export.h"
 #include <wincodec.h>
 #include <ocidl.h>
+#include <emmintrin.h>
 #include <math.h>
 #include "common/settings.h"
 #include "core/filename.h"
@@ -9,6 +10,38 @@ template <class T> static void Release(T*& p)
 {
     if (p) { p->Release(); p = nullptr; }
 }
+
+// Zero-copy IWICBitmapSource wrapper over Image::px: eliminates 33 MB CreateBitmapFromMemory copies on 4K images.
+class ImageSource final : public IWICBitmapSource {
+    const Image* m_img;
+    WICPixelFormatGUID m_pf;
+public:
+    ImageSource(const Image* img, const WICPixelFormatGUID& pf) : m_img(img), m_pf(pf) {}
+    HRESULT __stdcall QueryInterface(REFIID id, void** out) override
+    {
+        if (id == __uuidof(IUnknown) || id == __uuidof(IWICBitmapSource)) { *out = this; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG __stdcall AddRef() override { return 1; }
+    ULONG __stdcall Release() override { return 1; }
+    HRESULT __stdcall GetSize(UINT* w, UINT* h) override { *w = (UINT)m_img->w; *h = (UINT)m_img->h; return S_OK; }
+    HRESULT __stdcall GetPixelFormat(WICPixelFormatGUID* pf) override { *pf = m_pf; return S_OK; }
+    HRESULT __stdcall GetResolution(double* dx, double* dy) override { *dx = *dy = 96.0; return S_OK; }
+    HRESULT __stdcall CopyPalette(IWICPalette*) override { return WINCODEC_ERR_PALETTEUNAVAILABLE; }
+    HRESULT __stdcall CopyPixels(const WICRect* rc, UINT stride, UINT size, BYTE* buf) override
+    {
+        WICRect full = { 0, 0, m_img->w, m_img->h };
+        const WICRect& r = rc ? *rc : full;
+        if (r.X < 0 || r.Y < 0 || r.Width <= 0 || r.Height <= 0 || r.X + r.Width > m_img->w || r.Y + r.Height > m_img->h)
+            return E_INVALIDARG;
+        const UINT rowBytes = (UINT)r.Width * 4;
+        if (stride < rowBytes || (SIZE_T)stride * (r.Height - 1) + rowBytes > size) return E_INVALIDARG;
+        for (int y = 0; y < r.Height; y++)
+            CopyMemory(buf + (SIZE_T)y * stride, m_img->px + (SIZE_T)(r.Y + y) * m_img->w + r.X, rowBytes);
+        return S_OK;
+    }
+};
 
 // ---- encoding (WIC) ----
 
@@ -28,7 +61,6 @@ static HRESULT Encode(const Image* img, int format, int jpegQuality, bool alpha,
     out->mem = nullptr;
     out->size = 0;
     IWICImagingFactory* f = nullptr;
-    IWICBitmap* bmp = nullptr;
     IWICFormatConverter* conv = nullptr;
     IStream* stream = nullptr;
     IWICBitmapEncoder* enc = nullptr;
@@ -38,12 +70,10 @@ static HRESULT Encode(const Image* img, int format, int jpegQuality, bool alpha,
                           : format == FORMAT_BMP ? GUID_ContainerFormatBmp : GUID_ContainerFormatPng;
     // 24-bit output for every format: the screen has no alpha, and all three encoders take it.
     WICPixelFormatGUID pf = alpha ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR;
+    ImageSource src(img, alpha ? pf : GUID_WICPixelFormat32bppBGR);
     STATSTG st = {};
 
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f));
-    if (SUCCEEDED(hr))
-        hr = f->CreateBitmapFromMemory((UINT)img->w, (UINT)img->h, alpha ? pf : GUID_WICPixelFormat32bppBGR, (UINT)img->w * 4,
-                                       (UINT)img->w * 4 * (UINT)img->h, (BYTE*)img->px, &bmp);
     if (SUCCEEDED(hr)) hr = CreateStreamOnHGlobal(nullptr, FALSE, &stream);
     if (SUCCEEDED(hr)) hr = f->CreateEncoder(container, nullptr, &enc);
     if (SUCCEEDED(hr)) hr = enc->Initialize(stream, WICBitmapEncoderNoCache);
@@ -54,7 +84,7 @@ static HRESULT Encode(const Image* img, int format, int jpegQuality, bool alpha,
     if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&pf);
     if (SUCCEEDED(hr)) hr = f->CreateFormatConverter(&conv);
     if (SUCCEEDED(hr))
-        hr = conv->Initialize(bmp, pf, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+        hr = conv->Initialize(&src, pf, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
     if (SUCCEEDED(hr)) hr = frame->WriteSource(conv, nullptr);
     if (SUCCEEDED(hr)) hr = frame->Commit();
     if (SUCCEEDED(hr)) hr = enc->Commit();
@@ -72,7 +102,6 @@ static HRESULT Encode(const Image* img, int format, int jpegQuality, bool alpha,
     Release(enc);
     Release(stream);   // fDeleteOnRelease is FALSE: the HGLOBAL survives
     Release(conv);
-    Release(bmp);
     Release(f);
     return hr;
 }
@@ -87,16 +116,13 @@ HRESULT EncodeThumb(const Image* img, int w, int h, EncodedImage* out)
     const double scale = fmin(fmin((double)w / img->w, (double)h / img->h), 2.0);
     const int tw = (int)fmax(img->w * scale, 1.0), th = (int)fmax(img->h * scale, 1.0);
     IWICImagingFactory* f = nullptr;
-    IWICBitmap* bmp = nullptr;
     IWICBitmapScaler* scaler = nullptr;
+    ImageSource src(img, GUID_WICPixelFormat32bppBGR);
     Image thumb = {};
     HRESULT hr = ImageAlloc(&thumb, w, h) ? S_OK : E_OUTOFMEMORY;
     if (SUCCEEDED(hr)) hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f));
-    if (SUCCEEDED(hr))
-        hr = f->CreateBitmapFromMemory((UINT)img->w, (UINT)img->h, GUID_WICPixelFormat32bppBGR, (UINT)img->w * 4,
-                                       (UINT)img->w * 4 * (UINT)img->h, (BYTE*)img->px, &bmp);
     if (SUCCEEDED(hr)) hr = f->CreateBitmapScaler(&scaler);
-    if (SUCCEEDED(hr)) hr = scaler->Initialize(bmp, (UINT)tw, (UINT)th, WICBitmapInterpolationModeFant);
+    if (SUCCEEDED(hr)) hr = scaler->Initialize(&src, (UINT)tw, (UINT)th, WICBitmapInterpolationModeFant);
     if (SUCCEEDED(hr)) {
         const int left = (w - tw) / 2, top = (h - th) / 2;
         DWORD* at = thumb.px + (SIZE_T)top * w + left;
@@ -107,7 +133,6 @@ HRESULT EncodeThumb(const Image* img, int w, int h, EncodedImage* out)
     if (SUCCEEDED(hr)) hr = Encode(&thumb, FORMAT_PNG, 0, true, out);
     ImageFree(&thumb);
     Release(scaler);
-    Release(bmp);
     Release(f);
     return hr;
 }
@@ -155,10 +180,14 @@ static HGLOBAL MakeDibV5(const Image* img)
     bh->bV5CSType = LCS_sRGB;
     bh->bV5Intent = LCS_GM_IMAGES;
     DWORD* dst = (DWORD*)(p + sizeof(*bh));
+    const __m128i opaque = _mm_set1_epi32((int)0xFF000000u);
     for (int y = 0; y < img->h; y++) {
         const DWORD* src = img->px + (size_t)(img->h - 1 - y) * img->w;
         DWORD* row = dst + (size_t)y * img->w;
-        for (int x = 0; x < img->w; x++) row[x] = src[x] | 0xFF000000u;
+        int x = 0;
+        for (; x + 4 <= img->w; x += 4)
+            _mm_storeu_si128((__m128i*)(row + x), _mm_or_si128(_mm_loadu_si128((const __m128i*)(src + x)), opaque));
+        for (; x < img->w; x++) row[x] = src[x] | 0xFF000000u;
     }
     GlobalUnlock(h);
     return h;
@@ -202,6 +231,17 @@ bool ClipboardGivePng(const EncodedImage* png)
     HGLOBAL h = png->mem ? CopyGlobal(png) : nullptr;
     if (h && SetClipboardData(RegisterClipboardFormatW(L"PNG"), h)) return true;
     if (h) GlobalFree(h);
+    return false;
+}
+
+bool ClipboardMovePng(EncodedImage* png)
+{
+    if (!png->mem) return false;
+    if (SetClipboardData(RegisterClipboardFormatW(L"PNG"), png->mem)) {
+        png->mem = nullptr;
+        png->size = 0;
+        return true;
+    }
     return false;
 }
 

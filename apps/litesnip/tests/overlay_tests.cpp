@@ -1,15 +1,6 @@
 // Runs the overlay on made-up screens, with windows that never show: its input handlers, layout and painting are the
 // real ones. Exit code = number of failures.
-#include <windows.h>
-
-// What the overlay asks Windows to repaint is collected here, to prove that nothing else changes.
-static BOOL NoteRect(HWND hwnd, const RECT* r, BOOL);
-static BOOL NoteRgn(HWND hwnd, HRGN rgn, BOOL);
-#define InvalidateRect NoteRect
-#define InvalidateRgn NoteRgn
-#include "../src/app/overlay.cpp"
-#undef InvalidateRect
-#undef InvalidateRgn
+#include "app/overlay/overlay_state.h"
 #include <stdio.h>
 
 static int g_failures, g_checks;
@@ -112,14 +103,14 @@ static int WindowIndex(HWND hwnd)
     return -1;
 }
 
-static BOOL NoteRgn(HWND hwnd, HRGN rgn, BOOL)
+BOOL NoteRgn(HWND hwnd, HRGN rgn, BOOL)
 {
     const int i = WindowIndex(hwnd);
     if (i >= 0) CombineRgn(g_invalid[i], g_invalid[i], rgn, RGN_OR);
     return TRUE;
 }
 
-static BOOL NoteRect(HWND hwnd, const RECT* r, BOOL)
+BOOL NoteRect(HWND hwnd, const RECT* r, BOOL)
 {
     HRGN t = CreateRectRgnIndirect(r);
     NoteRgn(hwnd, t, FALSE);
@@ -658,9 +649,10 @@ static void TestRepaint()
     g_windows[0].rc = RECT{ 200, 200, 900, 700 };
     g_windows[1].rc = RECT{ 600, 100, 1600, 600 };
     g_windows[2].rc = RECT{ 0, 0, 1280, 680 };
-    const int mode = g_settings.blurMode;
+    const int mode = g_settings.blurMode, style = g_settings.style;
     for (int look = DARK; look <= CONTRAST; look++) {
         g_settings.blurMode = look % 2 ? BLUR_GAUSSIAN : mode;
+        g_settings.style = look % 2 ? STYLE_WIN11 : STYLE_LITE;
         Begin((LookKind)look, look % 3);
         unsigned seed = 12345u + look;
         auto rnd = [&](int n) { return (int)((seed = seed * 1664525u + 1013904223u) >> 8) % n; };
@@ -709,6 +701,7 @@ static void TestRepaint()
     }
     FreeScreens();
     g_settings.blurMode = mode;
+    g_settings.style = style;
 }
 
 int main()

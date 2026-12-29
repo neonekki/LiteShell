@@ -284,6 +284,13 @@ static Bitmap ToPbgra(IWICImagingFactory* wic, IWICBitmapSource* src) {
 // Asked for a size above an old icon's largest (often 48), Windows returns that icon inside a bordered square, which shows as a
 // box around it. Such a result has a solid top row; a real icon almost never does.
 static bool Framed(HBITMAP hbm) {
+  DIBSECTION ds{};
+  if (GetObjectW(hbm, sizeof ds, &ds) == sizeof ds && ds.dsBm.bmBits && ds.dsBm.bmBitsPixel == 32 && ds.dsBm.bmWidth >= 8 && ds.dsBm.bmHeight != 0) {
+    const int w = ds.dsBm.bmWidth, h = std::abs(ds.dsBm.bmHeight);
+    const BYTE* bits = static_cast<const BYTE*>(ds.dsBm.bmBits);
+    const DWORD* row = reinterpret_cast<const DWORD*>(ds.dsBmih.biHeight > 0 ? bits + size_t(h - 1) * ds.dsBm.bmWidthBytes : bits);
+    return std::all_of(row, row + w, [](DWORD p) { return p >> 24 != 0; });
+  }
   BITMAP bm{};
   if (!GetObjectW(hbm, sizeof bm, &bm) || bm.bmBitsPixel != 32 || bm.bmWidth < 8) return false;
   BITMAPINFO bi{{sizeof(BITMAPINFOHEADER), bm.bmWidth, -bm.bmHeight, 1, 32, BI_RGB}};
@@ -298,8 +305,10 @@ Bitmap IconOf(IWICImagingFactory* wic, IShellItem* item, int px) {
   com_ptr<IShellItemImageFactory> factory;
   HBITMAP hbm{};
   if (FAILED(item->QueryInterface(factory.put()))) return nullptr;
+  int prev = 0;
   for (int size : {px, 48, 32}) {  // a framed icon: the largest real size, which Direct2D scales up when drawing
-    if (size > px) continue;
+    if (size > px || size == prev) continue;
+    prev = size;
     if (FAILED(factory->GetImage({size, size}, SIIGBF_ICONONLY, &hbm))) return nullptr;
     if (size == 32 || !Framed(hbm)) break;
     DeleteObject(hbm);

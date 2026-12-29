@@ -116,7 +116,7 @@ static LRESULT CALLBACK JobProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case kWorkDone:
         if (j->promised) {
-            const bool given = ClipboardOpen(wnd) && GetClipboardOwner() == wnd && ClipboardGivePng(&j->png);
+            const bool given = ClipboardOpen(wnd) && GetClipboardOwner() == wnd && ClipboardMovePng(&j->png);
             CloseClipboard();
             // Without it there is still the bitmap, unless PNG is all that was asked for.
             if (!given && j->promised && !(j->s->clipboardFormats & CLIP_DIB)) j->r.clip = CLIP_FAILED;

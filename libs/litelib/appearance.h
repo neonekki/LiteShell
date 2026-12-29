@@ -152,6 +152,35 @@ inline bool LiteLookChanged(UINT msg, WPARAM wp, LPARAM lp)
 
 inline void LiteLookLoad(LiteMode mode, LiteLook* out)
 {
+    HIGHCONTRASTW hc = { sizeof hc };
+    out->highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
+
+    BOOL windowsAnimates = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &windowsAnimates, 0);
+
+    if (out->highContrast) {
+        // A contrast theme replaces every color with the system's own: skip settings.ini & Personalize/Accent registry reads.
+        auto sys = [](int i) {
+            const COLORREF c = GetSysColor(i);
+            return (unsigned)GetRValue(c) << 16 | (unsigned)GetGValue(c) << 8 | GetBValue(c);
+        };
+        const unsigned back = sys(COLOR_WINDOW), text = 0xFF000000 | sys(COLOR_WINDOWTEXT), a = 0xFF000000;
+        LiteColors& c = out->c;
+        out->oled = out->transparency = false;
+        out->animations = windowsAnimates != FALSE;
+        out->light = LiteLuminance(back) > .5f;
+        out->accent = sys(COLOR_HIGHLIGHT);
+        out->onAccent = sys(COLOR_HIGHLIGHTTEXT);
+        out->accentText = sys(COLOR_HOTLIGHT);
+        c.text = c.text2 = c.text3 = c.controlStrong = c.controlStroke = c.controlEdge = c.cardStroke = c.divider = text;
+        c.panelStroke = c.flyoutStroke = c.focusOuter = c.critical = c.caution = c.success = text;
+        c.textDisabled = a | sys(COLOR_GRAYTEXT);
+        c.hover = c.pressed = c.controlHover = c.controlPressed = a | out->accent;   // text on these is onAccent
+        c.control = c.field = c.card = c.layer = c.focusInner = a | back;
+        c.panel = c.flyout = { back, 1.f, 1.f, back };
+        return;
+    }
+
     bool oled = false, animations = true, custom = false;
     int blurStrength = 62;
     unsigned accent = 0;
@@ -168,8 +197,21 @@ inline void LiteLookLoad(LiteMode mode, LiteLook* out)
         IniFree(&d);
     }
 
+    // Open Personalize once for both light/dark mode and transparency.
+    bool winLight = mode == LITE_MODE_APP, transparency = true;
+    HKEY pers = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, KEY_QUERY_VALUE, &pers) == ERROR_SUCCESS) {
+        DWORD val = 0, sz = sizeof val;
+        if (!oled && RegQueryValueExW(pers, mode == LITE_MODE_SYSTEM ? L"SystemUsesLightTheme" : L"AppsUseLightTheme", nullptr, nullptr, (BYTE*)&val, &sz) == ERROR_SUCCESS)
+            winLight = val != 0;
+        sz = sizeof val;
+        if (RegQueryValueExW(pers, L"EnableTransparency", nullptr, nullptr, (BYTE*)&val, &sz) == ERROR_SUCCESS)
+            transparency = val != 0;
+        RegCloseKey(pers);
+    }
+
     out->oled = oled;
-    out->light = !oled && LiteWindowsLight(mode);
+    out->light = !oled && winLight;
     out->c = oled ? kLiteOled : out->light ? kLiteLight : kLiteDark;
     {
         const float s = blurStrength / 100.f;
@@ -178,10 +220,8 @@ inline void LiteLookLoad(LiteMode mode, LiteLook* out)
         out->c.flyout.luminosity = s + (1.f - s) * .2f;
         out->c.flyout.tintOpacity = out->light ? 0.f : .35f * s;
     }
-    BOOL windowsAnimates = TRUE;
-    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &windowsAnimates, 0);
     out->animations = animations && windowsAnimates;
-    out->transparency = LiteRegDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"EnableTransparency", 1) != 0;
+    out->transparency = transparency;
 
     const unsigned on = out->c.panel.solid;
     if (custom) {
@@ -191,32 +231,19 @@ inline void LiteLookLoad(LiteMode mode, LiteLook* out)
         DWORD size = sizeof pal;
         const bool have = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent", L"AccentPalette",
                                        RRF_RT_REG_BINARY, nullptr, pal, &size) == ERROR_SUCCESS && size == sizeof pal;
-        const DWORD abgr = LiteRegDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0);
-        const unsigned base = (abgr & 255) << 16 | (abgr & 0xFF00) | (abgr >> 16 & 255);
-        out->accent = LiteAccentShade(have ? pal : nullptr, base, out->light ? 4 : 1, on, out->light);
-        out->accentText = LiteAccentShade(have ? pal : nullptr, base, out->light ? 5 : 0, on, out->light);
+        const int sMain = out->light ? 4 : 1, sText = out->light ? 5 : 0;
+        auto shadeRgb = [&](int shade) -> unsigned {
+            if (!have) return 0;
+            const BYTE* p = pal + shade * 4;
+            return (unsigned)p[0] << 16 | (unsigned)p[1] << 8 | p[2];
+        };
+        unsigned base = 0;
+        if (!shadeRgb(sMain) || !shadeRgb(sText)) {   // only query DWM AccentColor if palette missed a shade
+            const DWORD abgr = LiteRegDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0);
+            base = (abgr & 255) << 16 | (abgr & 0xFF00) | (abgr >> 16 & 255);
+        }
+        out->accent = LiteAccentShade(have ? pal : nullptr, base, sMain, on, out->light);
+        out->accentText = LiteAccentShade(have ? pal : nullptr, base, sText, on, out->light);
     }
     out->onAccent = LiteContrast(out->accent, 0x000000) > LiteContrast(out->accent, 0xFFFFFF) ? 0x000000 : 0xFFFFFF;
-
-    HIGHCONTRASTW hc = { sizeof hc };
-    out->highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
-    if (!out->highContrast) return;
-    // A contrast theme replaces every color with the system's own.
-    auto sys = [](int i) {
-        const COLORREF c = GetSysColor(i);
-        return (unsigned)GetRValue(c) << 16 | (unsigned)GetGValue(c) << 8 | GetBValue(c);
-    };
-    const unsigned back = sys(COLOR_WINDOW), text = 0xFF000000 | sys(COLOR_WINDOWTEXT), a = 0xFF000000;
-    LiteColors& c = out->c;
-    out->oled = out->transparency = false;
-    out->light = LiteLuminance(back) > .5f;
-    out->accent = sys(COLOR_HIGHLIGHT);
-    out->onAccent = sys(COLOR_HIGHLIGHTTEXT);
-    out->accentText = sys(COLOR_HOTLIGHT);
-    c.text = c.text2 = c.text3 = c.controlStrong = c.controlStroke = c.controlEdge = c.cardStroke = c.divider = text;
-    c.panelStroke = c.flyoutStroke = c.focusOuter = c.critical = c.caution = c.success = text;
-    c.textDisabled = a | sys(COLOR_GRAYTEXT);
-    c.hover = c.pressed = c.controlHover = c.controlPressed = a | out->accent;   // text on these is onAccent
-    c.control = c.field = c.card = c.layer = c.focusInner = a | back;
-    c.panel = c.flyout = { back, 1.f, 1.f, back };
 }

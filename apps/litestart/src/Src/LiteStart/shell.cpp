@@ -480,11 +480,12 @@ Bitmap UserPicture() {
   if (!ok) return nullptr;
   std::wstring key = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AccountPicture\\Users\\" + std::wstring(sid);
   LocalFree(sid);
-  for (auto val : {L"Image1080", L"Image448", L"Image240", L"Image208", L"Image192", L"Image96", L"Image64", L"Image48", L"Image32"}) {
+  // Prefer small native account pictures (96/64/48 px) instead of decoding a 1080x1080 (4.6 MB) image for a 36 px circle.
+  for (auto val : {L"Image96", L"Image64", L"Image48", L"Image192", L"Image208", L"Image240", L"Image448", L"Image1080", L"Image32"}) {
     wchar_t path[MAX_PATH];
     DWORD size = sizeof path;
     if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), val, RRF_RT_REG_SZ, nullptr, path, &size) == ERROR_SUCCESS)
-      if (auto bmp = LoadImageFile(path)) return bmp;
+      if (auto bmp = LoadImageThumb(path, 96)) return bmp;
   }
   return nullptr;
 }

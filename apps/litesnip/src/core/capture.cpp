@@ -1,6 +1,7 @@
 #include "core/capture.h"
+#include <emmintrin.h>
 #include <shellscalingapi.h>
-#include "common/protocol.h"
+#include "protocol.h"
 #include "core/hdr.h"
 
 bool ImageAlloc(Image* img, int w, int h)
@@ -52,22 +53,20 @@ struct EnumCtx {
     MonitorFrame* out;
     int max;
     int count;
+    DISPLAYCONFIG_PATH_INFO paths[kMaxMonitors];
+    UINT32 pathCount;
 };
 
 // How bright SDR white is on a monitor that shows HDR now (1 = 80 nits), 0 for every other monitor.
-static float HdrWhite(const wchar_t* device)
+static float HdrWhite(const EnumCtx* c, const wchar_t* device)
 {
-    static DISPLAYCONFIG_PATH_INFO paths[kMaxMonitors];
-    static DISPLAYCONFIG_MODE_INFO modes[kMaxMonitors * 4];
-    UINT32 np = ARRAYSIZE(paths), nm = ARRAYSIZE(modes);
-    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths, &nm, modes, nullptr) != ERROR_SUCCESS) return 0;
-    for (UINT32 i = 0; i < np; i++) {
+    for (UINT32 i = 0; i < c->pathCount; i++) {
         DISPLAYCONFIG_SOURCE_DEVICE_NAME src = {};
-        src.header = { DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(src), paths[i].sourceInfo.adapterId,
-                       paths[i].sourceInfo.id };
+        src.header = { DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(src), c->paths[i].sourceInfo.adapterId,
+                       c->paths[i].sourceInfo.id };
         if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS || lstrcmpiW(src.viewGdiDeviceName, device)) continue;
-        const LUID adapter = paths[i].targetInfo.adapterId;
-        const UINT32 id = paths[i].targetInfo.id;
+        const LUID adapter = c->paths[i].targetInfo.adapterId;
+        const UINT32 id = c->paths[i].targetInfo.id;
         DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color = {};
         color.header = { DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof(color), adapter, id };
         // Enabled with "wide color enforced" is automatic color management, which GDI reads correctly.
@@ -95,7 +94,7 @@ static BOOL CALLBACK EnumMon(HMONITOR mon, HDC, LPRECT rc, LPARAM lp)
     mi.cbSize = sizeof(mi);
     if (GetMonitorInfoW(mon, &mi)) {
         f.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
-        f.hdrWhite = HdrWhite(mi.szDevice);
+        f.hdrWhite = HdrWhite(c, mi.szDevice);
     }
     return TRUE;
 }
@@ -131,7 +130,7 @@ static void SortMonitors(MonitorFrame* f, int n)
         }
 }
 
-static bool Grab(MonitorFrame* f, bool includeCursor)
+static bool Grab(MonitorFrame* f, bool includeCursor, HDC screen, HDC mem)
 {
     int w = f->rc.right - f->rc.left, h = f->rc.bottom - f->rc.top;
     BITMAPINFO bi = {};
@@ -141,8 +140,6 @@ static bool Grab(MonitorFrame* f, bool includeCursor)
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     void* bits = nullptr;
-    HDC screen = GetDC(nullptr);
-    HDC mem = CreateCompatibleDC(screen);
     HBITMAP dib = mem ? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
     bool ok = false;
     if (dib) {
@@ -154,8 +151,6 @@ static bool Grab(MonitorFrame* f, bool includeCursor)
         if (ok && includeCursor) DrawCursor(mem, f->rc);
         SelectObject(mem, old);
     }
-    if (mem) DeleteDC(mem);
-    ReleaseDC(nullptr, screen);
     if (!ok) {
         if (dib) DeleteObject(dib);
         return false;
@@ -179,18 +174,25 @@ static DWORD WINAPI GrabThread(void*)
 {
     const Capture& c = g_capture;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    Grab(&c.frames[c.first], c.includeCursor);
+    HDC screen = GetDC(nullptr);
+    HDC mem = screen ? CreateCompatibleDC(screen) : nullptr;
+    Grab(&c.frames[c.first], c.includeCursor, screen, mem);
     GdiFlush();
     SetEvent(c.firstDone);
     for (int i = 0; i < c.count; i++)
-        if (i != c.first) Grab(&c.frames[i], c.includeCursor);
+        if (i != c.first) Grab(&c.frames[i], c.includeCursor, screen, mem);
     GdiFlush();
+    if (mem) DeleteDC(mem);
+    if (screen) ReleaseDC(nullptr, screen);
     return 0;
 }
 
 int CaptureStart(MonitorFrame* frames, int max, bool includeCursor, int* first)
 {
-    EnumCtx ctx = { frames, max, 0 };
+    EnumCtx ctx = { frames, max, 0, {}, 0 };
+    DISPLAYCONFIG_MODE_INFO modes[kMaxMonitors * 4];
+    UINT32 np = ARRAYSIZE(ctx.paths), nm = ARRAYSIZE(modes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, ctx.paths, &nm, modes, nullptr) == ERROR_SUCCESS) ctx.pathCount = np;
     EnumDisplayMonitors(nullptr, nullptr, EnumMon, (LPARAM)&ctx);
     SortMonitors(frames, ctx.count);
     *first = 0;
@@ -228,10 +230,14 @@ bool FramesCrop(const MonitorFrame* frames, int count, RECT r, Image* out)
         if (!f.img.px || !IntersectRect(&part, &r, &f.rc)) continue;
         int w = part.right - part.left;
         covered += (size_t)w * (part.bottom - part.top);
+        const __m128i opaque = _mm_set1_epi32((int)0xFF000000u);
         for (int y = part.top; y < part.bottom; y++) {
             const DWORD* src = f.img.px + (size_t)(y - f.rc.top) * f.img.w + (part.left - f.rc.left);
             DWORD* dst = out->px + (size_t)(y - r.top) * out->w + (part.left - r.left);
-            for (int x = 0; x < w; x++) dst[x] = src[x] | 0xFF000000u;
+            int x = 0;
+            for (; x + 4 <= w; x += 4)
+                _mm_storeu_si128((__m128i*)(dst + x), _mm_or_si128(_mm_loadu_si128((const __m128i*)(src + x)), opaque));
+            for (; x < w; x++) dst[x] = src[x] | 0xFF000000u;
         }
     }
     if (covered < n)

@@ -25,6 +25,7 @@ bool ClipboardOpen(HWND owner);   // tries for half a second when another progra
 enum ClipResult { CLIP_OK, CLIP_BUSY, CLIP_FAILED };
 ClipResult ClipboardPutImage(HWND owner, const Image* img, int formats);
 bool ClipboardGivePng(const EncodedImage* png);   // the clipboard must be open. It gets a copy
+bool ClipboardMovePng(EncodedImage* png);         // transfers png->mem ownership directly to the clipboard
 
 struct NameTokens;
 

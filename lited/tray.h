@@ -13,6 +13,8 @@ enum TrayCommand {
 
 // Shows the icon, or updates it: for the taskbar's mode and size, and with a new tooltip when tip is not null.
 void TraySet(HWND hwnd, const wchar_t* tip = nullptr);
+// Updates only the tooltip text without reloading appearance settings or icon resources.
+void TraySetTip(HWND hwnd, const wchar_t* tip);
 void TrayRemove(HWND hwnd);
 
 // Windows shows it as a notification; a click on it comes back as NIN_BALLOONUSERCLICK.

@@ -49,9 +49,9 @@ struct __declspec(uuid("735941a2-3ee3-495a-8da9-972627003075")) IXamlDiagnostics
     virtual HRESULT STDMETHODCALLTYPE TryGetDispatcherQueueForObject(InstanceHandle handle, ::IInspectable** queue) = 0;
 };
 
-// A property of Windows' that we changed.
+// A property of Windows' that we changed (weak ref so closed buttons/flyouts are never pinned in RAM).
 struct Written {
-    DependencyObject object;
+    winrt::weak_ref<DependencyObject> object;
     DependencyProperty property;
     Value before, ours;              // before: DependencyProperty.UnsetValue when it had no value of its own
     unsigned pass;
@@ -99,7 +99,7 @@ static HANDLE g_attaching, g_sited;  // the attach thread, and the event SetSite
 static volatile LONG g_inside, g_unloading;   // g_inside: threads inside OnVisualTreeChange
 
 enum { MSG_CHANGED = WM_APP + 10, MSG_PLATES, MSG_PROBE, MSG_STOP, MSG_LEAVE };   // WM_APP + 1 and 2 are the exe's
-enum { TIMER_RELEASE = 1, TIMER_RELOAD, TIMER_RETRY, TIMER_PROBE, TIMER_PROBE_END };
+enum { TIMER_RELEASE = 1, TIMER_RELOAD, TIMER_RETRY, TIMER_PROBE, TIMER_PROBE_END, TIMER_APPLY, TIMER_PLATES };
 
 #define LOG(...) LogLine(LOG_FILE, __VA_ARGS__)
 
@@ -151,10 +151,12 @@ static void RestoreOthers()
         if (it->second.pass == g->pass) { ++it; continue; }
         const Written w = it->second;
         it = g->written.erase(it);
+        const DependencyObject obj = w.object.get();
+        if (!obj) continue;
         try {
-            if (!Same(w.object.ReadLocalValue(w.property), w.ours)) continue;   // Windows wrote its own value since
-            if (w.before == DependencyProperty::UnsetValue()) w.object.ClearValue(w.property);
-            else w.object.SetValue(w.property, w.before);
+            if (!Same(obj.ReadLocalValue(w.property), w.ours)) continue;   // Windows wrote its own value since
+            if (w.before == DependencyProperty::UnsetValue()) obj.ClearValue(w.property);
+            else obj.SetValue(w.property, w.before);
         } catch (const winrt::hresult_error& e) {
             LOG(L"could not restore a property: 0x%08X", (unsigned)e.code());
         }
@@ -386,7 +388,8 @@ static void Walk(const DependencyObject& o, Bar* b, Where where)
 static void OnLayout(const Bar& b)
 {
     if (g_platesPosted || g_stopped || !WantsIslands(b) || GetTickCount64() < b.quietUntil) return;
-    if (!SameSpans(MeasureIslands(b), b.spans)) PostOnce(g_platesPosted, MSG_PLATES);
+    g_platesPosted = true;
+    SetTimer(g_window, TIMER_PLATES, 16, nullptr);   // coalesce layout bursts to ~60 Hz
 }
 
 static bool StyleBar(Bar& b, std::vector<DependencyObject>& roots)
@@ -519,9 +522,10 @@ static void Apply()
 
     if ((g_set.timeOnly || g_set.semibold) && !g->clock) g->partial = true;
     const std::vector<HWND> taskbars = Taskbars();
+    const bool needsClear = g_set.material == MATERIAL_CLEAR || g_set.shape != SHAPE_WINDOWS;
     for (HWND w : taskbars) {
         DWORD_PTR data;
-        if (!g_set.OwnBar()) RemoveWindowSubclass(w, SurfaceProc, 1);
+        if (!needsClear) RemoveWindowSubclass(w, SurfaceProc, 1);
         else if (!GetWindowSubclass(w, SurfaceProc, 1, &data) && SetWindowSubclass(w, SurfaceProc, 1, 0)) ClearSurface(w);
     }
     if (styled && !g_off) SetState(g->partial ? LITEBAR_STATE_PARTIAL : LITEBAR_STATE_APPLIED);
@@ -801,7 +805,10 @@ static HRESULT Attach()
     if (WaitForSingleObject(g_sited, 5000) != WAIT_OBJECT_0 || !g->diag) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 
     const auto service = g->diag.try_as<IVisualTreeService3>();
-    if (!service) return E_NOINTERFACE;
+    if (!service || !g->hooks) {
+        if (!g->hooks) LOG(L"IXamlDiagnosticsTestHooks unavailable: refusing to attach to prevent Explorer XAML memory leaks");
+        return E_NOINTERFACE;
+    }
     void **open = ImportSlot(xaml, "RegOpenKeyExW"), **query = ImportSlot(xaml, "RegQueryValueExW");
     g_answering = GetCurrentThreadId();
     void *const realOpen = Swap(open, (void*)AnswerOpenKey), *const realQuery = Swap(query, (void*)AnswerQueryValue);
@@ -888,6 +895,11 @@ static LRESULT Handle(HWND w, UINT m, WPARAM wp)
         KillTimer(w, wp);
         if (wp == TIMER_RELOAD && live) Reload();
         if (wp == TIMER_RETRY && live) Apply();
+        if (wp == TIMER_APPLY && live) Apply();
+        if (wp == TIMER_PLATES) {
+            g_platesPosted = false;
+            if (live) for (auto& b : g->bars) PlacePlates(*b);
+        }
         if (wp == TIMER_PROBE) Probe(), SetTimer(w, TIMER_PROBE_END, 10000, nullptr);
         if (wp == TIMER_PROBE_END) {
             PROBE(L"\r\nLayoutUpdated in 10 seconds: %d on %zu taskbars", g_layouts, g->bars.size());
@@ -905,7 +917,7 @@ static LRESULT Handle(HWND w, UINT m, WPARAM wp)
             if (const HANDLE t = CreateThread(nullptr, 0, UnloadThread, nullptr, 0, nullptr)) CloseHandle(t);
         return 0;
     case MSG_CHANGED:
-        if (live) Apply();
+        if (live) SetTimer(w, TIMER_APPLY, 16, nullptr);   // coalesce rapid visual tree bursts
         return 0;
     case MSG_PLATES:
         g_platesPosted = false;

@@ -50,7 +50,7 @@ const int kSceneRows = 32;
 
 RECT LayerFull(const RECT& box, UINT dpi);       // box plus the room of its shadow
 // Gives l its place and its empty background: acrylic over what the scene shows there, or the solid color.
-bool LayerPlate(Layer* l, const RECT& box, const RECT& monitor, UINT dpi, bool acrylic, SceneFn scene);
+bool LayerPlate(Layer* l, const RECT& box, const RECT& monitor, UINT dpi, bool acrylic, bool lite, SceneFn scene);
 // Starts the panel's content: c draws on an opaque copy of the plate. LayerEnd then cuts the corners and adds the
 // outline and the shadow. depth: 16 for panels, 8 for tooltips and labels.
 bool LayerBegin(Layer* l, Canvas* c);

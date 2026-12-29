@@ -27,7 +27,7 @@ static const wchar_t kDll[] = L"TaskbarLiteTap.dll";
 static void Notify(const wchar_t* text)
 {
     LOG(L"told the user: %s", text);
-    LiteSnipNotify n = { LITESNIP_NOTIFY_WARNING };
+    LiteSnipNotify n = { LITESNIP_NOTIFY_WITH_PAGE(LITESNIP_NOTIFY_WARNING, LITE_PAGE_TASKBAR) };
     lstrcpynW(n.text, text, _countof(n.text));
     COPYDATASTRUCT cd = { LITESNIP_CMD_INTERNAL_NOTIFY, sizeof n, &n };
     DWORD_PTR r;

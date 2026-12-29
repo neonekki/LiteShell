@@ -1,6 +1,7 @@
 #include "core/hdr.h"
 #include <d3d11.h>
 #include <dxgi1_6.h>
+#include <emmintrin.h>
 #include <math.h>
 #include <string.h>
 
@@ -9,50 +10,89 @@ template <class T> static void Release(T*& p)
     if (p) { p->Release(); p = nullptr; }
 }
 
-static inline float Half(WORD h)   // negative values are outside sRGB: 0
+static float g_halfLut[32768];
+static bool g_halfLutReady;
+
+static void EnsureHalfLut()
 {
-    if (h & 0x8000) return 0.0f;
-    UINT32 u = (UINT32)h << 13;
-    float f;
-    memcpy(&f, &u, 4);
-    return f * 0x1p112f;
+    if (g_halfLutReady) return;
+    for (int i = 0; i < 32768; i++) {
+        UINT32 u = (UINT32)i << 13;
+        float f;
+        memcpy(&f, &u, 4);
+        g_halfLut[i] = f * 0x1p112f;
+    }
+    g_halfLutReady = true;
 }
 
-void HdrToSdr(const WORD* rgba, SIZE_T n, float white, DWORD* out)
+static inline float Half(WORD h)   // negative values are outside sRGB: 0
 {
-    const float scale = 1.0f / white, limit = 125.0f;   // 10,000 nits, the most HDR10 can say
-    SIZE_T brighter = 0;
-    float peak = 1.0f;
-    for (SIZE_T i = 0; i < n; i++) {
-        const float r = Half(rgba[4 * i]), g = Half(rgba[4 * i + 1]), b = Half(rgba[4 * i + 2]);
-        const float m = fminf(fmaxf(r, fmaxf(g, b)), limit) * scale;
-        brighter += m > 1.05f;
-        if (m > peak) peak = m;
-    }
-    // Compressed: a curve from the knee to the peak that starts with slope 1, so there is no visible step.
-    const bool compress = brighter * 50 > n;
-    const float knee = compress ? 0.75f : 1.0f;
-    const float s = compress ? 1.0f / ((peak - knee) / (1.0f - knee) - 1.0f) : 0.0f;
+    return (h & 0x8000) ? 0.0f : g_halfLut[h];
+}
 
+static inline float FastSqrt(float v)
+{
+    return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(v)));
+}
+
+static const BYTE* SrgbLut()
+{
     static BYTE srgb[4096];   // indexed by the square root of the linear value, which spreads the dark end
     if (!srgb[4095])
         for (int i = 0; i < 4096; i++) {
             const float q = i / 4095.0f, v = q * q;
             srgb[i] = (BYTE)((v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - 0.055f) * 255.0f + 0.5f);
         }
-    for (SIZE_T i = 0; i < n; i++) {
-        float c[3];
-        for (int k = 0; k < 3; k++) c[k] = fminf(Half(rgba[4 * i + k]), limit) * scale;
-        const float m = fmaxf(c[0], fmaxf(c[1], c[2]));
-        if (m > knee) {
-            const float t = compress ? (m - knee) / (peak - knee) : 0.0f;
-            const float k = (knee + (1.0f - knee) * t * (1.0f + s) / (t + s + 1e-9f)) / m;
-            for (float& v : c) v *= k;
+    return srgb;
+}
+
+static void HdrRowsToSdr(const BYTE* src, UINT pitch, int w, int h, float white, DWORD* out)
+{
+    EnsureHalfLut();
+    const BYTE* srgb = SrgbLut();
+    const float scale = 1.0f / white, limit = 125.0f;   // 10,000 nits, the most HDR10 can say
+    const SIZE_T n = (SIZE_T)w * h;
+    SIZE_T brighter = 0;
+    float peak = 1.0f;
+    for (int y = 0; y < h; y++) {
+        const WORD* row = (const WORD*)(src + (SIZE_T)y * pitch);
+        for (int x = 0; x < w; x++) {
+            const float r = Half(row[4 * x]), g = Half(row[4 * x + 1]), b = Half(row[4 * x + 2]);
+            const float m = fminf(fmaxf(r, fmaxf(g, b)), limit) * scale;
+            brighter += m > 1.05f;
+            if (m > peak) peak = m;
         }
-        DWORD px = 0;
-        for (float v : c) px = px << 8 | srgb[(int)(sqrtf(fminf(v, 1.0f)) * 4095.0f + 0.5f)];
-        out[i] = px;
     }
+    // Compressed: a curve from the knee to the peak that starts with slope 1, so there is no visible step.
+    const bool compress = brighter * 50 > n;
+    const float knee = compress ? 0.75f : 1.0f;
+    const float s = compress ? 1.0f / ((peak - knee) / (1.0f - knee) - 1.0f) : 0.0f;
+    const float invSpan = compress ? 1.0f / (peak - knee) : 0.0f;
+
+    for (int y = 0; y < h; y++) {
+        const WORD* row = (const WORD*)(src + (SIZE_T)y * pitch);
+        DWORD* dst = out + (SIZE_T)y * w;
+        for (int x = 0; x < w; x++) {
+            float r = fminf(Half(row[4 * x]), limit) * scale;
+            float g = fminf(Half(row[4 * x + 1]), limit) * scale;
+            float b = fminf(Half(row[4 * x + 2]), limit) * scale;
+            const float m = fmaxf(r, fmaxf(g, b));
+            if (m > knee) {
+                const float t = compress ? (m - knee) * invSpan : 0.0f;
+                const float k = (knee + (1.0f - knee) * t * (1.0f + s) / (t + s + 1e-9f)) / m;
+                r *= k; g *= k; b *= k;
+            }
+            const DWORD pr = srgb[(int)(FastSqrt(r < 1.0f ? r : 1.0f) * 4095.0f + 0.5f)];
+            const DWORD pg = srgb[(int)(FastSqrt(g < 1.0f ? g : 1.0f) * 4095.0f + 0.5f)];
+            const DWORD pb = srgb[(int)(FastSqrt(b < 1.0f ? b : 1.0f) * 4095.0f + 0.5f)];
+            dst[x] = (pr << 16) | (pg << 8) | pb;
+        }
+    }
+}
+
+void HdrToSdr(const WORD* rgba, SIZE_T n, float white, DWORD* out)
+{
+    HdrRowsToSdr((const BYTE*)rgba, (UINT)(n * 8), (int)n, 1, white, out);
 }
 
 // The output that shows mon, and a device on its adapter.
@@ -78,17 +118,20 @@ static bool OpenOutput(HMONITOR mon, ID3D11Device** dev, ID3D11DeviceContext** c
 }
 
 // Copies the unrotated picture src (sw * sh, pitch in bytes) into out the way the monitor shows it.
+// Zero-copy fast path for unrotated monitors (saves 66 MB at 4K).
 static bool ToSdr(const BYTE* src, UINT pitch, int sw, int sh, DXGI_MODE_ROTATION rot, float white, DWORD* out, int w)
 {
+    if (rot == DXGI_MODE_ROTATION_IDENTITY || rot == DXGI_MODE_ROTATION_UNSPECIFIED) {
+        HdrRowsToSdr(src, pitch, sw, sh, white, out);
+        return true;
+    }
     const SIZE_T n = (SIZE_T)sw * sh;
     WORD* flat = (WORD*)VirtualAlloc(nullptr, n * 8, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!flat) return false;
     for (int y = 0; y < sh; y++)
         for (int x = 0; x < sw; x++) {
-            const int dx = rot == DXGI_MODE_ROTATION_ROTATE90 ? sh - 1 - y : rot == DXGI_MODE_ROTATION_ROTATE180 ? sw - 1 - x
-                         : rot == DXGI_MODE_ROTATION_ROTATE270 ? y : x;
-            const int dy = rot == DXGI_MODE_ROTATION_ROTATE90 ? x : rot == DXGI_MODE_ROTATION_ROTATE180 ? sh - 1 - y
-                         : rot == DXGI_MODE_ROTATION_ROTATE270 ? sw - 1 - x : y;
+            const int dx = rot == DXGI_MODE_ROTATION_ROTATE90 ? sh - 1 - y : rot == DXGI_MODE_ROTATION_ROTATE180 ? sw - 1 - x : y;
+            const int dy = rot == DXGI_MODE_ROTATION_ROTATE90 ? x : rot == DXGI_MODE_ROTATION_ROTATE180 ? sh - 1 - y : sw - 1 - x;
             memcpy(flat + ((SIZE_T)dy * w + dx) * 4, src + (SIZE_T)y * pitch + (SIZE_T)x * 8, 8);
         }
     HdrToSdr(flat, n, white, out);

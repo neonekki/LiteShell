@@ -38,7 +38,8 @@ Start-Part LiteStart $start @(
     "mkdir `"$tests\hook`""
     "`"$tests\hook_test.exe`" `"$tests\hook`""
 )
-Start-Part LiteSnip "$root\apps\litesnip" 'call .\build.cmd'   # Lited too, and the unit tests
+Start-Part Lited "$root\lited" 'call .\build.cmd'
+Start-Part LiteSnip "$root\apps\litesnip" 'call .\build.cmd'
 Start-Part LiteBar "$root\apps\litebar" @(
     'call .\build.bat'
     "$cl /utf-8 /std:c++17 /Fo`"$tests\\`" /Fe`"$tests\settings_test.exe`" tests\settings_test.cpp `"$ini`" user32.lib advapi32.lib"
@@ -66,10 +67,11 @@ if ($failed) { Write-Host "Failed: $($failed -join ', ')"; exit 1 }
 # Laid out like the install. Every process is <folder>\LiteShell.exe so Task Manager shows one LiteShell group;
 # each keeps its own description (LiteStart, LiteSnip...) for its row.
 $dist = "$out\LiteShell"
+$lited = "$root\lited\out"
 $snip = "$root\apps\litesnip\out"
 $bar = "$root\apps\litebar"
 New-Item -ItemType Directory "$dist\LiteStart", "$dist\LiteSnip", "$dist\LiteBar" | Out-Null
-Copy-Item "$snip\Lited.exe" "$dist\LiteShell.exe"
+Copy-Item "$lited\Lited.exe" "$dist\LiteShell.exe"
 Copy-Item "$snip\LiteSnip.exe" "$dist\LiteSnip\LiteShell.exe"
 Copy-Item "$startBin\LiteStart.exe" "$dist\LiteStart\LiteShell.exe"
 Copy-Item "$startBin\LiteHook.dll" "$dist\LiteStart"
@@ -78,7 +80,7 @@ Copy-Item "$bar\TaskbarLiteTap.dll" "$dist\LiteBar"
 & "$root\hub\stage.ps1" -Dest "$dist\Hub"
 
 # For crash dumps of exactly these files. Never shipped.
-Copy-Item "$startBin\LiteStart.pdb", "$startBin\LiteHook.pdb", "$snip\LiteSnip.pdb", "$snip\Lited.pdb", "$bar\TaskbarLite.pdb",
+Copy-Item "$startBin\LiteStart.pdb", "$startBin\LiteHook.pdb", "$snip\LiteSnip.pdb", "$lited\Lited.pdb", "$bar\TaskbarLite.pdb",
     "$bar\TaskbarLiteTap.pdb", "$root\installer\build\LiteShellSetupHelper.pdb", "$root\hub\x64\Release\LiteShell.pdb" "$out\symbols"
 
 & "$root\installer\build.ps1" -Dist $dist

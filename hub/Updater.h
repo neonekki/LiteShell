@@ -10,7 +10,8 @@
 struct Update { std::wstring version, notes, setupUrl, sumsUrl; uint64_t size = 0; };
 
 // The newest release above this build, or an empty version when there is none. Throws hresult_error when GitHub cannot be reached.
-winrt::Windows::Foundation::IAsyncAction FindUpdate(std::shared_ptr<Update> result);
+// Optional `etag` enables conditional GET (If-None-Match / 304 Not Modified).
+winrt::Windows::Foundation::IAsyncAction FindUpdate(std::shared_ptr<Update> result, std::shared_ptr<std::wstring> etag = nullptr);
 
 // Downloads, checks and starts setup, which closes the Hub and opens it again. `progress` gets 0 to 1 on the calling
 // thread. Canceling the action stops the download.

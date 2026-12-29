@@ -340,7 +340,8 @@ void TurnPage();                         // after a change of the query or the v
 void Show(HMONITOR mon = nullptr);       // null: the cursor's
 void Hide();
 void Reset();                            // an empty search box, the first page
-void ScheduleTrim();                     // trims cold working-set pages 1 s after hidden work settles
+void ScheduleTrim();                     // trims cold working-set pages once hidden work settles
+void SetIdleEco(bool idle);              // EcoQoS ON while hidden (E-cores), OFF while shown (instant open)
 LRESULT CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 void LogError(wchar_t const* where);     // in a catch block: the exception goes to the log
@@ -379,6 +380,8 @@ struct State {
   int iconPx = 48;
   bool dirty = true;      // the look, the scale or the settings changed: build again
   bool outdated = false;  // only the lists changed
+  bool lookDirty = false; // WM_SETTINGCHANGE arrived while hidden; reload on next Show()
+  bool cmdsDirty = false; // Environment changed while hidden; reload PATH commands on next Show()
   bool shown = false, closing = false;
   bool left = false;      // left-aligned taskbar
 

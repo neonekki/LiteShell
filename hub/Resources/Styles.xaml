@@ -103,4 +103,16 @@
         <Setter Property="Opacity" Value="0.25" />
         <Setter Property="IsHitTestVisible" Value="False" />
     </Style>
+    <!-- Clickable area inside the live desktop preview (avoids runtime XamlReader::Load). -->
+    <Style x:Key="PreviewAreaButton" TargetType="Button">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Grid Background="Transparent">
+                        <ContentPresenter Content="{TemplateBinding Content}" />
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
 </ResourceDictionary>

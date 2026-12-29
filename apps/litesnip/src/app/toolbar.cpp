@@ -50,11 +50,27 @@ static void ReadFonts()
     g_nameCount = n;
 }
 
+struct ShadeCache {
+    DWORD* px;
+    int w, h;
+    float key;   // hue for spectrum, 0 for hue bar / wheel
+};
+static ShadeCache g_specCache, g_hueCache, g_wheelCache;
+
+static void FreeShadeCache(ShadeCache& c)
+{
+    if (c.px) HeapFree(GetProcessHeap(), 0, c.px);
+    ZeroMemory(&c, sizeof(c));
+}
+
 void ToolbarFree()
 {
     if (g_names) HeapFree(GetProcessHeap(), 0, g_names);
     g_names = nullptr;
     g_nameCount = 0;
+    FreeShadeCache(g_specCache);
+    FreeShadeCache(g_hueCache);
+    FreeShadeCache(g_wheelCache);
 }
 
 static const int kSizes[] = { 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 96, 128, 200 };
@@ -485,25 +501,34 @@ static void Glyph(const Panel* p, Canvas* c, const RECT& r, wchar_t glyph, float
     UiText(c, s, r, size, UI_ICON, p->dpi, argb, UI_CENTER);
 }
 
-// The short accent bar that marks the chosen item, centered on x.
-static void Pill(const Panel* p, Canvas* c, float x, int bottom)
+static bool Lite(const Settings& s) { return s.style == STYLE_LITE; }
+
+// The accent mark for the chosen item, centered on x: a 4 px dot in Lite style, or a 16x3 px pill in Windows 11.
+static void Pill(const Panel* p, Canvas* c, float x, int bottom, bool lite)
 {
     if (g_look.highContrast) return;   // the whole tile has the accent color there
+    if (lite) {
+        const float r = (float)S(p, 2);
+        CanvasDisc(c, x, bottom - r, r);
+        CanvasFill(c, g_look.accent);
+        return;
+    }
     const float w = (float)S(p, 16), h = (float)S(p, 3);
     CanvasRoundRect(c, x - w / 2, bottom - h, x + w / 2, (float)bottom, h / 2);
     CanvasFill(c, g_look.accent);
 }
 
-// A control's frame: fill, outline, and the slightly stronger edge that WinUI gives it below (light) or above (dark).
-static void Control(const Panel* p, Canvas* c, const Item& it, const RECT& r)
+// A control's frame: clean rounded pill in Lite style, or WinUI's framed box with stronger edge in Windows 11.
+static void Control(const Panel* p, Canvas* c, const Item& it, const RECT& r, bool lite)
 {
     const LiteColors& k = g_look.c;
-    const float rad = (float)S(p, 4);
+    const float rad = (float)S(p, lite ? 8 : 4);
     const int line = S(p, 1);
     Round(c, r, rad);
-    FillArgb(c, it.down > .5f ? k.controlPressed : it.hot > .5f ? k.controlHover : k.control);
+    FillArgb(c, it.down > .5f ? k.controlPressed : it.hot > .5f ? k.controlHover : lite ? k.layer : k.control);
     Ring(c, r, rad, line);
     FillArgb(c, k.controlStroke);
+    if (lite) return;
     const int y = g_look.light ? r.bottom - line : r.top;
     CanvasRoundRect(c, r.left + rad, (float)y, r.right - rad, (float)(y + line), 0);
     FillArgb(c, k.controlEdge, .6f);
@@ -532,19 +557,27 @@ static void DrawInk(const Panel* p, Canvas* c, const Item& it, const UiState& st
     CanvasFill(c, st.color);
 }
 
-// Fills the coverage on c with a color per pixel of r.
-template <class F> static void Shade(Canvas* c, const RECT& r, F rgb)
+// Fills the coverage on c with a color per pixel of r, caching the generated bitmap across hover/slider paints.
+template <class F> static void ShadeCached(ShadeCache& cache, float key, Canvas* c, const RECT& r, F rgb)
 {
     const int w = r.right - r.left, h = r.bottom - r.top;
-    DWORD* px = (DWORD*)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)w * h * sizeof(DWORD));
-    if (!px) {
-        CanvasFill(c, 0x808080);
-        return;
+    if (!cache.px || cache.w != w || cache.h != h || cache.key != key) {
+        if (!cache.px || cache.w * cache.h < w * h) {
+            if (cache.px) HeapFree(GetProcessHeap(), 0, cache.px);
+            cache.px = (DWORD*)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)w * h * sizeof(DWORD));
+        }
+        if (!cache.px) {
+            cache.w = cache.h = 0;
+            CanvasFill(c, 0x808080);
+            return;
+        }
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) cache.px[(SIZE_T)y * w + x] = rgb(x, y);
+        cache.w = w;
+        cache.h = h;
+        cache.key = key;
     }
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++) px[(SIZE_T)y * w + x] = rgb(x, y);
-    CanvasFillImage(c, px, r);
-    HeapFree(GetProcessHeap(), 0, px);
+    CanvasFillImage(c, cache.px, r);
 }
 
 static void DrawSpectrum(const Panel* p, Canvas* c, const Item& it, const Flyout& f, DWORD custom)
@@ -554,7 +587,7 @@ static void DrawSpectrum(const Panel* p, Canvas* c, const Item& it, const Flyout
     const DWORD pure = HsvToRgb(f.hue, 1, 1);
     const float hr = (float)((pure >> 16) & 255), hg = (float)((pure >> 8) & 255), hb = (float)(pure & 255);
     Round(c, r, (float)S(p, 4));
-    Shade(c, r, [&](int x, int y) {
+    ShadeCached(g_specCache, f.hue, c, r, [&](int x, int y) {
         const float s = x / w, v = 1 - y / h;
         auto ch = [&](float k) { return (DWORD)(v * (255 + (k - 255) * s) + .5f); };
         return ch(hr) << 16 | ch(hg) << 8 | ch(hb);
@@ -595,7 +628,7 @@ static void DrawSlider(const Panel* p, Canvas* c, const Item& it, const UiState&
         const float cy = (r.top + r.bottom) * .5f, half = S(p, 12) * .5f;
         const RECT bar = { r.left, (LONG)(cy - half), r.right, (LONG)(cy + half) };
         Round(c, bar, half);
-        Shade(c, bar, [&](int x, int) { return HsvToRgb(359.9f * Unit(r.left + x + .5f, x0, x1), 1, 1); });
+        ShadeCached(g_hueCache, (float)p->dpi, c, bar, [&](int x, int) { return HsvToRgb(359.9f * Unit(r.left + x + .5f, x0, x1), 1, 1); });
         Knob(p, c, it, x0 + (x1 - x0) * f.hue / 360.f, cy, HsvToRgb(f.hue, 1, 1));
         return;
     }
@@ -625,7 +658,7 @@ static void DrawColor(const Panel* p, Canvas* c, const Item& it, const UiState& 
     if (i == s.paletteCount) {   // the custom color sits in a ring of all hues
         const RECT box = { (LONG)(cx - rad), (LONG)(cy - rad), (LONG)(cx + rad), (LONG)(cy + rad) };
         CanvasDisc(c, cx, cy, in);
-        Shade(c, box, [&](int x, int y) {
+        ShadeCached(g_wheelCache, (float)p->dpi, c, box, [&](int x, int y) {
             return HsvToRgb(atan2f(box.top + y + .5f - cy, box.left + x + .5f - cx) * 57.29578f + 180.f, .85f, 1);
         });
         CanvasDisc(c, cx, cy, in * .55f);
@@ -645,7 +678,8 @@ static void DrawColor(const Panel* p, Canvas* c, const Item& it, const UiState& 
 static void DrawItem(const Panel* p, Canvas* c, const Item& it, const UiState& st, const Settings& s, const Flyout* f)
 {
     const LiteColors& k = g_look.c;
-    const float rad = (float)S(p, 4);
+    const bool lite = Lite(s);
+    const float rad = (float)S(p, lite ? (f ? 8 : 10) : 4);
     const int two = S(p, 2);
     RECT r = it.r;
     unsigned ink = Ink(it);
@@ -653,16 +687,16 @@ static void DrawItem(const Panel* p, Canvas* c, const Item& it, const UiState& s
     case LOOK_LINE:
         if (r.right - r.left > r.bottom - r.top) {   // between menu rows
             const int y = (r.top + r.bottom) / 2;
-            CanvasRoundRect(c, (float)p->box.left + S(p, 1), (float)y, (float)p->box.right - S(p, 1), (float)y + S(p, 1), 0);
+            CanvasRoundRect(c, (float)p->box.left + S(p, lite ? 10 : 1), (float)y, (float)p->box.right - S(p, lite ? 10 : 1), (float)y + S(p, 1), 0);
         } else {
-            const int x = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2, half = S(p, 12);
+            const int x = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2, half = S(p, lite ? 9 : 12);
             CanvasRoundRect(c, (float)x, (float)cy - half, (float)x + S(p, 1), (float)cy + half, 0);
         }
         FillArgb(c, k.divider);
         break;
     case LOOK_BUTTON:
         Tile(c, it, Inset(r, two, two), rad);
-        if (it.on && p->items[0].id != UI_REGION) Pill(p, c, (r.left + r.right) * .5f, r.bottom - S(p, 4));
+        if (it.on && p->items[0].id != UI_REGION) Pill(p, c, (r.left + r.right) * .5f, r.bottom - S(p, 4), lite);
         if (it.opens && r.right - r.left > r.bottom - r.top) {
             RECT a = { r.right - S(p, 22), r.top + S(p, 1), r.right - S(p, 6), r.bottom + S(p, 1) };
             Glyph(p, c, a, kDown, 8, it.off ? ink : k.text2);
@@ -685,7 +719,7 @@ static void DrawItem(const Panel* p, Canvas* c, const Item& it, const UiState& s
     }
     case LOOK_ACCENT: {
         const RECT b = Inset(r, 0, S(p, 4));
-        Round(c, b, rad);
+        Round(c, b, lite ? (b.bottom - b.top) * .5f : rad);
         CanvasFill(c, g_look.accent, (int)(255 * (1 - .1f * it.hot - .1f * it.down)));
         ink = 0xFF000000 | g_look.onAccent;
         RECT g = { r.left + S(p, 12), r.top, r.left + S(p, 28), r.bottom };
@@ -697,7 +731,7 @@ static void DrawItem(const Panel* p, Canvas* c, const Item& it, const UiState& s
     }
     case LOOK_COMBO: {
         const RECT b = Inset(r, 0, S(p, 4));
-        Control(p, c, it, b);
+        Control(p, c, it, b, lite);
         RECT t = { r.left + S(p, 11), r.top, r.right - S(p, 28), r.bottom }, a = { r.right - S(p, 26), r.top, r.right - S(p, 6), r.bottom };
         UiText(c, it.text, t, 14, UI_TEXT, p->dpi, ink, UI_LEFT);
         Glyph(p, c, a, it.glyph, 10, g_look.highContrast ? ink : k.text2);
@@ -725,9 +759,15 @@ static void DrawItem(const Panel* p, Canvas* c, const Item& it, const UiState& s
         Tile(c, it, b, rad);
         const bool list = it.id >= UI_ROW;
         if (it.on && !g_look.highContrast) {
-            const float cy = (r.top + r.bottom) * .5f, half = S(p, 16) * .5f;
-            CanvasRoundRect(c, (float)r.left, cy - half, (float)r.left + S(p, 3), cy + half, S(p, 3) * .5f);
-            CanvasFill(c, g_look.accent);
+            const float cy = (r.top + r.bottom) * .5f;
+            if (lite) {
+                CanvasDisc(c, (float)r.left + S(p, 5), cy, (float)S(p, 2));
+                CanvasFill(c, g_look.accent);
+            } else {
+                const float half = S(p, 16) * .5f;
+                CanvasRoundRect(c, (float)r.left, cy - half, (float)r.left + S(p, 3), cy + half, S(p, 3) * .5f);
+                CanvasFill(c, g_look.accent);
+            }
         }
         RECT t = { r.left + S(p, list ? 12 : 40), r.top, r.right - S(p, 12), r.bottom };
         if (it.glyph) {
@@ -748,30 +788,33 @@ static void DrawItem(const Panel* p, Canvas* c, const Item& it, const UiState& s
 }
 
 // Windows' focus rectangle: a 2 px line with a 1 px line inside.
-static void FocusRing(const Panel* p, Canvas* c, const Item& it)
+static void FocusRing(const Panel* p, Canvas* c, const Item& it, bool lite)
 {
     const bool slim = it.look == LOOK_ACCENT || it.look == LOOK_COMBO;
     RECT r = it.look == LOOK_ROW ? Inset(it.r, 0, S(p, 2)) : slim ? Inset(it.r, 0, S(p, 4)) : Inset(it.r, S(p, 2), S(p, 2));
     if (it.look == LOOK_COLOR || it.look == LOOK_SPECTRUM || it.look == LOOK_HUE) r = Inset(it.r, -S(p, 2), -S(p, 2));
     if (it.look == LOOK_SLIDER) r = RECT{ it.r.left - S(p, 4), it.r.top + S(p, 26), it.r.right + S(p, 4), it.r.bottom - S(p, 2) };
-    Ring(c, Inset(r, S(p, 2), S(p, 2)), (float)S(p, 3), S(p, 1));
+    const float outRad = lite && it.look == LOOK_ACCENT ? (r.bottom - r.top) * .5f : (float)S(p, lite ? 10 : 5);
+    const float inRad = outRad > S(p, 2) ? outRad - S(p, 2) : 0;
+    Ring(c, Inset(r, S(p, 2), S(p, 2)), inRad, S(p, 1));
     FillArgb(c, g_look.c.focusInner);
-    Ring(c, r, (float)S(p, 5), S(p, 2));
+    Ring(c, r, outRad, S(p, 2));
     FillArgb(c, g_look.c.focusOuter);
 }
 
 void PanelDraw(Panel* p, const UiState* st, const Settings& s, const Flyout* f, int focus, bool acrylic, const RECT& monitor,
                SceneFn scene)
 {
+    const bool lite = Lite(s);
     if (!p->stale && !p->stalePlate) return;
-    if (p->stalePlate && !LayerPlate(&p->layer, p->box, monitor, p->dpi, acrylic && st, scene)) return;
+    if (p->stalePlate && !LayerPlate(&p->layer, p->box, monitor, p->dpi, acrylic && st, lite, scene)) return;
     p->stale = p->stalePlate = false;
     Canvas c;
     if (!LayerBegin(&p->layer, &c)) return;
     if (st) {
         for (int i = 0; i < p->count; i++) DrawItem(p, &c, p->items[i], *st, s, f);
         if (p->count && p->items[0].id == UI_REGION && p->items[0].look != LOOK_ROW)
-            Pill(p, &c, p->box.left + p->pill, p->items[0].r.bottom - S(p, 4));
+            Pill(p, &c, p->box.left + p->pill, p->items[0].r.bottom - S(p, 4), lite);
         if (f) {
             const RECT t = ListThumb(f);
             if (!IsRectEmpty(&t)) {
@@ -780,13 +823,14 @@ void PanelDraw(Panel* p, const UiState* st, const Settings& s, const Flyout* f, 
             }
         }
         const Item* it = focus ? PanelFind(p, focus) : nullptr;
-        if (it) FocusRing(p, &c, *it);
+        if (it) FocusRing(p, &c, *it, lite);
     } else {
         const Item& t = p->items[0];
         UiText(&c, t.text, t.r, 12, UI_TEXT, p->dpi, g_look.c.text, t.keys[0] ? UI_LEFT : UI_CENTER);
         UiText(&c, t.keys, t.r, 12, UI_TEXT, p->dpi, g_look.c.text2, UI_RIGHT);
     }
-    LayerEnd(&p->layer, p->dpi, st ? 8 : 4, st ? 16 : 8);
+    const int radius = lite ? (!st ? 10 : f ? 14 : 16) : (st ? 8 : 4);
+    LayerEnd(&p->layer, p->dpi, radius, st ? 16 : 8);
 }
 
 // ---- finding ----

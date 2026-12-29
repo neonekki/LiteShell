@@ -55,7 +55,7 @@ Booleans accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off`. Names in
 | Key | Type | Default | Valid values | Notes |
 |---|---|---|---|---|
 | `capture` | hotkey | `Win+Shift+S` | Modifiers `Win`, `Ctrl`, `Alt`, `Shift` plus one key: `A`-`Z`, `0`-`9`, `F1`-`F24`, `PrintScreen` (`PrtSc`), `Pause`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Space` | A letter, digit or Space needs `Win`, `Ctrl` or `Alt`, so typing keeps working. `PrintScreen` alone is allowed |
-| `takeover_windows_handler` | bool | `true` | | Only for `Win+Shift+S`. `true`: Lited takes the combination before Windows sees it (ARCHITECTURE.md, Hotkey). `false`: arming it fails, because Windows owns it (error 1) |
+| `takeover_windows_handler` | bool | `true` | | `true`: Lited overrides Windows (`Win+Shift+S`) or another app if the shortcut is already taken (ARCHITECTURE.md, Hotkey). `false`: only uses `RegisterHotKey` (zero hooks; fails with error 1 if taken) |
 
 ## [capture]
 
@@ -138,5 +138,6 @@ Any other `{word}` stays in the name as typed.
 
 | Key | Type | Default | Valid values | Notes |
 |---|---|---|---|---|
+| `style` | choice | `lite` | `lite`, `win11` | Look of the bars and selection. `lite`: smoked glass, pill corners and accent dot. `win11`: Windows 11 Fluent look |
 | `bar_style` | choice | `blur` | `blur`, `solid` | Background of the bars and menus. `blur`: acrylic, made from the frozen screen under them. `solid`: a plain color. High contrast and Windows' own transparency switch turn acrylic off |
 | `toolbar_position` | choice | `auto` | `auto`, `below`, `above` | `auto`: below the selection, above if there is no room, inside for a full-screen selection. `below` and `above` go inside when their side has no room |

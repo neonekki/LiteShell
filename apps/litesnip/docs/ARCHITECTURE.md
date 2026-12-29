@@ -70,27 +70,26 @@ Runs at startup and on RELOAD.
 1. If settings.ini is missing, create it from the `settings.default.ini` embedded in the exe.
 2. Read and validate it. Invalid values fall back to defaults. Problems show one notification and set an error code.
 3. Keep the `LiteShell` Run value while any app is on, remove it when none is.
-4. Arm the hotkey if `enabled` is true, and start the waiting capture process.
+4. Arm the hotkey if `enabled` is true.
 5. Update the tray tooltip, and tell the Hub when the status changed.
 
 ### Hotkey
 
 `lited/hotkey.*` takes the cheapest way that works:
 
-1. `RegisterHotKey`. Works for every combination Windows does not own.
+1. `RegisterHotKey`. Works for every combination Windows does not own (zero hooks, zero extra threads).
 2. Win+Shift+S belongs to Explorer. While LiteStart has LiteHook.dll in there, the DLL hands the press to Lited.
-3. Without that DLL, a `WH_KEYBOARD_LL` hook on a thread of its own, which only compares and posts.
+3. Without that DLL, a fast-path `WH_KEYBOARD_LL` hook on a dedicated thread of its own, which tracks modifiers in memory so normal typing and gaming make zero syscalls, and only verifies and posts when the trigger key matches.
 
 2 and 3 need `takeover_windows_handler`. Before Win or Alt goes up after a swallowed combination, Lited injects VK 0xE8 (unassigned), tagged in `dwExtraInfo`, so Windows does not open Start or the menu bar. Explorer's `DisabledHotkeys` registry value is ignored on build 26300 (measured 2026-12-17). A normal-user hook does not see keys while an elevated window has the focus.
 
 ### Capture start
 
-Task Manager shows a process that is a few hundred ms old outside the LiteShell group, and a capture freezes the screen in that moment. So one capture process always waits (`--standby <Lited pid>`), and the hotkey wakes it.
+Lited spawns `LiteSnip\LiteShell.exe --capture` on demand when the hotkey is pressed, so no idle standby process stays in Task Manager while you are not taking a screenshot.
 
 1. If the `Local\LiteSnipCapture` mutex exists, a capture is open: ignore the press.
-2. Set the event `Local\LiteShell.CaptureGo.<Lited pid>`, which wakes one waiting process. With none waiting, start one with `--capture --t0 <QueryPerformanceCounter>`. Then call `AllowSetForegroundWindow` for it.
-3. A second later, start the next waiting process.
-4. Watch the process handle. An exit code of 0xC0000000 or more is a crash: error notification, error 9.
+2. Start `LiteSnip\LiteShell.exe --capture --t0 <QueryPerformanceCounter>` and call `AllowSetForegroundWindow` for it.
+3. Watch the process handle. When it exits, trim Lited's working set. An exit code of 0xC0000000 or more is a crash: error notification, error 9.
 
 LiteSnip.exe takes the same mutex when it starts to capture and exits at once if it is held, which covers a race between two presses.
 

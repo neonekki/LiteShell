@@ -43,7 +43,7 @@ std::wstring TextProblem(json::JsonObject const& item, std::wstring const& text)
     if (v.empty()) return fallback.empty() ? L"" : L"This cannot be empty";
     if (v.size() > 2000) return L"This is too long";
     if (v.find(L" ;") != std::wstring::npos || v.find(L"\t;") != std::wstring::npos) return L"Remove the space before ;";   // it starts a comment in the file
-    if (fallback[0] == L'#') {   // a list of colors
+    if (!fallback.empty() && fallback[0] == L'#') {   // a list of colors
         const auto colors = Split(v, L',');
         if (colors.size() > 6 || !std::all_of(colors.begin(), colors.end(), IsColor)) return L"Use 1 to 6 colors such as #FF3B30, with commas between them";
     }
@@ -98,8 +98,10 @@ void HubPage::Change(Setting& s, std::wstring const& value)
         for (auto const& f : onSetting) f();
         Say(InfoBarSeverity::Error, L"\u201C" + s.label + L"\u201D could not be saved. Check that " + SettingsFile(*s.app) + L" can be written.");
     }));
-    ApplyConditions();
-    for (auto const& f : onSetting) f();
+    if (!m_batching) {
+        ApplyConditions();
+        for (auto const& f : onSetting) f();
+    }
 }
 
 // `when` in the schema: a setting that has no effect now is disabled, and says what it needs.
@@ -209,6 +211,7 @@ fire_and_forget HubPage::ResetAll(HubApp const& app)
 {
     auto alive = shared_from_this();
     if (!co_await Ask(L"Reset these settings?", L"Every setting on this page goes back to its default.", L"Reset")) co_return;
+    m_batching = true;
     for (auto const& g : Schema(app).GetNamedArray(L"groups"))
         for (auto const& i : g.GetObject().GetNamedArray(L"items")) {
             const auto item = i.GetObject();
@@ -226,6 +229,9 @@ fire_and_forget HubPage::ResetAll(HubApp const& app)
             shown->show(fallback);
             shown->quiet = false;
         }
+    m_batching = false;
+    ApplyConditions();
+    for (auto const& f : onSetting) f();
 }
 
 // ---- the controls

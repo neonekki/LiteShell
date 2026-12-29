@@ -66,7 +66,8 @@ struct Problem {
 static std::wstring ErrorText(unsigned code)
 {
     switch (code) {
-    case LITESNIP_ERR_HOTKEY_TAKEN: return L"Windows or another app uses this shortcut. Choose another one.";
+    case LITESNIP_ERR_HOTKEY_TAKEN: return L"Windows or another app uses this shortcut. Turn on override or choose another shortcut.";
+    case LITESNIP_ERR_HOOK_FAILED: return L"The shortcut could not be overridden. Restart LiteShell or choose another shortcut.";
     case LITESNIP_ERR_SETTINGS_UNREADABLE: return L"The settings file cannot be read, so the defaults are used.";
     case LITESNIP_ERR_SETTINGS_INVALID: return L"Some values in the settings file are not valid, so their defaults are used.";
     case LITESNIP_ERR_SETTINGS_NEWER: return L"The settings come from a newer version of LiteShell. Update LiteShell to use them.";
@@ -154,7 +155,7 @@ PreviewState CurrentPreview()
     PreviewState p;
     LiteLookLoad(LITE_MODE_SYSTEM, &p.system);
     p.app = Look();
-    const Settings start(kStart), bar(kTaskbar);
+    const Settings start(kStart), bar(kTaskbar), snip(kScreenshots);
     auto value = [](Settings const& s, HubApp const& app, const wchar_t* section, const wchar_t* key) { return s.Get(SchemaItem(app, section, key)); };
     p.startLayout = value(start, kStart, L"look", L"layout");
     p.startStyle = value(start, kStart, L"look", L"style");
@@ -167,9 +168,14 @@ PreviewState CurrentPreview()
     p.barIndicator = value(bar, kTaskbar, L"apps", L"indicator");
     p.clockTimeOnly = value(bar, kTaskbar, L"clock", L"time_only") == L"true";
     p.clockSemibold = value(bar, kTaskbar, L"clock", L"semibold") == L"true";
+    p.snipStyle = value(snip, kScreenshots, L"ui", L"style");
+    p.snipMaterial = value(snip, kScreenshots, L"ui", L"bar_style");
     p.startOn = AppOn(kStart, Status());
     p.barOn = AppOn(kTaskbar, Status());
     p.snipOn = AppOn(kScreenshots, Status());
+    p.startInstalled = Installed(kStart);
+    p.barInstalled = Installed(kTaskbar);
+    p.snipInstalled = Installed(kScreenshots);
     return p;
 }
 

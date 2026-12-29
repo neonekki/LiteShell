@@ -1,4 +1,4 @@
-// LiteSnip.exe: the capture process. Lited keeps one waiting and wakes it on each hotkey press; it exits when the
+// LiteSnip.exe: the capture process. Lited spawns it on demand on each hotkey press; it exits when the
 // capture is finished or cancelled, which returns all its memory to Windows.
 //
 // Order matters for speed and for the frozen-frame feel:
@@ -9,7 +9,6 @@
 //      may start; the PNG, the file and the notification follow
 //
 // Command line:
-//   --standby <lited pid>  wait for Lited's go signal first
 //   --capture              start a capture at once
 //   --t0 <qpc>             QueryPerformanceCounter at the hotkey press, for latency logging
 //   --settings <path>      use another settings.ini (development and tests)
@@ -24,7 +23,7 @@
 #include "common/log.h"
 #include "common/notify.h"
 #include "common/paths.h"
-#include "common/protocol.h"
+#include "protocol.h"
 #include "appid.h"
 #include "common/settings.h"
 #include "core/capture.h"
@@ -142,7 +141,7 @@ static void SaveState(const AppState& old, const AppState& now)
              IniSet(&doc, L"annotation", L"text_italic", now.text.italic ? L"true" : L"false") &&
              IniSet(&doc, L"annotation", L"text_underline", now.text.underline ? L"true" : L"false");
     }
-    if (!ok || !IniSaveFile(&doc, PathStateFile())) LogError(L"could not write %s", PathStateFile());
+    if (!ok || !IniSaveFile(&doc, PathStateFile(), false)) LogError(L"could not write %s", PathStateFile());
     IniFree(&doc);
 }
 
@@ -268,19 +267,6 @@ static bool ExportNow(OverlayAction action, const OverlayResult* now, void* p)
     return s.closeAfterSave;
 }
 
-// --standby: Lited keeps one capture process waiting, so a capture is never a brand-new process.
-// Task Manager shows a process seen in its first moments as a loose "LiteShell.exe" row outside the LiteShell
-// group, and the capture freezes the screen in exactly those moments. False: Lited is gone, so exit.
-static bool WaitForGo(DWORD lited)
-{
-    wchar_t name[64];
-    wsprintfW(name, LITESNIP_STANDBY_EVENT_FMT, lited);
-    HANDLE wait[2] = { OpenEventW(SYNCHRONIZE, FALSE, name), OpenProcess(SYNCHRONIZE, FALSE, lited) };
-    if (!wait[0] || !wait[1]) return false;
-    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);   // idle at well under 1 MB
-    return WaitForMultipleObjects(2, wait, FALSE, INFINITE) == WAIT_OBJECT_0;
-}
-
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
     LiteSetAppId();   // groups this capture with Lited in Task Manager
@@ -288,18 +274,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     const wchar_t* settingsOverride = nullptr;
     long long t0 = 0;
-    DWORD lited = 0;
     for (int i = 1; argv && i + 1 < argc; i++) {
         if (!lstrcmpiW(argv[i], L"--t0")) t0 = _wtoi64(argv[++i]);
         else if (!lstrcmpiW(argv[i], L"--settings")) settingsOverride = argv[++i];
-        else if (!lstrcmpiW(argv[i], L"--standby")) lited = (DWORD)_wtoi(argv[++i]);
     }
-    if (lited && !WaitForGo(lited)) return 0;
+    if (argv) LocalFree(argv);
     const bool paths = PathsInit(settingsOverride);
     LARGE_INTEGER tMain, freq;
     QueryPerformanceCounter(&tMain);
     QueryPerformanceFrequency(&freq);
-    if (!t0) t0 = tMain.QuadPart;   // Lited logs its own time when it wakes a waiting capture
+    if (!t0) t0 = tMain.QuadPart;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
     HANDLE lock = CaptureLock();
@@ -345,7 +329,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     if (oin.textStyle.size <= 0) oin.textStyle.size = s.fontSize;
     oin.waitFirst = CaptureWaitFirst;
     oin.first = first;
-    oin.others = CaptureOthers();
+    oin.others = count > 1 ? CaptureOthers() : nullptr;
     OverlayResult res = {};
     g_overlayOpen = true;
     OverlayAction action = OverlayRun(&oin, &res);
@@ -356,10 +340,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 
     // OVERLAY_SAVE_AS only arrives here without an export callback; it then saves to the folder.
     const RECT sel = res.selection;
-    if (action == OVERLAY_CONFIRM || action == OVERLAY_COPY || action == OVERLAY_SAVE || action == OVERLAY_SAVE_AS) {
-        NameTokens tokens = { now, ModeName(res.mode), FramesBestMonitor(frames, count, sel) };
-        Image img;
-        if (MakePicture(frames, count, res, &img)) FinishStart(&img, &s, Saves(action), nullptr, tokens, Finished);
+    const int bestMon = FramesBestMonitor(frames, count, sel);
+    Image img = {};
+    bool havePicture = false;
+    if (action == OVERLAY_CONFIRM || action == OVERLAY_COPY || action == OVERLAY_SAVE || action == OVERLAY_SAVE_AS)
+        havePicture = MakePicture(frames, count, res, &img);
+    if (LogGetLevel() >= LOG_DEBUG) {
+        for (int i = 0; i < count; i++)
+            LogDebug(L"monitor %d: %d,%d %dx%d, %u dpi%s%s", i + 1, frames[i].rc.left, frames[i].rc.top, frames[i].img.w,
+                     frames[i].img.h, frames[i].dpi, frames[i].primary ? L", primary" : L"", frames[i].hdrWhite > 0 ? L", HDR" : L"");
+    }
+    // Free captured monitor frames immediately before FinishStart allocates clipboard DIB / encodes PNG (saves 33-66 MB on 4K).
+    FramesFree(frames, count);
+    if (havePicture) {
+        NameTokens tokens = { now, ModeName(res.mode), bestMon };
+        FinishStart(&img, &s, Saves(action), nullptr, tokens, Finished);
     }
     OverlayDestroy();
     CaptureUnlock(lock);   // the next capture may start
@@ -373,10 +368,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     LogDebug(L"paint: %d paints, %u us average, %u us max, %d shapes", res.paints,
              res.paints ? (unsigned)(res.paintTicks * 1000000 / freq.QuadPart / res.paints) : 0,
              (unsigned)(res.paintMaxTicks * 1000000 / freq.QuadPart), res.shapeCount);
-    for (int i = 0; i < count; i++)
-        LogDebug(L"monitor %d: %d,%d %dx%d, %u dpi%s%s", i + 1, frames[i].rc.left, frames[i].rc.top, frames[i].img.w,
-                 frames[i].img.h, frames[i].dpi, frames[i].primary ? L", primary" : L"", frames[i].hdrWhite > 0 ? L", HDR" : L"");
-    FramesFree(frames, count);
     if (action != OVERLAY_FAILED) {
         AppState next = current;
         if (s.rememberLastMode && res.mode != startMode) next.lastMode = res.mode;
@@ -385,10 +376,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         SaveState(state, next);
     }
     FinishWait();
-    PROCESS_MEMORY_COUNTERS pmc = { sizeof(pmc) };
-    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
-        LogDebug(L"exit: action %d, selection %d,%d %dx%d, peak commit %lu KB, peak working set %lu KB", (int)action, sel.left, sel.top,
-                 sel.right - sel.left, sel.bottom - sel.top, (unsigned long)(pmc.PeakPagefileUsage / 1024),
-                 (unsigned long)(pmc.PeakWorkingSetSize / 1024));
+    if (LogGetLevel() >= LOG_DEBUG) {
+        PROCESS_MEMORY_COUNTERS pmc = { sizeof(pmc) };
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+            LogDebug(L"exit: action %d, selection %d,%d %dx%d, peak commit %lu KB, peak working set %lu KB", (int)action, sel.left, sel.top,
+                     sel.right - sel.left, sel.bottom - sel.top, (unsigned long)(pmc.PeakPagefileUsage / 1024),
+                     (unsigned long)(pmc.PeakWorkingSetSize / 1024));
+    }
     return action == OVERLAY_FAILED ? 1 : 0;
 }

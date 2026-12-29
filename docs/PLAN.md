@@ -9,7 +9,7 @@ The goal of the beta: every surface passes as Microsoft's own, nothing runs whil
 | Topic | Decision |
 |---|---|
 | Names | Suite LiteShell; LiteStart, LiteSnip, LiteBar, LiteShell Hub; supervisor Lited. The Hub calls its pages by what they control: Start, Taskbar, Screenshots |
-| Processes | Lited is the resident supervisor. LiteStart is its child, and one LiteSnip capture process waits. Task Manager shows one "LiteShell (n)" group |
+| Processes | Lited is the resident supervisor. LiteStart is its child when enabled, and LiteSnip spawns on demand per capture (no idle standby process). Task Manager shows one "LiteShell (n)" group |
 | Tray | One icon, owned by Lited. Left click opens the Hub. Right click: Hub, Take screenshot, Restart, Exit. Exit leaves Windows' own Start blocked |
 | Autostart | One Run value `LiteShell`: under HKLM from setup's task, else under HKCU while an app is on |
 | Hub | WinUI 3, self-contained, runs as the normal user, exits fully when closed. It holds every setting of the suite |
@@ -45,7 +45,7 @@ The goal of the beta: every surface passes as Microsoft's own, nothing runs whil
 | Start options | Compact view stays. Menu size, row count, separate power buttons, the search bar line and Less padding are gone |
 | Start commands | End process stays. Quicklinks, scripts and aliases are gone. New: switch to an open window by typing its name |
 | Confirmations | Empty Recycle Bin and End process ask first |
-| Start memory | Graphics memory is released 30 s after the menu closes |
+| Start memory | Graphics memory is released 15 s after the menu closes; idle Start runs in EcoQoS with DWM visual root detached |
 | Taskbar | Clean materials, floating bar, split islands, app indicators, clock and tray options (time only, semibold). New users get Windows' own look until they choose |
 | Floating taskbar | Always floats, also under a maximized window |
 | Taskbar menus | LiteBar no longer colors the right-click menus of taskbar apps |
@@ -61,8 +61,8 @@ LiteShell.exe (Lited)  resident, unelevated, one hidden top-level window
   |- waits on LiteStart's process handle; restarts it after a crash, at most 3 times in half an hour
   |- TaskbarCreated -> runs LiteBar again
   `- children
-       LiteStart\LiteShell.exe   resident; hooks explorer with LiteHook.dll, again after TaskbarCreated
-       LiteSnip\LiteShell.exe    one waiting process, one per capture
+       LiteStart\LiteShell.exe   resident when enabled; hooks explorer with LiteHook.dll, again after TaskbarCreated
+       LiteSnip\LiteShell.exe    spawned on demand per capture (zero idle process)
        LiteBar\LiteShell.exe     loads TaskbarLiteTap.dll into explorer, applies the look, exits
        Hub\LiteShell.exe         when opened
 ```
@@ -70,9 +70,9 @@ LiteShell.exe (Lited)  resident, unelevated, one hidden top-level window
 Everything waits on events. Nothing polls while idle.
 
 - The Hub is unelevated. Only the installer needs admin, so the Hub needs no UIPI workarounds.
-- Nothing in explorer watches Lited, so Lited must stay small and stable.
-- The Hub finds apps in its own install folder, so it needs no detection key.
-- Programs talk with window messages: `apps/litesnip/src/common/protocol.h`, documented in LiteSnip's `docs/INTEGRATION.md`. They cost nothing while idle.
+- Nothing in explorer watches Lited, so Lited lives in top-level `lited/` and stays small and stable.
+- The Hub finds apps in its own install folder, hides uninstalled apps, and needs no detection key.
+- Programs talk with window messages: `libs/litelib/protocol.h`, documented in LiteSnip's `docs/INTEGRATION.md`. They cost nothing while idle.
 
 ## The shared look
 

@@ -2,7 +2,7 @@
 #include "ui.h"
 #include <shellapi.h>
 #include <shlobj.h>
-#include "common/protocol.h"
+#include "protocol.h"
 
 int AppIndex(std::wstring const& target) {
   for (size_t i = 0; i < g.apps.size(); ++i)

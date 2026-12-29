@@ -3,7 +3,7 @@
 #include <windows.h>
 #include <stdarg.h>
 #include <stdio.h>
-#include "../litesnip/src/common/protocol.h"   // LITEBAR_STATE_PROPERTY
+#include "protocol.h"   // LITEBAR_STATE_PROPERTY
 
 // The test build styles tests/bar_host.cpp's windows instead of the taskbar.
 #ifdef LITEBAR_TEST
@@ -43,9 +43,16 @@ inline void LogLine(const wchar_t* file, const wchar_t* fmt, ...)
     const DWORD n = GetTempPathW(MAX_PATH, path);
     if (!n || n > MAX_PATH) return;
     wcscat_s(path, file);
-    const HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE f = CreateFileW(path, GENERIC_READ | FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz{};
+    if (GetFileSizeEx(f, &sz) && sz.QuadPart > 256 * 1024) {
+        CloseHandle(f);
+        f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return;
+    }
     char out[1300];
     const int len = WideCharToMultiByte(CP_UTF8, 0, line, -1, out, sizeof out - 2, nullptr, nullptr);
     if (len > 0) {

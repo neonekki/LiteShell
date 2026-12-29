@@ -6,7 +6,13 @@
   "groups": [
     { "title": "Shortcut", "items": [
       { "section": "hotkey", "key": "capture", "type": "hotkey", "label": "Take a screenshot", "glyph": "E765", "default": "Win+Shift+S" },
-      { "section": "hotkey", "key": "takeover_windows_handler", "type": "bool", "label": "Take Win+Shift+S from Windows", "glyph": "E8C6", "default": "true" }
+      { "section": "hotkey", "key": "takeover_windows_handler", "type": "bool", "label": "Override Windows and other apps", "glyph": "E8C6", "description": "Take the shortcut even if Windows (Win+Shift+S) or another app uses it. Uses a key hook only when needed.", "default": "true" }
+    ]},
+    { "title": "Look", "items": [
+      { "section": "ui", "key": "style", "type": "choice", "label": "Style", "glyph": "E771", "default": "lite",
+        "choices": [["lite", "Lite"], ["win11", "Windows 11"]] },
+      { "section": "ui", "key": "bar_style", "type": "choice", "label": "Material", "glyph": "E790", "default": "blur",
+        "choices": [["blur", "Acrylic"], ["solid", "Solid"]] }
     ]},
     { "title": "After the capture", "items": [
       { "section": "after_capture", "key": "on_confirm", "type": "choice", "label": "When you finish", "glyph": "E8FB", "default": "copy",
@@ -49,8 +55,6 @@
       { "section": "saving", "key": "subfolder_by_date", "type": "bool", "label": "One folder per month", "default": "false" },
       { "section": "saving", "key": "jpeg_quality", "type": "int", "label": "JPEG quality", "default": "92", "min": 1, "max": 100, "when": { "section": "saving", "key": "format", "is": ["jpg"] } },
       { "section": "saving", "key": "filename_pattern", "type": "text", "label": "File name", "default": "LiteSnip_{yyyy}-{MM}-{dd}_{HH}-{mm}-{ss}" },
-      { "section": "ui", "key": "bar_style", "type": "choice", "label": "Toolbar", "default": "blur",
-        "choices": [["blur", "Acrylic"], ["solid", "Solid"]] },
       { "section": "ui", "key": "toolbar_position", "type": "choice", "label": "Toolbar position", "default": "auto",
         "choices": [["auto", "Automatic"], ["below", "Below the selection"], ["above", "Above the selection"]] }
     ]}

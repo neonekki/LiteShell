@@ -37,7 +37,8 @@ bool IniLoadUtf8(IniDoc* doc, const char* bytes, int count);
 bool IniLoadText(IniDoc* doc, const wchar_t* text);
 
 // Writes UTF-8 to a temporary file next to path, then replaces path in one step.
-bool IniSaveFile(const IniDoc* doc, const wchar_t* path);
+// durable=false skips FlushFileBuffers/MOVEFILE_WRITE_THROUGH for non-critical state files.
+bool IniSaveFile(const IniDoc* doc, const wchar_t* path, bool durable = true);
 
 // Copies the trimmed value (without inline comment) into out. Returns false if the key is absent.
 // A value longer than cch - 1 characters is cut.

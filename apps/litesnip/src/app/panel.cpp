@@ -29,10 +29,20 @@ static SIZE_T g_cellCap;
 
 static IDWriteFactory2* g_dw;
 
+static inline int Div255(int x) { return ((x + 128) * 257) >> 16; }
+
 // Direct2D's correction for gray antialiasing at Windows' default gamma (1.8) and contrast (1): coverage blended as it
-// is makes black text too heavy and white text too thin.
-static void ContrastTable(BYTE* out, DWORD rgb)
+// is makes black text too heavy and white text too thin. Cached per RGB color so hover frames never recompute it.
+static const BYTE* ContrastTableFor(DWORD rgb)
 {
+    rgb &= 0xFFFFFF;
+    static struct Entry { DWORD rgb; bool set; BYTE table[256]; } cache[8];
+    static int next;
+    for (const Entry& e : cache)
+        if (e.set && e.rgb == rgb) return e.table;
+    Entry& e = cache[next++ & 7];
+    e.rgb = rgb;
+    e.set = true;
     const float r = ((rgb >> 16) & 255) / 255.f, g = ((rgb >> 8) & 255) / 255.f, b = (rgb & 255) / 255.f;
     const float light = .30f * r + .59f * g + .11f * b;
     float k = 3.f - 4.f * light;
@@ -41,8 +51,9 @@ static void ContrastTable(BYTE* out, DWORD rgb)
         float a = i / 255.f;
         a = a * (k + 1) / (a * k + 1);
         a += a * (1 - a) * ((.1469f * light - .8911f) * a + (1.4644f * light - .3234f));
-        out[i] = (BYTE)(a <= 0 ? 0 : a >= 1 ? 255 : a * 255.f + .5f);
+        e.table[i] = (BYTE)(a <= 0 ? 0 : a >= 1 ? 255 : a * 255.f + .5f);
     }
+    return e.table;
 }
 
 // Draws a layout's glyphs into a canvas.
@@ -50,7 +61,7 @@ class GlyphSink : public IDWriteTextRenderer {
 public:
     Canvas* c;
     unsigned argb;
-    BYTE table[256];
+    const BYTE* table;
 
     HRESULT __stdcall QueryInterface(REFIID id, void** out) override
     {
@@ -100,10 +111,10 @@ private:
             DWORD* d = c->px + (SIZE_T)(y - c->oy) * c->stride + (u.left - c->ox);
             for (int x = u.left; x < u.right; x++, m++, d++) {
                 if (!*m) continue;
-                const int a = (table[*m] * full + 127) / 255, na = 255 - a;
+                const int a = Div255(table[*m] * full), na = 255 - a;
                 const DWORD p = *d;
-                *d = (p & 0xFF000000) | (DWORD)((((p >> 16) & 255) * na + sr * a + 127) / 255) << 16 |
-                     (DWORD)((((p >> 8) & 255) * na + sg * a + 127) / 255) << 8 | (DWORD)(((p & 255) * na + sb * a + 127) / 255);
+                *d = (p & 0xFF000000) | (DWORD)Div255(((p >> 16) & 255) * na + sr * a) << 16 |
+                     (DWORD)Div255(((p >> 8) & 255) * na + sg * a) << 8 | (DWORD)Div255((p & 255) * na + sb * a);
             }
         }
     }
@@ -195,7 +206,7 @@ void UiText(Canvas* c, const wchar_t* text, RECT r, float size, UiFont font, UIN
     GlyphSink sink;
     sink.c = c;
     sink.argb = argb;
-    ContrastTable(sink.table, argb);
+    sink.table = ContrastTableFor(argb);
     l->Draw(nullptr, &sink, (float)r.left, (float)r.top);
     l->Release();
 }
@@ -232,14 +243,14 @@ void DimRow(DWORD* dst, const DWORD* src, int n, int k)
 
 void FillBox(DWORD* px, int stride, const RECT& r, DWORD rgb, int alpha)
 {
-    const int na = 255 - alpha, sr = (int)((rgb >> 16) & 255) * alpha + 127, sg = (int)((rgb >> 8) & 255) * alpha + 127,
-              sb = (int)(rgb & 255) * alpha + 127;
+    const int na = 255 - alpha, sr = (int)((rgb >> 16) & 255) * alpha, sg = (int)((rgb >> 8) & 255) * alpha,
+              sb = (int)(rgb & 255) * alpha;
     for (int y = r.top; y < r.bottom; y++) {
         DWORD* d = px + (SIZE_T)y * stride;
         for (int x = r.left; x < r.right; x++) {
             const DWORD p = d[x];
-            d[x] = (p & 0xFF000000) | (DWORD)((((p >> 16) & 255) * na + sr) / 255) << 16 |
-                   (DWORD)((((p >> 8) & 255) * na + sg) / 255) << 8 | (DWORD)(((p & 255) * na + sb) / 255);
+            d[x] = (p & 0xFF000000) | (DWORD)Div255(((p >> 16) & 255) * na + sr) << 16 |
+                   (DWORD)Div255(((p >> 8) & 255) * na + sg) << 8 | (DWORD)Div255((p & 255) * na + sb);
         }
     }
 }
@@ -384,13 +395,24 @@ RECT LayerFull(const RECT& box, UINT dpi)
     return RECT{ box.left - pad, box.top - Sc(18, dpi), box.right + pad, box.bottom + Sc(32, dpi) };
 }
 
-bool LayerPlate(Layer* l, const RECT& box, const RECT& monitor, UINT dpi, bool acrylic, SceneFn scene)
+bool LayerPlate(Layer* l, const RECT& box, const RECT& monitor, UINT dpi, bool acrylic, bool lite, SceneFn scene)
 {
     const SIZE_T n = (SIZE_T)(box.right - box.left) * (box.bottom - box.top);
     l->box = box;
     l->full = LayerFull(box, dpi);
     if (!Grow((void**)&l->plate, &l->plateCap, n * sizeof(DWORD))) return false;
-    const LiteMaterial& m = g_look.c.flyout;
+    LiteMaterial m = g_look.c.flyout;
+    if (lite && !g_look.highContrast) {
+        if (!g_look.light) {
+            // Lite dark acrylic uses a deep smoked-glass tint (honoring blur_strength via m.luminosity), matching LiteStart.
+            m.tint = g_look.oled ? 0x000000u : 0x0E0E10u;
+            if (m.tintOpacity > .30f) m.tintOpacity = .30f;
+            m.solid = g_look.oled ? 0x0A0A0Au : 0x141416u;
+        } else {
+            m.tint = 0xF8F8FAu;
+            m.solid = 0xF5F5F7u;
+        }
+    }
     if (acrylic && g_look.transparency && Acrylic(l, monitor, dpi, m, scene)) return true;
     for (SIZE_T i = 0; i < n; i++) l->plate[i] = 0xFF000000 | m.solid;
     return true;
@@ -424,47 +446,136 @@ static void ShadowLine(float* out, int from, int to, int a, int b, float sigma)
     for (int i = from; i < to; i++) out[i - from] = .5f * (erff((i + .5f - a) * k) - erff((i + .5f - b) * k));
 }
 
-void LayerEnd(Layer* l, UINT dpi, int radius, int depth)
+// Cached shadow+border frame data keyed by (w, h, dpi, radius, depth, light, highContrast, stroke):
+// hover/press/pill frames skip HeapAlloc, erff, and sqrtf completely.
+struct EdgeCache {
+    int w, h, radius, depth;
+    UINT dpi;
+    bool light, highContrast;
+    unsigned stroke;
+    int fw, fh, corner;
+    RECT inRel;          // in relative to f.left, f.top
+    float* cov;          // fw * fh (only non-middle/corner pixels matter; compact full frame for simplicity)
+    DWORD* back;         // premultiplied border+shadow pixel (with alpha in top byte) when cov < 1
+    SIZE_T cap;
+};
+static EdgeCache g_edges[6];
+static int g_edgeNext;
+
+static void EdgeCacheFree()
+{
+    for (EdgeCache& e : g_edges) {
+        if (e.cov) HeapFree(GetProcessHeap(), 0, e.cov);
+        if (e.back) HeapFree(GetProcessHeap(), 0, e.back);
+        ZeroMemory(&e, sizeof(e));
+    }
+    g_edgeNext = 0;
+}
+
+static const EdgeCache* EdgeCacheGet(const Layer* l, UINT dpi, int radius, int depth)
 {
     const RECT &o = l->box, &f = l->full;
-    const int fw = f.right - f.left, fh = f.bottom - f.top, line = Sc(1, dpi) + (g_look.highContrast ? 1 : 0);
-    const float rad = (float)Sc(radius, dpi), inner = rad > line ? rad - line : 0;
-    RECT in = o;
+    const int w = o.right - o.left, h = o.bottom - o.top;
+    const unsigned stroke = g_look.c.flyoutStroke;
+    for (const EdgeCache& e : g_edges) {
+        if (e.cov && e.w == w && e.h == h && e.dpi == dpi && e.radius == radius && e.depth == depth &&
+            e.light == g_look.light && e.highContrast == g_look.highContrast && e.stroke == stroke)
+            return &e;
+    }
+    EdgeCache& e = g_edges[g_edgeNext++ % ARRAYSIZE(g_edges)];
+    const int fw = f.right - f.left, fh = f.bottom - f.top;
+    const SIZE_T total = (SIZE_T)fw * fh;
+    if (total > e.cap) {
+        if (e.cov) HeapFree(GetProcessHeap(), 0, e.cov);
+        if (e.back) HeapFree(GetProcessHeap(), 0, e.back);
+        e.cov = (float*)HeapAlloc(GetProcessHeap(), 0, total * sizeof(float));
+        e.back = (DWORD*)HeapAlloc(GetProcessHeap(), 0, total * sizeof(DWORD));
+        e.cap = (e.cov && e.back) ? total : 0;
+        if (!e.cap) return nullptr;
+    }
+    e.w = w; e.h = h; e.dpi = dpi; e.radius = radius; e.depth = depth;
+    e.light = g_look.light; e.highContrast = g_look.highContrast; e.stroke = stroke;
+    e.fw = fw; e.fh = fh;
+
+    const int line = Sc(1, dpi) + (g_look.highContrast ? 1 : 0);
+    const float maxRad = (w < h ? w : h) * .5f;
+    float rad = (float)Sc(radius, dpi);
+    if (rad > maxRad) rad = maxRad;
+    const float inner = rad > line ? rad - line : 0;
+    const RECT oRel = { o.left - f.left, o.top - f.top, o.right - f.left, o.bottom - f.top };
+    RECT in = oRel;
     InflateRect(&in, -line, -line);
-    // Fluent's elevation: a tight shadow around the edge and a wide one below. Stronger on dark, where it hardly shows.
+    e.inRel = in;
+    e.corner = (int)rad + 1;
+
     float* s = (float*)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)(fw + fh) * 2 * sizeof(float));
     const float power = g_look.highContrast || !s ? 0.f : g_look.light ? 1.f : 2.f;
     const int drop = Sc(depth / 2, dpi);
     float *ax = s, *bx = s + fw, *ay = s + 2 * fw, *by = ay + fh;
     if (power > 0) {
-        ShadowLine(ax, f.left, f.right, o.left, o.right, Sc(100, dpi) / 100.f);
-        ShadowLine(ay, f.top, f.bottom, o.top, o.bottom, Sc(100, dpi) / 100.f);
-        ShadowLine(bx, f.left, f.right, o.left, o.right, Sc(depth * 50, dpi) / 100.f);
-        ShadowLine(by, f.top, f.bottom, o.top + drop, o.bottom + drop, Sc(depth * 50, dpi) / 100.f);
+        ShadowLine(ax, 0, fw, oRel.left, oRel.right, Sc(100, dpi) / 100.f);
+        ShadowLine(ay, 0, fh, oRel.top, oRel.bottom, Sc(100, dpi) / 100.f);
+        ShadowLine(bx, 0, fw, oRel.left, oRel.right, Sc(depth * 50, dpi) / 100.f);
+        ShadowLine(by, 0, fh, oRel.top + drop, oRel.bottom + drop, Sc(depth * 50, dpi) / 100.f);
     }
-    const unsigned stroke = g_look.c.flyoutStroke;
     const float sa = (stroke >> 24) / 255.f;
-    const int corner = (int)rad + 1;
-    for (int y = f.top; y < f.bottom; y++) {
-        DWORD* d = l->px + (SIZE_T)(y - f.top) * fw;
-        const bool middle = y >= o.top + corner && y < o.bottom - corner;
-        for (int x = f.left; x < f.right; x++) {
-            if (middle && x == in.left) x = in.right;             // the content stays as it is
-            else if (y >= in.top && y < in.bottom && x == o.left + corner) x = o.right - corner;
-            const float cov = Inside(x + .5f, y + .5f, in, inner), ring = Inside(x + .5f, y + .5f, o, rad) - cov;
+    const bool skipCorners = oRel.left + e.corner < oRel.right - e.corner;
+    for (int y = 0; y < fh; y++) {
+        float* cRow = e.cov + (SIZE_T)y * fw;
+        DWORD* bRow = e.back + (SIZE_T)y * fw;
+        const bool middle = y >= oRel.top + e.corner && y < oRel.bottom - e.corner && in.left < in.right;
+        for (int x = 0; x < fw; x++) {
+            if (middle && x == in.left) x = in.right;
+            else if (skipCorners && y >= in.top && y < in.bottom && x == oRel.left + e.corner) x = oRel.right - e.corner;
+            const float cov = Inside(x + .5f, y + .5f, in, inner), ring = Inside(x + .5f, y + .5f, oRel, rad) - cov;
             float shade = 0;
             if (power > 0)
-                shade = 1 - (1 - .12f * power * ax[x - f.left] * ay[y - f.top]) * (1 - .14f * power * bx[x - f.left] * by[y - f.top]);
+                shade = 1 - (1 - .12f * power * ax[x] * ay[y]) * (1 - .14f * power * bx[x] * by[y]);
             const float rs = ring > 0 ? sa * ring : 0;
-            const float a = cov + (rs + shade * (1 - rs)) * (1 - cov);
-            const DWORD p = cov > 0 ? d[x - f.left] : 0;
-            auto ch = [&](int shift) {
-                return (DWORD)(((p >> shift) & 255) * cov + ((stroke >> shift) & 255) * rs * (1 - cov) + .5f) << shift;
-            };
-            d[x - f.left] = (DWORD)(a * 255.f + .5f) << 24 | ch(16) | ch(8) | ch(0);
+            const float extA = (rs + shade * (1 - rs)) * (1 - cov);
+            const float extScale = rs * (1 - cov);
+            cRow[x] = cov;
+            bRow[x] = (DWORD)(extA * 255.f + .5f) << 24
+                    | (DWORD)(((stroke >> 16) & 255) * extScale + .5f) << 16
+                    | (DWORD)(((stroke >> 8) & 255) * extScale + .5f) << 8
+                    | (DWORD)((stroke & 255) * extScale + .5f);
         }
     }
     if (s) HeapFree(GetProcessHeap(), 0, s);
+    return &e;
+}
+
+void LayerEnd(Layer* l, UINT dpi, int radius, int depth)
+{
+    const EdgeCache* e = EdgeCacheGet(l, dpi, radius, depth);
+    if (!e) return;
+    const RECT &o = l->box, &f = l->full;
+    const int fw = e->fw, fh = e->fh;
+    const RECT oRel = { o.left - f.left, o.top - f.top, o.right - f.left, o.bottom - f.top };
+    const RECT& in = e->inRel;
+    const bool skipCorners = oRel.left + e->corner < oRel.right - e->corner;
+    for (int y = 0; y < fh; y++) {
+        DWORD* d = l->px + (SIZE_T)y * fw;
+        const float* cRow = e->cov + (SIZE_T)y * fw;
+        const DWORD* bRow = e->back + (SIZE_T)y * fw;
+        const bool middle = y >= oRel.top + e->corner && y < oRel.bottom - e->corner && in.left < in.right;
+        for (int x = 0; x < fw; x++) {
+            if (middle && x == in.left) x = in.right;             // the content stays as it is
+            else if (skipCorners && y >= in.top && y < in.bottom && x == oRel.left + e->corner) x = oRel.right - e->corner;
+            const float cov = cRow[x];
+            const DWORD bg = bRow[x];
+            if (cov <= 0.f) {
+                d[x] = bg;
+            } else {
+                const DWORD p = d[x];
+                const unsigned a = (unsigned)(cov * 255.f + .5f) + (bg >> 24);
+                const unsigned r = (unsigned)(((p >> 16) & 255) * cov + .5f) + ((bg >> 16) & 255);
+                const unsigned g = (unsigned)(((p >> 8) & 255) * cov + .5f) + ((bg >> 8) & 255);
+                const unsigned b = (unsigned)((p & 255) * cov + .5f) + (bg & 255);
+                d[x] = (a > 255 ? 255u : a) << 24 | (r > 255 ? 255u : r) << 16 | (g > 255 ? 255u : g) << 8 | (b > 255 ? 255u : b);
+            }
+        }
+    }
 }
 
 void LayerBlend(const Layer* l, DWORD* px, int stride, const RECT& r, int alpha, int dy)
@@ -503,6 +614,7 @@ void LayerFree(Layer* l)
 void PanelShutdown()
 {
     UiFree();
+    EdgeCacheFree();
     if (g_mask) HeapFree(GetProcessHeap(), 0, g_mask);
     if (g_cells) HeapFree(GetProcessHeap(), 0, g_cells);
     g_mask = g_cells = nullptr;

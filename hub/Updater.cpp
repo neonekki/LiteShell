@@ -114,9 +114,10 @@ static HttpClient GitHub()
     throw;
 }
 
-IAsyncAction FindUpdate(std::shared_ptr<Update> result)
+IAsyncAction FindUpdate(std::shared_ptr<Update> result, std::shared_ptr<std::wstring> etag)
 {
     (co_await get_cancellation_token()).enable_propagation();
+    co_await resume_background();
 
     // What the last update left behind. A setup that still runs keeps its folder.
     const std::filesystem::path temp = std::filesystem::temp_directory_path();
@@ -131,8 +132,17 @@ IAsyncAction FindUpdate(std::shared_ptr<Update> result)
 
     try {
         const HttpClient client = GitHub();
-        const auto releases = json::JsonArray::Parse(co_await client.GetStringAsync(Uri{ kReleases }));
+        HttpRequestMessage req(HttpMethod::Get(), Uri{ kReleases });
+        if (etag && !etag->empty()) req.Headers().TryAppendWithoutValidation(L"If-None-Match", *etag);
+        const auto response = co_await client.SendRequestAsync(req);
         *result = {};
+        if (response.StatusCode() == HttpStatusCode::NotModified) co_return;
+        response.EnsureSuccessStatusCode();
+        if (etag) {
+            if (auto tag = response.Headers().TryLookup(L"ETag")) *etag = tag->c_str();
+        }
+        const auto body = co_await response.Content().ReadAsStringAsync();
+        const auto releases = json::JsonArray::Parse(body);
         std::wstring top = L"" LITESHELL_VERSION_STR;
         for (auto const& r : releases) {
             const auto release = r.GetObject();

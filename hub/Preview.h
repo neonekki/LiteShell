@@ -7,9 +7,11 @@ struct PreviewState {
     LiteLook system, app;                          // from libs/litelib/appearance.h
     std::wstring startLayout, startStyle, startMaterial;  // values of LiteStart's [look] layout, style, material
     std::wstring barShape, barMaterial, barTint, barIndicator;
+    std::wstring snipStyle, snipMaterial;          // values of LiteSnip's [ui] style, bar_style
     int barTintStrength = 40;
     bool startCompact = false, clockTimeOnly = false, clockSemibold = false;
     bool startOn = true, barOn = true, snipOn = true;
+    bool startInstalled = true, barInstalled = true, snipInstalled = true;
 };
 
 enum class Scene { Desktop, Start, Taskbar, Screenshot };
@@ -25,3 +27,6 @@ Preview MakePreview(Scene scene, PreviewState const& state, std::function<void(S
 // The picture in a choice tile, 200 x 120: ("litestart.layout", "bar"), ("litebar.shape", "islands"),
 // ("litebar.indicator", "dot"), ("theme", "oled"). An empty element when there is none.
 winrt::Microsoft::UI::Xaml::FrameworkElement MakeTilePicture(std::wstring const& setting, std::wstring const& value, PreviewState const& state);
+
+// Forces a wallpaper check (called on activation or WM_SETTINGCHANGE).
+void RefreshWallpaper();

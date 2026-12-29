@@ -19,6 +19,7 @@ static std::vector<Hit> const& Index()
     static const std::vector<Hit> hits = [] {
         std::vector<Hit> all;
         for (auto const* app : { &kSuite, &kStart, &kTaskbar, &kScreenshots }) {
+            if (app != &kSuite && !Installed(*app)) continue;
             const auto schema = Schema(*app);
             const std::wstring page = schema.GetNamedString(L"name").c_str();
             for (auto const& g : schema.GetNamedArray(L"groups")) {
@@ -54,7 +55,10 @@ static std::vector<Hit> const& Index()
             { L"About LiteShell", L"System", L"license credits source code version", LITE_PAGE_SYSTEM, L"system.about" },
             { L"Uninstall LiteShell", L"System", L"remove", LITE_PAGE_SYSTEM, L"system.uninstall" },
         };
-        all.insert(all.end(), std::begin(own), std::end(own));
+        for (auto const& h : own) {
+            if (HubApp const* app = AppByPage(h.page); app && !Installed(*app)) continue;
+            all.push_back(h);
+        }
         return all;
     }();
     return hits;

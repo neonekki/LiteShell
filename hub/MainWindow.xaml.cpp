@@ -65,7 +65,11 @@ namespace winrt::LiteShellHub::implementation
         Activated([this](IInspectable const&, WindowActivatedEventArgs const& e) {
             if (closed) return;   // it is raised while the window closes too
             const bool front = e.WindowActivationState() != WindowActivationState::Deactivated;
-            if (front && m_page) RefreshStatus();
+            if (front && m_page) {
+                InvalidateSettings();
+                RefreshWallpaper();
+                RefreshStatus();
+            }
             if (m_page)
                 for (auto const& f : m_page->onFront) f(front);
         });
@@ -113,14 +117,15 @@ namespace winrt::LiteShellHub::implementation
         } else if (msg == changed) {
             SuiteStatus s = w->status;
             s.lited = LRESULT(wp);
+            s.bar = ReadBarState();
             w->SetStatus(s);
-            RefreshStatus();   // the taskbar's state changes with it, but only Explorer knows it
             return 0;
         } else if (msg == WM_GETMINMAXINFO) {
             const UINT dpi = GetDpiForWindow(h);
             reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = { MulDiv(500, dpi, 96), MulDiv(400, dpi, 96) };
             return 0;
         } else if (LiteLookChanged(msg, wp, lp)) {
+            RefreshWallpaper();
             w->ApplyLook();
         }
         return DefSubclassProc(h, msg, wp, lp);
@@ -236,7 +241,12 @@ namespace winrt::LiteShellHub::implementation
     void MainWindow::InitializeNavigation()
     {
         int page = LITE_PAGE_HOME;   // in the order of LiteHubPage
-        for (auto const& i : Nav().MenuItems()) i.as<NavigationViewItem>().Tag(box_value(page++));
+        for (auto const& i : Nav().MenuItems()) {
+            auto item = i.as<NavigationViewItem>();
+            item.Tag(box_value(page));
+            if (HubApp const* app = AppByPage(page); app && !Installed(*app)) item.Visibility(Visibility::Collapsed);
+            ++page;
+        }
         SystemItem().Tag(box_value(page));
         Nav().SelectionChanged([this](NavigationView const&, NavigationViewSelectionChangedEventArgs const& e) {
             if (m_selecting) return;
@@ -257,6 +267,11 @@ namespace winrt::LiteShellHub::implementation
 
     void MainWindow::Go(int page, std::wstring const& setting, bool back)
     {
+        bool redirected = false;
+        if (HubApp const* app = AppByPage(page); app && !Installed(*app)) {
+            page = LITE_PAGE_HOME;
+            redirected = true;
+        }
         if (!m_page || page != m_page->id) {
             if (back) m_back.pop_back();
             else if (m_page) m_back.push_back(m_page->id);
@@ -265,7 +280,7 @@ namespace winrt::LiteShellHub::implementation
             SelectItem(page);
             AppBar().IsBackButtonEnabled(!m_back.empty());
         }
-        if (!setting.empty()) m_page->Show(setting);
+        if (!redirected && !setting.empty()) m_page->Show(setting);
     }
 
     // The page's standard entrance: up and in.
@@ -388,17 +403,27 @@ void RefreshStatus()
     });
 }
 
-fire_and_forget CheckForUpdate()
+fire_and_forget CheckForUpdate(bool manual)
 {
     auto window = g_window->get_strong();
     UpdateState& u = window->update;
     if (u.step == UpdateState::Checking || u.step == UpdateState::Installing) co_return;
+    const long long nowSec = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    if (!manual) {
+        const long long lastCheck = _wcstoi64(Settings(kSuite).Get(L"hub", L"last_update_check", L"0").c_str(), nullptr, 10);
+        if (lastCheck > 0 && nowSec >= lastCheck && nowSec - lastCheck < 6 * 3600) co_return;
+    }
+    auto etag = std::make_shared<std::wstring>(u.step == UpdateState::Available ? L"" : Settings(kSuite).Get(L"hub", L"releases_etag", L""));
     u.step = UpdateState::Checking;
     window->Tell(&HubPage::onUpdate);
     auto found = std::make_shared<Update>();
     try {
-        co_await FindUpdate(found);
+        co_await FindUpdate(found, etag);
         u.step = found->version.empty() ? UpdateState::UpToDate : UpdateState::Available;
+        if (!window->closed) {
+            Save(kSuite, L"hub", L"last_update_check", std::to_wstring(nowSec));
+            if (!etag->empty()) Save(kSuite, L"hub", L"releases_etag", *etag);
+        }
     } catch (hresult_error const& e) {
         u.step = UpdateState::Failed;
         u.error = e.message();

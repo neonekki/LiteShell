@@ -78,10 +78,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
   if (wcsstr(cmd, L"-stock off")) return Stock(false);  // run elevated by SetEnabled
   if (wcsstr(cmd, L"-stock defer")) return Stock(false, false);  // run by setup
   if (wcsstr(cmd, L"-stock on")) return Stock(true);
-  // Instant open without preempting games: disable EcoQoS throttling while staying at NORMAL_PRIORITY_CLASS.
-  PROCESS_POWER_THROTTLING_STATE eco{PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                                     PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, 0};
-  SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &eco, sizeof eco);
+  // Start in EcoQoS while hidden so background wakeups stay on E-cores; Show() lifts it for instant opening.
+  SetIdleEco(true);
   const bool quit = wcsstr(cmd, L"-quit") != nullptr, hooked = wcsstr(cmd, L"-hooked") != nullptr;
   g.showOnLoad = wcsstr(cmd, L"-show") != nullptr;
   CreateMutexW(nullptr, FALSE, L"LiteStart.Instance");

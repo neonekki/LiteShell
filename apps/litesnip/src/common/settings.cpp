@@ -57,6 +57,7 @@ void SettingsDefaults(Settings* s)
 
     s->clipboardFormats = CLIP_PNG | CLIP_DIB;
 
+    s->style = STYLE_LITE;
     s->barStyle = BAR_BLUR;
     s->toolbarPosition = TOOLBAR_AUTO;
 }
@@ -318,6 +319,8 @@ void SettingsLoad(Settings* s, const IniDoc* doc, SettingsReport* report)
     }
 
     L.section = L"ui";
+    static const wchar_t* const kStyles[] = { L"lite", L"win11" };
+    L.Enum(L"style", kStyles, 2, &s->style);
     static const wchar_t* const kBarStyles[] = { L"solid", L"blur" };
     L.Enum(L"bar_style", kBarStyles, 2, &s->barStyle);
     static const wchar_t* const kToolbar[] = { L"auto", L"below", L"above" };

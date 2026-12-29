@@ -20,7 +20,7 @@ SuiteStatus const& Status();
 bool StartGaveUp();               // LiteStart is on but has not been running for a while
 void RefreshStatus();
 UpdateState const& Updates();
-winrt::fire_and_forget CheckForUpdate();
+winrt::fire_and_forget CheckForUpdate(bool manual = false);
 winrt::fire_and_forget RunUpdate();
 winrt::fire_and_forget RestartExplorer();   // asks first
 bool RestartingExplorer();
@@ -109,6 +109,7 @@ private:
     winrt::Microsoft::UI::Xaml::Controls::StackPanel m_problems{ nullptr };
     std::wstring m_shownProblems;
     Preview m_preview;
+    bool m_batching = false;
 };
 
 PreviewState CurrentPreview();

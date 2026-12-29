@@ -2,13 +2,14 @@
 // Each picture scales its stage down, so the proportions are the real ones.
 #include "pch.h"
 #include "Preview.h"
+#include "Cards.h"
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 #include <wincodec.h>
 #include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.UI.Xaml.Hosting.h>
-#include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.UI.Text.h>
 
@@ -67,7 +68,11 @@ void Slide(UIElement const& e, float y, Motion const& m)
 void SwapIn(Canvas const& host, UIElement const& fresh, Motion const& m)
 {
     const auto all = host.Children();
-    if (!m.ms) all.Clear();
+    if (!m.ms) {
+        all.Clear();
+    } else {
+        while (all.Size() > 1) all.RemoveAt(0);
+    }
     all.Append(fresh);
     if (all.Size() == 1) return;
     const auto batch = VisualOf(fresh).Compositor().CreateScopedBatch(CompositionBatchTypes::Animation);
@@ -131,7 +136,11 @@ std::vector<unsigned> ReadWallpaper(std::wstring const& path, unsigned backgroun
 {
     std::vector<unsigned> px(kWallW * kWallH, background);
     if (path.empty()) return px;
-    init_apartment();
+    struct ComGuard {
+        bool init;
+        ComGuard() : init(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {}
+        ~ComGuard() { if (init) CoUninitialize(); }
+    } com;
     const auto f = try_create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);
     com_ptr<IWICBitmapDecoder> decoder;
     com_ptr<IWICBitmapFrameDecode> frame;
@@ -155,9 +164,11 @@ std::vector<unsigned> ReadWallpaper(std::wstring const& path, unsigned backgroun
 
 struct Wallpaper {
     WriteableBitmap sharp{ kWallW, kWallH };
-    std::vector<float3> soft;   // blurred; empty until the file is read
+    std::vector<float3> soft;       // blurred (radius 3); empty until the file is read
+    std::vector<float3> softWide;   // precomputed Mica blur (radius 12)
     std::vector<std::pair<Recipe, weak_ref<WriteableBitmap>>> made;
-    std::wstring stamp;         // which file, and when it last changed
+    std::wstring stamp;             // which file, and when it last changed
+    ULONGLONG lastCheck = 0;
 
     // The bitmaps are handed out at once and filled when the file is read.
     WriteableBitmap Through(Recipe const& r)
@@ -174,12 +185,11 @@ struct Wallpaper {
 
     void Fill(Recipe const& r, WriteableBitmap const& b) const
     {
-        if (soft.empty()) return;
-        std::vector<float3> px = soft;
-        if (r.wide) Blur(px, 12);
+        auto const& src = r.wide ? softWide : soft;
+        if (src.empty()) return;
         const float3 tint = Channels(r.tint);
         BYTE* out = b.PixelBuffer().data();
-        for (float3 c : px) {
+        for (float3 c : src) {
             c = lerp(c, WithBrightness(c, Brightness(tint)), r.luminosity);
             c = lerp(c, WithBrightness(tint, Brightness(c)), r.opacity);
             for (float v : { c.z, c.y, c.x, 1.f }) *out++ = BYTE(std::clamp(v, 0.f, 1.f) * 255 + .5f);
@@ -196,11 +206,13 @@ struct Wallpaper {
             for (int x = 0; x < kWallW; ++x)
                 soft[size_t(y / kSoft) * kSoftW + x / kSoft] += Channels(px[size_t(y) * kWallW + x]) / float(kSoft * kSoft);
         Blur(soft, 3);
+        softWide = soft;
+        Blur(softWide, 12);
         for (auto const& m : made)
             if (auto b = m.second.get()) Fill(m.first, b);
     }
 
-    void Refresh();
+    void Refresh(bool force = false);
 };
 
 // Never destroyed: XAML is gone before static objects are.
@@ -218,9 +230,12 @@ fire_and_forget LoadWallpaper(std::wstring path, unsigned background, std::wstri
     ui.TryEnqueue([px = std::move(px), stamp] { if (Wall().stamp == stamp) Wall().Show(px); });
 }
 
-// Reads the file again when Windows shows another one. Costs one look at the file's date.
-void Wallpaper::Refresh()
+// Reads the file again when Windows shows another one. Throttled unless forced.
+void Wallpaper::Refresh(bool force)
 {
+    const ULONGLONG nowMs = GetTickCount64();
+    if (!force && lastCheck && nowMs - lastCheck < 3000) return;
+    lastCheck = nowMs;
     wchar_t set[MAX_PATH] = {}, shown[MAX_PATH] = {};
     SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, set, 0);
     // Windows keeps a copy of what it shows, also for a slideshow or Spotlight.
@@ -266,9 +281,18 @@ struct Stage {
     double Px() const { return 1 / scale; }
 };
 
+Windows::UI::Color ColorOfArgb(unsigned argb)
+{
+    return Windows::UI::ColorHelper::FromArgb(BYTE(argb >> 24), BYTE(argb >> 16), BYTE(argb >> 8), BYTE(argb));
+}
+
 SolidColorBrush Solid(unsigned argb)
 {
-    return SolidColorBrush{ Windows::UI::ColorHelper::FromArgb(BYTE(argb >> 24), BYTE(argb >> 16), BYTE(argb >> 8), BYTE(argb)) };
+    // Never destroyed: XAML is gone before static objects are.
+    static auto& cache = *new std::unordered_map<unsigned, SolidColorBrush>();
+    if (auto it = cache.find(argb); it != cache.end()) return it->second;
+    if (cache.size() > 192) cache.clear();
+    return cache.emplace(argb, SolidColorBrush{ ColorOfArgb(argb) }).first->second;
 }
 
 enum App { Logo, Files, Web, Terminal, Music, Design, Notes, Chat, Budget, Calendar, Weather, Folder };
@@ -379,7 +403,7 @@ struct Ink {
                 g.EndPoint({ .7f, 1 });
                 for (int i = 0; i < 2; ++i) {
                     GradientStop s;
-                    s.Color(Solid(i ? p.bottom : p.top).Color());
+                    s.Color(ColorOfArgb(i ? p.bottom : p.top));
                     s.Offset(i);
                     g.GradientStops().Append(s);
                 }
@@ -439,11 +463,11 @@ struct Plate {
     Canvas line, fill;
     RectangleClip outer{ nullptr }, inner{ nullptr };
 
-    Plate(Stage const& s, SolidColorBrush const& edge)
+    Plate(Stage const& s, SolidColorBrush const& edge, float round = kRound)
     {
         Ink{ line, {}, 1, false }.Box(-16, -16, s.w + 32, s.h + 32, 0, 0).Fill(edge);
-        outer = ClipOf(line, kRound + float(s.Px()));
-        inner = ClipOf(fill, kRound);
+        outer = ClipOf(line, round + float(s.Px()));
+        inner = ClipOf(fill, round);
         line.IsHitTestVisible(false);
         fill.IsHitTestVisible(false);
     }
@@ -462,8 +486,8 @@ struct Part {
 
 constexpr double kQuiet = .55;   // what is on a part that is switched off
 
-// A menu or a bar with 8 px corners. What is drawn on the returned Ink starts at its corner.
-Ink Sheet(Stage const& s, Part const& part, LiteLook const& l, Recipe const& material, unsigned edge, bool on)
+// A menu or a bar with rounded corners. What is drawn on the returned Ink starts at its corner.
+Ink Sheet(Stage const& s, Part const& part, LiteLook const& l, Recipe const& material, unsigned edge, bool on, float round = kRound)
 {
     const Rect r = part.at;
     Ink d{ part.content, l.c, s.Px(), s.words };
@@ -471,13 +495,13 @@ Ink Sheet(Stage const& s, Part const& part, LiteLook const& l, Recipe const& mat
         Border shadow;
         shadow.Width(r.Width);
         shadow.Height(r.Height);
-        shadow.CornerRadius({ 8, 8, 8, 8 });
+        shadow.CornerRadius({ round, round, round, round });
         shadow.Background(Solid(Opaque(l.c.panel.solid)));
         shadow.Shadow(ThemeShadow());
         shadow.Translation({ 0, 0, 48 });
         d.Put(shadow, 0, 0);
     }
-    const Plate p(s, Solid(edge));
+    const Plate p(s, Solid(edge), round);
     p.fill.Children().Append(Wallpapered(Wall().Through(material), s.wall));
     p.Place(r.X, r.Y, r.X + r.Width, r.Y + r.Height, s.Px(), kAtOnce);
     d.Put(p.line, -r.X, -r.Y);
@@ -872,7 +896,7 @@ struct Taskbar {
     void SetEdge(Motion const& m)
     {
         const bool floats = Floats(now), clear = now.barMaterial == L"clear" && !look.highContrast;
-        edge.Color(Solid(floats ? look.c.panelStroke : look.c.flyoutStroke).Color());
+        edge.Color(ColorOfArgb(floats ? look.c.panelStroke : look.c.flyoutStroke));
         Fade(lines, !clear && (floats || look.highContrast || WindowsBar(now)) ? 1.f : 0.f, m);
         Fade(frames, floats && clear ? 1.f : 0.f, m);
     }
@@ -959,20 +983,39 @@ struct Taskbar {
 
 constexpr float kCaptureW = 394, kEditW = 676;
 
-// The highlight and the pill of the button that is on, w wide from x on; both bars are 48 high.
-void DrawChosen(Ink const& d, LiteLook const& l, double x, double w)
+bool SnipIsLite(PreviewState const& s) { return s.snipStyle != L"win11"; }
+
+Recipe SnipMaterial(PreviewState const& s, LiteLook const& l, bool lite)
 {
-    d.Box(x + 2, 6, w - 4, 36, 4, d.c.hover);
-    d.Box(x + w / 2 - 8, 37, 16, 3, 1.5, Opaque(l.accent));
+    LiteMaterial m = l.c.flyout;
+    if (lite && !l.highContrast) {
+        if (!l.light) {
+            m.tint = l.oled ? 0x000000u : 0x0E0E10u;
+            m.tintOpacity = std::min(m.tintOpacity, .30f);
+            m.solid = l.oled ? 0x0A0A0Au : 0x141416u;
+        } else {
+            m.tint = 0xF8F8FAu;
+            m.solid = 0xF5F5F7u;
+        }
+    }
+    return Material(s.snipMaterial == L"solid" ? L"solid" : L"acrylic", l, m);
 }
 
-void DrawCaptureBar(Ink const& d, LiteLook const& l)
+// The highlight and the pill/dot of the button that is on, w wide from x on; both bars are 48 high.
+void DrawChosen(Ink const& d, LiteLook const& l, double x, double w, bool lite)
+{
+    d.Box(x + 2, 6, w - 4, 36, lite ? 10 : 4, d.c.hover);
+    if (lite) d.Box(x + w / 2 - 2, 36, 4, 4, 2, Opaque(l.accent));
+    else d.Box(x + w / 2 - 8, 37, 16, 3, 1.5, Opaque(l.accent));
+}
+
+void DrawCaptureBar(Ink const& d, LiteLook const& l, bool lite)
 {
     static constexpr struct { wchar_t glyph; wchar_t const* name; double w; } kModes[] = {
         { L'\xF407', L"Region", 92 }, { L'\xF7ED', L"Window", 99 }, { L'\xE9A6', L"Full screen", 114 },
     };
     double x = 4;
-    DrawChosen(d, l, x, kModes[0].w);
+    DrawChosen(d, l, x, kModes[0].w, lite);
     for (auto const& m : kModes) {
         const unsigned ink = x == 4 ? OnHover(l) : d.c.text;
         d.Glyph(x + 20, 24, m.glyph, 16, ink);
@@ -980,7 +1023,7 @@ void DrawCaptureBar(Ink const& d, LiteLook const& l)
         x += m.w;
     }
     d.Glyph(x + 16, 25, L'\xE70D', 8, d.c.text);
-    d.Box(x + 36, 12, d.px, 24, 0, d.c.divider);
+    d.Box(x + 36, lite ? 15 : 12, d.px, lite ? 18 : 24, 0, d.c.divider);
     d.Glyph(x + 61, 24, L'\xE711', 12, d.c.text);
 }
 // The bar of Windows' Snipping Tool.
@@ -995,9 +1038,10 @@ void DrawWindowsCaptureBar(Ink const& d, LiteLook const& l)
 }
 
 // The frame, its handles and the size, all outside the picture that is taken.
-void DrawSelection(Ink const& d, LiteLook const& l, double x, double y, double w, double h, bool handles)
+void DrawSelection(Ink const& d, LiteLook const& l, double x, double y, double w, double h, bool handles, bool lite)
 {
     const unsigned dark = 0x99000000, white = 0xFFFFFFFF;
+    const unsigned grip = lite && !l.highContrast ? Opaque(l.accent) : white;
     const double p = d.px;
     if (!d.words) d.Box(x, y, w, h, 0, 0x14FFFFFF);
     d.Box(x - 2 * p, y - 2 * p, w + 4 * p, h + 4 * p, 0, 0, dark);
@@ -1006,7 +1050,9 @@ void DrawSelection(Ink const& d, LiteLook const& l, double x, double y, double w
     const double arm = 20, t = 3, l0 = x - t, t0 = y - t, r0 = x + w, b0 = y + h;
     for (const bool under : { true, false }) {
         const double g = under ? p : 0;
-        const auto bar = [&](double bx, double by, double bw, double bh) { d.Box(bx - g, by - g, bw + 2 * g, bh + 2 * g, 0, under ? dark : white); };
+        const auto bar = [&](double bx, double by, double bw, double bh) {
+            d.Box(bx - g, by - g, bw + 2 * g, bh + 2 * g, lite ? 1.5 + g : 0, under ? dark : grip);
+        };
         for (double bx : { l0, r0 + t - arm })
             for (double by : { t0, b0 }) bar(bx, by, arm, t);
         for (double bx : { l0, r0 })
@@ -1015,7 +1061,8 @@ void DrawSelection(Ink const& d, LiteLook const& l, double x, double y, double w
         for (double bx : { l0, r0 }) bar(bx, y + h / 2 - 12, t, 24);
     }
     const std::wstring size = std::to_wstring(int(w * 2)) + L" \x00D7 " + std::to_wstring(int(h * 2));
-    d.Box(x - t, y - 36, 88, 24, 4, Opaque(l.c.flyout.solid), l.c.flyoutStroke);
+    const unsigned badgeBack = Opaque(lite && !l.highContrast ? (l.light ? 0xF5F5F7u : l.oled ? 0x0A0A0Au : 0x141416u) : l.c.flyout.solid);
+    d.Box(x - t, y - 36, 88, 24, lite ? 10 : 4, badgeBack, l.c.flyoutStroke);
     d.Name(x - t + 44, y - 24, size, 12, l.c.text, .5);
 }
 
@@ -1027,13 +1074,15 @@ void PutPart(Canvas const& to, Part const& p)
 }
 
 // The bar for choosing what to capture, its middle at cx: LiteSnip's, or Windows' own while LiteSnip is off.
-void PutCaptureBar(Stage const& s, Canvas const& to, LiteLook const& l, bool on, double x0, double y0, double cx, double y)
+void PutCaptureBar(Stage const& s, Canvas const& to, PreviewState const& state, LiteLook const& l, bool on, double x0, double y0, double cx, double y)
 {
+    const bool lite = on && SnipIsLite(state);
     const float w = on ? kCaptureW : 256;
     Part bar;
     bar.at = { float(x0 + cx - w / 2), float(y0 + y), w, 48 };   // on the stage, where the material is
-    const Ink d = Sheet(s, bar, l, Material(L"acrylic", l, l.c.flyout), l.c.flyoutStroke, on);
-    if (on) DrawCaptureBar(d, l);
+    const Recipe mat = on ? SnipMaterial(state, l, lite) : Material(L"acrylic", l, l.c.flyout);
+    const Ink d = Sheet(s, bar, l, mat, l.c.flyoutStroke, on, lite ? 16.f : kRound);
+    if (on) DrawCaptureBar(d, l, lite);
     else DrawWindowsCaptureBar(d, l);
     bar.at.X -= float(x0);
     bar.at.Y -= float(y0);
@@ -1043,15 +1092,16 @@ void PutCaptureBar(Stage const& s, Canvas const& to, LiteLook const& l, bool on,
 Part DrawCapture(Stage const& s, PreviewState const& state, double x, double y)
 {
     const LiteLook l = state.snipOn ? state.app : WindowsLook(state.app);
+    const bool lite = state.snipOn && SnipIsLite(state);
     Part part;
     part.at = { float(x), float(y), kCaptureW, 320 };
-    PutCaptureBar(s, part.content, l, state.snipOn, x, y, kCaptureW / 2, 0);
+    PutCaptureBar(s, part.content, state, l, state.snipOn, x, y, kCaptureW / 2, 0);
     const Ink d{ part.content, l.c, s.Px(), s.words };
-    DrawSelection(d, l, 36, 100, kCaptureW - 72, 216, state.snipOn);
+    DrawSelection(d, l, 36, 100, kCaptureW - 72, 216, state.snipOn, lite);
     return part;
 }
 
-void DrawEditBar(Ink const& d, LiteLook const& l)
+void DrawEditBar(Ink const& d, LiteLook const& l, bool lite)
 {
     double x = 4;
     const auto button = [&](wchar_t g, unsigned ink) {
@@ -1059,7 +1109,7 @@ void DrawEditBar(Ink const& d, LiteLook const& l)
         x += 40;
     };
     const auto divide = [&] {
-        d.Box(x + 4, 12, d.px, 24, 0, d.c.divider);
+        d.Box(x + 4, lite ? 15 : 12, d.px, lite ? 18 : 24, 0, d.c.divider);
         x += 9;
     };
     button(L'\xF407', d.c.text);
@@ -1067,7 +1117,7 @@ void DrawEditBar(Ink const& d, LiteLook const& l)
     x += 12;
     divide();
     for (wchar_t g : { L'\xE8B0', L'\xE70F', L'\xE739' }) button(g, d.c.text);
-    DrawChosen(d, l, x, 40);
+    DrawChosen(d, l, x, 40, lite);
     button(L'\xE8AD', OnHover(l));
     for (wchar_t g : { L'\xE8D2', L'\xE727' }) button(g, d.c.text);
     divide();
@@ -1081,7 +1131,7 @@ void DrawEditBar(Ink const& d, LiteLook const& l)
     button(L'\xE74E', d.c.text);
     d.Glyph(x + 12, 25, L'\xE70D', 8, d.c.text);
     x += 28;
-    d.Box(x, 8, 88, 32, 4, Opaque(l.accent));
+    d.Box(x, 8, 88, 32, lite ? 16 : 4, Opaque(l.accent));
     d.Glyph(x + 20, 24, L'\xE8C8', 16, Opaque(l.onAccent));
     d.Name(x + 34, 24, L"Copy", 14, Opaque(l.onAccent));
     d.Glyph(x + 112, 24, L'\xE711', 12, d.c.text);
@@ -1125,11 +1175,8 @@ void DrawWindow(Ink const& d, LiteLook const& l, double w, double h)
 // A part of the desktop picture that opens its page. It rises a little under the pointer or the keyboard.
 Button Area(Part const& part, wchar_t const* name, double px, bool atEdge, Motion const& m, std::function<void()> click)
 {
-    static constexpr wchar_t kPlain[] =
-        L"<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Button'>"
-        L"<Grid Background='Transparent'><ContentPresenter Content='{TemplateBinding Content}'/></Grid></ControlTemplate>";
     Button b;
-    b.Template(Markup::XamlReader::Load(kPlain).as<ControlTemplate>());
+    b.Style(Named(L"PreviewAreaButton"));
     b.Content(part.content);
     b.Width(part.at.Width);
     b.Height(part.at.Height);
@@ -1171,7 +1218,7 @@ std::wstring PictureKey(Scene scene, PreviewState const& s)
     if (scene == Scene::Desktop || scene == Scene::Start)
         key += s.startOn ? s.startLayout + L' ' + s.startStyle + L' ' + s.startMaterial + (s.startCompact ? L" c" : L" n") : L"off";
     if (scene == Scene::Desktop || scene == Scene::Taskbar) key += s.barOn ? (s.system.oled && WindowsBar(s) ? L" w" : L" b") : L" off";
-    if (scene == Scene::Desktop) key += s.snipOn ? L" s" : L" off";
+    if (scene == Scene::Desktop || scene == Scene::Screenshot) key += s.snipOn ? L" s " + s.snipStyle + L' ' + s.snipMaterial : L" off";
     return key;
 }
 
@@ -1209,20 +1256,31 @@ void DrawScene(Scene scene, Picture& p, PreviewState const& state, Motion const&
     if (scene == Scene::Desktop) {
         const Stage s = MakeStage(kDesktopW, kDesktopH, kDesktopW / 1600, false, false);
         layer = MakeLayer(s);
-        const Rect size = StartSize(state);
-        const double y = state.startOn && state.startLayout == L"bar" ? (s.h - 48) * .18 : s.h - 60 - size.Height;
-        const Part start = DrawStart(s, state, (s.w - size.Width) / 2, y);
-        const auto area = Area(start, L"Change Start", s.Px(), false, lift, [clicked] { clicked(Scene::Start); });
-        layer.Children().Append(area);
-        if (rise.ms && p.startLayout != state.startLayout) {
-            Slide(start.content, 32, kAtOnce);
-            Slide(start.content, 0, rise);
+        if (state.startInstalled) {
+            const Rect size = StartSize(state);
+            const double y = state.startOn && state.startLayout == L"bar" ? (s.h - 48) * .18 : s.h - 60 - size.Height;
+            const Part start = DrawStart(s, state, (s.w - size.Width) / 2, y);
+            const auto area = Area(start, L"Change Start", s.Px(), false, lift, [clicked] { clicked(Scene::Start); });
+            layer.Children().Append(area);
+            if (rise.ms && p.startLayout != state.startLayout) {
+                Slide(start.content, 32, kAtOnce);
+                Slide(start.content, 0, rise);
+            }
         }
         p.bar = std::make_shared<Taskbar>(s, state, s.w, BarContent{ 8, true, true, false });
-        layer.Children().Append(Area({ p.bar->root, { 0, float(s.h - 48), float(s.w), 48 } }, L"Change the taskbar", s.Px(), true, lift,
-                                     [clicked] { clicked(Scene::Taskbar); }));
-        layer.Children().Append(Area(DrawCapture(s, state, 1576 - kCaptureW, 72), L"Change screenshots", s.Px(), false, lift,
-                                     [clicked] { clicked(Scene::Screenshot); }));
+        if (state.barInstalled) {
+            layer.Children().Append(Area({ p.bar->root, { 0, float(s.h - 48), float(s.w), 48 } }, L"Change the taskbar", s.Px(), true, lift,
+                                         [clicked] { clicked(Scene::Taskbar); }));
+        } else {
+            Canvas::SetTop(p.bar->root, s.h - 48);
+            layer.Children().Append(p.bar->root);
+        }
+        if (state.snipInstalled) {
+            const double cx = state.startInstalled ? 1576 - kCaptureW : (s.w - kCaptureW) / 2;
+            const double cy = state.startInstalled ? 72 : 160;
+            layer.Children().Append(Area(DrawCapture(s, state, cx, cy), L"Change screenshots", s.Px(), false, lift,
+                                         [clicked] { clicked(Scene::Screenshot); }));
+        }
         return;
     }
     if (scene == Scene::Start) {
@@ -1265,10 +1323,11 @@ void DrawScene(Scene scene, Picture& p, PreviewState const& state, Motion const&
     DrawWindow(window, l, w - 48, h - 20);
     all.Put(window.to, x + 24, y + 10);
     if (!state.snipOn) {
-        DrawSelection(all, l, x, y, w, h, false);
-        PutCaptureBar(s, layer, l, false, 0, 0, s.w / 2, 20);
+        DrawSelection(all, l, x, y, w, h, false, false);
+        PutCaptureBar(s, layer, state, l, false, 0, 0, s.w / 2, 20);
         return;
     }
+    const bool lite = SnipIsLite(state);
     // The arrow points at the first switch.
     for (auto const& [x2, y2] : { std::pair{ 84., 52. }, std::pair{ 20., 1. }, std::pair{ 9.5, 17.6 } }) {
         Shapes::Line line;
@@ -1282,10 +1341,10 @@ void DrawScene(Scene scene, Picture& p, PreviewState const& state, Motion const&
         line.StrokeEndLineCap(PenLineCap::Round);
         all.Put(line, x + w - 98, y + 72);
     }
-    DrawSelection(all, l, x, y, w, h, true);
+    DrawSelection(all, l, x, y, w, h, true, lite);
     Part bar;
     bar.at = { float((s.w - kEditW) / 2), float(y + h + 11), kEditW, 48 };
-    DrawEditBar(Sheet(s, bar, l, Material(L"acrylic", l, l.c.flyout), l.c.flyoutStroke, true), l);
+    DrawEditBar(Sheet(s, bar, l, SnipMaterial(state, l, lite), l.c.flyoutStroke, true, lite ? 16.f : kRound), l, lite);
     PutPart(layer, bar);
 }
 
@@ -1413,4 +1472,9 @@ FrameworkElement MakeTilePicture(std::wstring const& setting, std::wstring const
     SetFrame(root, state.app);
     root.CornerRadius({ 4, 4, 4, 4 });
     return root;
+}
+
+void RefreshWallpaper()
+{
+    Wall().Refresh(true);
 }

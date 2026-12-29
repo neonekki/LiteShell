@@ -18,7 +18,8 @@ SMALL = 48                      # sizes up to this use the pixel-aligned mark
 # (panel, bar): each (box, corner radius)
 BIG_MARK = (((286, 226, 526, 630), 60), ((286, 694, 738, 798), 52))
 SMALL_MARK = (((256, 192, 512, 640), 64), ((256, 704, 768, 832), 64))
-TRAY_MARK = (((128, 64, 448, 640), 80), ((128, 768, 896, 960), 80))
+# Smaller, minimalist tray mark (8x10 px inside 16x16, 2 px rounded strokes on whole pixels).
+TRAY_MARK = (((256, 192, 384, 640), 64), ((256, 704, 768, 832), 64))
 
 
 def rounded(box, r):
@@ -59,8 +60,9 @@ def svg():
 '''
 
 
-def save_ico(path, sizes, big, small):
-    frames = [(small if s <= SMALL else big).resize((s, s), Image.BOX if s <= SMALL else Image.LANCZOS) for s in sizes]
+def save_ico(path, sizes, big, small, crisp=False):
+    resample = Image.LANCZOS if crisp else Image.BOX
+    frames = [(small if s <= SMALL else big).resize((s, s), resample if s <= SMALL else Image.LANCZOS) for s in sizes]
     frames[-1].save(path, sizes=[(s, s) for s in sizes], append_images=frames[:-1])
 
 
@@ -73,7 +75,7 @@ if __name__ == "__main__":
     save_ico(os.path.join(res, "LiteShell-small.ico"), (16, 24, 32, 48), big, small)
     for name, color in (("dark", (255, 255, 255)), ("light", (24, 24, 27))):   # named after the taskbar they sit on
         mark = tray(color)
-        save_ico(os.path.join(res, f"LiteShell-tray-{name}.ico"), (16, 20, 24, 32, 40, 48), mark, mark)
+        save_ico(os.path.join(res, f"LiteShell-tray-{name}.ico"), (16, 20, 24, 32, 40, 48), mark, mark, crisp=True)
     big.save(os.path.join(here, "logo.png"))
     with open(os.path.join(here, "liteshell.svg"), "w", encoding="utf-8", newline="\n") as f:
         f.write(svg())

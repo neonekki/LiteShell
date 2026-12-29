@@ -13,6 +13,7 @@ enum ToolId { TOOL_PEN = 0, TOOL_RECTANGLE, TOOL_ARROW, TOOL_TEXT, TOOL_BLUR, TO
 enum BlurMode { BLUR_MOSAIC = 0, BLUR_GAUSSIAN = 1 };
 enum ImageFormat { FORMAT_PNG = 0, FORMAT_JPG = 1, FORMAT_BMP = 2 };
 enum ConflictMode { CONFLICT_APPEND_NUMBER = 0 };
+enum UiStyle { STYLE_LITE = 0, STYLE_WIN11 = 1 };
 enum BarStyle { BAR_SOLID = 0, BAR_BLUR = 1 };
 enum ToolbarPosition { TOOLBAR_AUTO = 0, TOOLBAR_BELOW = 1, TOOLBAR_ABOVE = 2 };
 
@@ -79,6 +80,7 @@ struct Settings {
     int clipboardFormats;            // CLIP_* bits, never 0
 
     // [ui]
+    int style;                       // STYLE_*
     int barStyle;                    // BAR_*
     int toolbarPosition;
 };

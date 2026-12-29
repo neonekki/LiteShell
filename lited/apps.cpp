@@ -62,9 +62,16 @@ bool AppsDefault(const wchar_t* key, bool* on)
 
 void AppsSeedDefaults()
 {
-    bool on;
-    if (AppsDefault(L"litestart", &on)) WriteEnabled(L"LiteStart", on, true);
-    if (AppsDefault(L"litebar", &on)) WriteEnabled(L"LiteBar", on, true);
+    wchar_t path[MAX_PATH];
+    StringCchPrintfW(path, _countof(path), L"%s\\defaults.ini", PathExeDir());
+    IniDoc d;
+    IniInit(&d);
+    if (IniLoadFile(&d, path) == INI_OK) {
+        bool on;
+        if (IniGetBool(&d, L"apps", L"litestart", &on)) WriteEnabled(L"LiteStart", on, true);
+        if (IniGetBool(&d, L"apps", L"litebar", &on)) WriteEnabled(L"LiteBar", on, true);
+    }
+    IniFree(&d);
 }
 
 static bool Spawn(const wchar_t* exeName, const wchar_t* args, HANDLE* process, DWORD* pid)
@@ -121,8 +128,10 @@ bool AppsStartExited()
 
 bool AppsStartCommand(LiteStartCommand cmd)
 {
-    HWND menu = FindWindowW(L"LiteStart.Menu", nullptr);
-    return menu && PostMessageW(menu, RegisterWindowMessageW(LITESTART_COMMAND_MESSAGE), cmd, 0);
+    static UINT msg = 0;
+    if (!msg) msg = RegisterWindowMessageW(LITESTART_COMMAND_MESSAGE);
+    HWND menu = FindWindowW(LITESTART_MENU_CLASS, nullptr);
+    return menu && PostMessageW(menu, msg, cmd, 0);
 }
 
 void AppsStartEndHung()
@@ -141,4 +150,11 @@ bool AppsTaskbarRun(const wchar_t* args)
     wchar_t full[128];
     StringCchPrintfW(full, _countof(full), L"%s --lited", args);
     return Spawn(L"LiteBar\\LiteShell.exe", full, nullptr, nullptr);
+}
+
+bool AppsTaskbarApply()
+{
+    if (HWND tap = FindWindowW(LITEBAR_TAP_WINDOW_CLASS, nullptr))
+        if (PostMessageW(tap, LITEBAR_TAP_APPLY_MSG, 0, 0)) return true;
+    return AppsTaskbarRun(L"--apply");
 }

@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-#include "../apps/litesnip/src/common/protocol.h"
+#include "protocol.h"
 
 using Microsoft::WRL::ComPtr;
 

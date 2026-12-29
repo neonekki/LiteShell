@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "Suite.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -11,22 +12,32 @@
 using namespace winrt;
 namespace json = Windows::Data::Json;
 
-const HubApp kSuite = { L"liteshell", IDR_SCHEMA_LITESHELL, L"LiteShell.exe", 0, 0, 0, LITE_PAGE_APPEARANCE };
+const HubApp kSuite = { L"liteshell", IDR_SCHEMA_LITESHELL, L"LiteShell.exe", 0, 0, 0, LITE_PAGE_APPEARANCE, L"E771" };
 const HubApp kStart = { L"litestart", IDR_SCHEMA_LITESTART, L"LiteStart\\LiteShell.exe", LITED_CMD_START_ON, LITED_CMD_START_OFF,
-                        LITED_STATUS_START_ENABLED, LITE_PAGE_START };
+                        LITED_STATUS_START_ENABLED, LITE_PAGE_START, L"ECA5" };
 const HubApp kTaskbar = { L"litebar", IDR_SCHEMA_LITEBAR, L"LiteBar\\LiteShell.exe", LITED_CMD_TASKBAR_ON, LITED_CMD_TASKBAR_OFF,
-                          LITED_STATUS_TASKBAR_ENABLED, LITE_PAGE_TASKBAR };
+                          LITED_STATUS_TASKBAR_ENABLED, LITE_PAGE_TASKBAR, L"E90E" };
 const HubApp kScreenshots = { L"litesnip", IDR_SCHEMA_LITESNIP, L"LiteSnip\\LiteShell.exe", LITESNIP_CMD_ENABLE, LITESNIP_CMD_DISABLE,
-                              LITESNIP_STATUS_ENABLED, LITE_PAGE_SCREENSHOTS };
+                              LITESNIP_STATUS_ENABLED, LITE_PAGE_SCREENSHOTS, L"E722" };
+
+HubApp const* AppByPage(int page)
+{
+    for (auto const* app : kApps)
+        if (app->page == page) return app;
+    return nullptr;
+}
 
 // The Hub sits in <install>\Hub with its Windows App SDK files; the apps sit in <install>.
 std::wstring InstallDir()
 {
-    wchar_t p[MAX_PATH];
-    GetModuleFileNameW(nullptr, p, MAX_PATH);
-    *wcsrchr(p, L'\\') = 0;
-    *wcsrchr(p, L'\\') = 0;
-    return p;
+    static const std::wstring dir = [] {
+        wchar_t p[MAX_PATH];
+        GetModuleFileNameW(nullptr, p, MAX_PATH);
+        *wcsrchr(p, L'\\') = 0;
+        *wcsrchr(p, L'\\') = 0;
+        return std::wstring(p);
+    }();
+    return dir;
 }
 
 std::wstring ExpandPath(std::wstring const& path)
@@ -52,6 +63,8 @@ std::wstring LogFile()
 
 void Log(std::wstring const& text)
 {
+    static std::mutex lock;
+    std::lock_guard guard(lock);
     SYSTEMTIME t;
     GetLocalTime(&t);
     wchar_t stamp[32];
@@ -97,7 +110,10 @@ std::wstring SettingsFile(HubApp const& app)
 
 bool Installed(HubApp const& app)
 {
-    return GetFileAttributesW((InstallDir() + L"\\" + app.exe).c_str()) != INVALID_FILE_ATTRIBUTES;
+    static std::map<HubApp const*, bool> cache;
+    if (auto it = cache.find(&app); it != cache.end()) return it->second;
+    const bool present = GetFileAttributesW((InstallDir() + L"\\" + app.exe).c_str()) != INVALID_FILE_ATTRIBUTES;
+    return cache.emplace(&app, present).first->second;
 }
 
 // Lited knows best. Without it, the file is read as the apps read it: with no value only LiteSnip is on.
@@ -116,6 +132,43 @@ struct Change {
 };
 using Batch = std::vector<Change>;
 
+// UI thread only. Caches each app's parsed INI so clicks, drags and previews never re-read disk;
+// invalidated on window activation so external edits are picked up.
+struct CachedIni {
+    IniDoc doc{};
+    bool loaded = false;
+    bool readable = true;
+    ~CachedIni() { if (loaded) IniFree(&doc); }
+};
+static std::map<HubApp const*, CachedIni> g_iniCache;
+
+static CachedIni& CacheFor(HubApp const& app)
+{
+    CachedIni& c = g_iniCache[&app];
+    if (!c.loaded) {
+        IniInit(&c.doc);
+        const IniLoadResult r = IniLoadFile(&c.doc, SettingsFile(app).c_str());
+        c.readable = r == INI_OK || r == INI_MISSING;
+        c.loaded = true;
+    }
+    return c;
+}
+
+void InvalidateSettings(HubApp const* app)
+{
+    if (!app) {
+        for (auto& [k, c] : g_iniCache) {
+            if (c.loaded) IniFree(&c.doc);
+            c.loaded = false;
+        }
+        return;
+    }
+    if (auto it = g_iniCache.find(app); it != g_iniCache.end() && it->second.loaded) {
+        IniFree(&it->second.doc);
+        it->second.loaded = false;
+    }
+}
+
 // Both on the UI thread only. A batch stays in g_writing until its file is written, so a page opened meanwhile shows the new values.
 static Batch g_waiting;
 static std::vector<std::shared_ptr<Batch>> g_writing;
@@ -123,12 +176,10 @@ static Microsoft::UI::Dispatching::DispatcherQueueTimer g_saveTimer{ nullptr };
 
 Settings::Settings(HubApp const& app) : m_app(app)
 {
-    IniInit(&m_doc);
-    const IniLoadResult r = IniLoadFile(&m_doc, SettingsFile(app).c_str());
-    readable = r == INI_OK || r == INI_MISSING;
+    CachedIni& c = CacheFor(app);
+    readable = c.readable;
+    m_doc = &c.doc;
 }
-
-Settings::~Settings() { IniFree(&m_doc); }
 
 std::wstring Settings::Get(std::wstring const& section, std::wstring const& key, std::wstring const& fallback) const
 {
@@ -138,7 +189,7 @@ std::wstring Settings::Get(std::wstring const& section, std::wstring const& key,
         for (auto const& c : **b)
             if (c.At(m_app, section, key)) return c.value;
     wchar_t v[2048];   // LiteStart reads its [search] lists up to 2047; a shorter buffer cut them and saved them cut
-    return IniGet(&m_doc, section.c_str(), key.c_str(), v, _countof(v)) ? v : fallback;
+    return IniGet(m_doc, section.c_str(), key.c_str(), v, _countof(v)) ? v : fallback;
 }
 
 std::wstring Settings::Get(json::JsonObject const& item) const
@@ -202,6 +253,11 @@ static void Flush()
         for (auto const& [app, file] : files)
             if (!WriteFile(*app, file, *batch)) failed.push_back(app);
         OnUi([batch, failed] {
+            for (auto const& c : *batch) {
+                if (std::find(failed.begin(), failed.end(), c.app) != failed.end()) continue;
+                if (auto it = g_iniCache.find(c.app); it != g_iniCache.end() && it->second.loaded)
+                    IniSet(&it->second.doc, c.section.c_str(), c.key.c_str(), c.value.c_str());
+            }
             std::erase(g_writing, batch);
             if (std::any_of(batch->begin(), batch->end(), [](Change const& c) { return c.app == &kSuite; })) SuiteSaved();
             for (auto const& c : *batch)
@@ -222,6 +278,7 @@ void Save(HubApp const& app, std::wstring const& section, std::wstring const& ke
 static std::mutex g_lock;
 static std::condition_variable g_wake;
 static std::deque<std::function<void()>> g_jobs;
+static std::atomic<bool> g_closing{ false };
 static bool g_stop = false;
 static std::thread g_worker;
 static Microsoft::UI::Dispatching::DispatcherQueue g_ui{ nullptr };
@@ -253,6 +310,7 @@ void WorkerStart()
 
 void WorkerStop()
 {
+    g_closing.store(true, std::memory_order_release);
     g_saveTimer.Stop();
     Flush();
     {
@@ -318,6 +376,7 @@ void HideForCapture(HWND hub)
 bool TakeScreenshot(HWND hub)
 {
     auto show = [hub] {   // never waits for the window, which may be closing and waiting for the worker
+        if (g_closing.load(std::memory_order_acquire) || !IsWindow(hub)) return;
         const BOOL still = FALSE;
         DwmSetWindowAttribute(hub, DWMWA_TRANSITIONS_FORCEDISABLED, &still, sizeof still);
         ShowWindowAsync(hub, SW_SHOW);
@@ -341,10 +400,18 @@ bool TakeScreenshot(HWND hub)
     return true;
 }
 
-SuiteStatus ReadStatus(HWND watcher){
+int ReadBarState()
+{
+    if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr))
+        return int(reinterpret_cast<INT_PTR>(GetPropW(tray, LITEBAR_STATE_PROPERTY)));
+    return 0;
+}
+
+SuiteStatus ReadStatus(HWND watcher)
+{
     SuiteStatus s;
     Lited(LITED_CMD_WATCH, reinterpret_cast<LPARAM>(watcher));
     s.lited = Lited(LITESNIP_CMD_GET_STATUS);
-    if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) s.bar = int(reinterpret_cast<INT_PTR>(GetPropW(tray, LITEBAR_STATE_PROPERTY)));
+    s.bar = ReadBarState();
     return s;
 }

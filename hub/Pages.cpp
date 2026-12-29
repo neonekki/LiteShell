@@ -224,6 +224,7 @@ static std::map<std::wstring, Usage> SampleProcesses()
     std::map<std::wstring, Usage> found;
     const std::wstring root = InstallDir() + L"\\";
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return found;
     PROCESSENTRY32W e{ sizeof e };
     for (BOOL more = Process32FirstW(snapshot, &e); more; more = Process32NextW(snapshot, &e)) {
         if (_wcsicmp(e.szExeFile, L"LiteShell.exe")) continue;
@@ -341,14 +342,17 @@ static std::shared_ptr<HubPage> MakeHome()
     auto page = std::make_shared<HubPage>(LITE_PAGE_HOME, L"Home");
     page->ShowProblems();
     page->AddPreview(Scene::Desktop);
-    page->Group(L"Quick settings");
+    bool hasQuick = false;
     auto quick = [&](HubApp const& app, const wchar_t* section, const wchar_t* key, SettingLook const& look) {
-        if (Installed(app) && Settings(app).readable)
-            if (auto item = SchemaItem(app, section, key)) page->AddSetting(app, item, page->body, false, look);
+        if (!Installed(app) || !Settings(app).readable) return;
+        if (auto item = SchemaItem(app, section, key)) {
+            if (!std::exchange(hasQuick, true)) page->Group(L"Quick settings");
+            page->AddSetting(app, item, page->body, false, look);
+        }
     };
-    quick(kStart, L"look", L"layout", { L"choice", L"Start layout", L"ECA5" });
-    quick(kTaskbar, L"bar", L"material", { nullptr, L"Taskbar material", L"E90E" });
-    quick(kScreenshots, L"hotkey", L"capture", { nullptr, L"Screenshot shortcut", L"E722" });
+    quick(kStart, L"look", L"layout", { L"choice", L"Start layout", kStart.glyph });
+    quick(kTaskbar, L"bar", L"material", { nullptr, L"Taskbar material", kTaskbar.glyph });
+    quick(kScreenshots, L"hotkey", L"capture", { nullptr, L"Screenshot shortcut", kScreenshots.glyph });
     AddActivity(*page);
     return page;
 }

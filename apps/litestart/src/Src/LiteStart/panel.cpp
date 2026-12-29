@@ -100,27 +100,35 @@ static wuc::CompositionBrush MaterialBrush() {
 // between its corners.
 static wuc::CompositionBrush ShadowBrush() {
   constexpr float inner = 40;  // past here an edge no longer feels its corner
-  const float s = g.scale, box = 2 * inner + 1;
+  const float s = g.scale, box = 2 * inner + 1, rad = PanelRadius();
   const int n = int(std::ceil((2 * kShadowRoom + box) * s)), inset = int(std::ceil((kShadowRoom + inner) * s));
-  const float key = look.light ? .16f : .32f, tight = look.light ? .10f : .24f;
-  auto soft = [](float d, float sigma) { return .5f * std::erfc(d / (sigma * 1.41421f)); };  // d outside a blurred edge
-  auto span = [&](float at, float sigma) { return soft(-at, sigma) - soft(box - at, sigma); };
-  std::vector<float> across(n), down(n);
-  for (int i = 0; i < n; ++i) {
-    const float at = (i + .5f) / s - kShadowRoom;
-    across[i] = span(at, 12), down[i] = span(at - 8, 12);
-  }
-  const float rad = PanelRadius();
-  std::vector<uint32_t> px(size_t(n) * n);
-  for (int y = 0; y < n; ++y)
-    for (int x = 0; x < n; ++x) {
-      const float qx = std::fabs((x + .5f) / s - kShadowRoom - box / 2) - box / 2 + rad,
-                  qy = std::fabs((y + .5f) / s - kShadowRoom - box / 2 - 1) - box / 2 + rad;
-      const float d = std::hypot(std::max(qx, 0.f), std::max(qy, 0.f)) + std::min(std::max(qx, qy), 0.f) - rad;
-      const float a = key * across[x] * down[y], b = d < 6 ? tight * soft(d, 2) : 0;
-      px[size_t(y) * n + x] = uint32_t((a + b - a * b) * 255 + .5f) << 24;
+  static struct {
+    float scale = 0, rad = 0;
+    bool light = false;
+    int n = 0;
+    std::vector<uint32_t> px;
+  } cache;
+  if (cache.n != n || cache.scale != s || cache.rad != rad || cache.light != look.light) {
+    const float key = look.light ? .16f : .32f, tight = look.light ? .10f : .24f;
+    auto soft = [](float d, float sigma) { return .5f * std::erfc(d / (sigma * 1.41421f)); };  // d outside a blurred edge
+    auto span = [&](float at, float sigma) { return soft(-at, sigma) - soft(box - at, sigma); };
+    std::vector<float> across(n), down(n);
+    for (int i = 0; i < n; ++i) {
+      const float at = (i + .5f) / s - kShadowRoom;
+      across[i] = span(at, 12), down[i] = span(at - 8, 12);
     }
-  auto tile = Pixels(n, n, px);
+    cache.px.resize(size_t(n) * n);
+    for (int y = 0; y < n; ++y)
+      for (int x = 0; x < n; ++x) {
+        const float qx = std::fabs((x + .5f) / s - kShadowRoom - box / 2) - box / 2 + rad,
+                    qy = std::fabs((y + .5f) / s - kShadowRoom - box / 2 - 1) - box / 2 + rad;
+        const float d = std::hypot(std::max(qx, 0.f), std::max(qy, 0.f)) + std::min(std::max(qx, qy), 0.f) - rad;
+        const float a = key * across[x] * down[y], b = d < 6 ? tight * soft(d, 2) : 0;
+        cache.px[size_t(y) * n + x] = uint32_t((a + b - a * b) * 255 + .5f) << 24;
+      }
+    cache.scale = s, cache.rad = rad, cache.light = look.light, cache.n = n;
+  }
+  auto tile = Pixels(n, n, cache.px);
   tile.Stretch(wuc::CompositionStretch::Fill);
   auto grid = g.comp.CreateNineGridBrush();
   grid.Source(tile);

@@ -62,6 +62,11 @@ struct Xml {
 void RegisterApp()
 {
     const wchar_t key[] = L"Software\\Classes\\AppUserModelId\\" LITESHELL_APP_ID;
+    wchar_t existing[MAX_PATH] = {};
+    DWORD sz = sizeof existing;
+    if (RegGetValueW(HKEY_CURRENT_USER, key, L"IconUri", RRF_RT_REG_SZ, nullptr, existing, &sz) == ERROR_SUCCESS &&
+        existing[0] && PathFileExistsW(existing))
+        return;
     RegSetKeyValueW(HKEY_CURRENT_USER, key, L"DisplayName", REG_SZ, L"LiteShell", sizeof(L"LiteShell"));
     wchar_t icon[MAX_PATH + 16];
     GetModuleFileNameW(nullptr, icon, MAX_PATH);

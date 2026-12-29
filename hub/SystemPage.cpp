@@ -91,7 +91,7 @@ struct UpdateCard {
 static void AddUpdates(HubPage& page)
 {
     auto u = std::make_shared<UpdateCard>();
-    u->check = MakeButton(L"Check for updates", [] { CheckForUpdate(); });
+    u->check = MakeButton(L"Check for updates", [] { CheckForUpdate(true); });
     u->install = MakeButton(L"Install", [] { RunUpdate(); }, true);
     StackPanel buttons;
     buttons.Orientation(Orientation::Horizontal);

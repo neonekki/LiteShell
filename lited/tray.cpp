@@ -46,6 +46,16 @@ void TraySet(HWND hwnd, const wchar_t* tip)
     if (nid.hIcon) DestroyIcon(nid.hIcon);
 }
 
+void TraySetTip(HWND hwnd, const wchar_t* tip)
+{
+    if (!tip) return;
+    StringCchCopyW(g_tip, ARRAYSIZE(g_tip), tip);
+    NOTIFYICONDATAW nid = Icon(hwnd);
+    nid.uFlags = NIF_TIP | NIF_SHOWTIP;
+    StringCchCopyW(nid.szTip, ARRAYSIZE(nid.szTip), g_tip);
+    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) TraySet(hwnd, tip);
+}
+
 void TrayRemove(HWND hwnd)
 {
     NOTIFYICONDATAW nid = Icon(hwnd);
@@ -74,6 +84,9 @@ struct MenuRow {
 static LiteLook g_look;
 static int g_scale;          // percent of 96 DPI, times Windows' text size
 static WNDPROC g_menuProc;
+static HFONT g_fText, g_fBold, g_fSmall, g_fIcons;
+static HICON g_menuIcon;
+static int g_menuIconPx;
 
 static int S(int v) { return MulDiv(v, g_scale, 100); }
 
@@ -84,84 +97,150 @@ struct Picture {             // premultiplied ARGB, so the acrylic behind the me
     HBITMAP bitmap;
     HGDIOBJ old;
 
-    Picture(int width, int height) : w(width), h(height), px(nullptr)
+    Picture() : w(0), h(0), px(nullptr), dc(nullptr), bitmap(nullptr), old(nullptr) {}
+    Picture(int width, int height) : w(0), h(0), px(nullptr), dc(nullptr), bitmap(nullptr), old(nullptr) { Resize(width, height); }
+    ~Picture() { Free(); }
+
+    void Free()
     {
-        BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB } };
+        if (dc) {
+            if (old) SelectObject(dc, old);
+            if (bitmap) DeleteObject(bitmap);
+            DeleteDC(dc);
+        }
+        w = h = 0;
+        px = nullptr;
+        dc = nullptr;
+        bitmap = nullptr;
+        old = nullptr;
+    }
+
+    bool Resize(int width, int height)
+    {
+        if (width <= 0 || height <= 0) return false;
+        if (dc && width <= w && height <= h) return true;
+        Free();
+        BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB } };
         dc = CreateCompatibleDC(nullptr);
+        if (!dc) return false;
         bitmap = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, (void**)&px, nullptr, 0);
+        if (!bitmap) { DeleteDC(dc); dc = nullptr; return false; }
         old = SelectObject(dc, bitmap);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 255, 255));
-    }
-    ~Picture()
-    {
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
+        w = width;
+        h = height;
+        return true;
     }
 };
 
-// argb with its alpha times cover (0 to 255), premultiplied
+static Picture g_rowBuf, g_maskBuf;
+
+// argb with its alpha times cover (0 to 255), premultiplied (pure integer math)
 static unsigned Cover(unsigned argb, unsigned cover)
 {
-    const unsigned a = (argb >> 24) * cover / 255;
-    return a << 24 | LiteMix(0, argb & 0xFFFFFF, a / 255.f);
+    const unsigned a = ((argb >> 24) * cover + 127) / 255;
+    const unsigned r = (((argb >> 16) & 255) * a + 127) / 255;
+    const unsigned g = (((argb >> 8) & 255) * a + 127) / 255;
+    const unsigned b = ((argb & 255) * a + 127) / 255;
+    return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
 static void Blend(unsigned* to, unsigned from)
 {
     const unsigned keep = 255 - (from >> 24);
-    unsigned out = 0;
-    for (int s = 0; s < 32; s += 8) out |= (((from >> s) & 255) + ((*to >> s) & 255) * keep / 255) << s;
-    *to = out;
+    const unsigned d = *to;
+    const unsigned a = (from >> 24) + (((d >> 24) * keep + 127) / 255);
+    const unsigned r = ((from >> 16) & 255) + ((((d >> 16) & 255) * keep + 127) / 255);
+    const unsigned g = ((from >> 8) & 255) + ((((d >> 8) & 255) * keep + 127) / 255);
+    const unsigned b = (from & 255) + (((d & 255) * keep + 127) / 255);
+    *to = (a << 24) | (r << 16) | (g << 8) | b;
 }
 
-static void Fill(Picture& p)
+static void Fill(Picture& p, int rw, int rh)
 {
     // Windows' acrylic is lighter than a flyout's; most of the flyout color on top gives WinUI's look.
     const unsigned back = Cover((g_look.transparency ? 0xD9000000 : 0xFF000000) | g_look.c.flyout.solid, 255);
-    for (int i = 0; p.px && i < p.w * p.h; i++) p.px[i] = back;
+    for (int y = 0; p.px && y < rh; y++) {
+        unsigned* row = p.px + (size_t)y * p.w;
+        for (int x = 0; x < rw; x++) row[x] = back;
+    }
 }
 
 static void RoundRow(Picture& p, RECT r, float radius, unsigned argb)
 {
+    if (!p.px || r.left >= r.right || r.top >= r.bottom) return;
+    const unsigned full = Cover(argb, 255);
+    if (radius <= 0.f) {
+        for (int y = r.top; y < r.bottom; y++) {
+            unsigned* row = p.px + (size_t)y * p.w;
+            for (int x = r.left; x < r.right; x++) Blend(&row[x], full);
+        }
+        return;
+    }
     const float cx = (r.left + r.right) / 2.f, cy = (r.top + r.bottom) / 2.f;
     const float hx = (r.right - r.left) / 2.f - radius, hy = (r.bottom - r.top) / 2.f - radius;
-    for (int y = r.top; p.px && y < r.bottom; y++)
-        for (int x = r.left; x < r.right; x++) {
-            const float dx = fmaxf(fabsf(x + .5f - cx) - hx, 0), dy = fmaxf(fabsf(y + .5f - cy) - hy, 0);
-            const float in = fminf(fmaxf(radius + .5f - sqrtf(dx * dx + dy * dy), 0), 1);
-            Blend(&p.px[y * p.w + x], Cover(argb, (unsigned)(in * 255)));
+    const int cr = (int)ceilf(radius) + 1;
+    for (int y = r.top; y < r.bottom; y++) {
+        unsigned* row = p.px + (size_t)y * p.w;
+        const bool midY = y >= r.top + cr && y < r.bottom - cr;
+        if (midY) {
+            for (int x = r.left; x < r.right; x++) Blend(&row[x], full);
+            continue;
         }
+        const float dy = fmaxf(fabsf(y + .5f - cy) - hy, 0.f);
+        for (int x = r.left; x < r.right; x++) {
+            if (x >= r.left + cr && x < r.right - cr) {
+                Blend(&row[x], full);
+                continue;
+            }
+            const float dx = fmaxf(fabsf(x + .5f - cx) - hx, 0.f);
+            const float in = fminf(fmaxf(radius + .5f - sqrtf(dx * dx + dy * dy), 0.f), 1.f);
+            if (in > 0.f) Blend(&row[x], Cover(argb, (unsigned)(in * 255.f)));
+        }
+    }
 }
 
-static HFONT Font(const wchar_t* face, int size, int weight)
+static HFONT MakeFont(const wchar_t* face, int size, int weight)
 {
     return CreateFontW(-S(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                        CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, face);
 }
 
-// GDI text has no alpha: drawn white on black, its brightness is the coverage. p null: only measures. Returns the width.
-static int Text(Picture* p, const wchar_t* text, RECT r, const wchar_t* face, int size, int weight, unsigned argb, UINT flags)
+static const wchar_t kText[] = L"Segoe UI Variable Text", kIcons[] = L"Segoe Fluent Icons";
+
+static int MeasureText(const wchar_t* text, HFONT font)
 {
-    Picture mask(p ? p->w : 1, p ? p->h : 1);
-    HFONT font = Font(face, size, weight);
-    HGDIOBJ old = SelectObject(mask.dc, font);
-    flags |= DT_VCENTER | DT_SINGLELINE | DT_NOCLIP;
+    if (!text || !*text || !font) return 0;
+    HDC dc = GetDC(nullptr);
+    HGDIOBJ old = SelectObject(dc, font);
     RECT box = {};
-    DrawTextW(mask.dc, text, -1, &box, flags | DT_CALCRECT);
-    if (p) {
-        DrawTextW(mask.dc, text, -1, &r, flags);
-        GdiFlush();
-        for (int i = 0; p->px && mask.px && i < p->w * p->h; i++)
-            if (const unsigned cover = mask.px[i] & 255) Blend(&p->px[i], Cover(argb, cover));
-    }
-    SelectObject(mask.dc, old);
-    DeleteObject(font);
+    DrawTextW(dc, text, -1, &box, DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_CALCRECT);
+    SelectObject(dc, old);
+    ReleaseDC(nullptr, dc);
     return box.right;
 }
 
-static const wchar_t kText[] = L"Segoe UI Variable Text", kIcons[] = L"Segoe Fluent Icons";
+// GDI text has no alpha: drawn white on black in the reusable mask buffer, scanning only r.
+static void DrawTextAlpha(Picture& p, int rw, int rh, const wchar_t* text, RECT r, HFONT font, unsigned argb, UINT flags)
+{
+    if (!text || !*text || !font || !g_maskBuf.Resize(rw, rh)) return;
+    int x0 = r.left < 0 ? 0 : r.left, y0 = r.top < 0 ? 0 : r.top;
+    int x1 = r.right > rw ? rw : r.right, y1 = r.bottom > rh ? rh : r.bottom;
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int y = y0; y < y1; y++)
+        ZeroMemory(g_maskBuf.px + (size_t)y * g_maskBuf.w + x0, (size_t)(x1 - x0) * sizeof(unsigned));
+    HGDIOBJ old = SelectObject(g_maskBuf.dc, font);
+    DrawTextW(g_maskBuf.dc, text, -1, &r, flags | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+    SelectObject(g_maskBuf.dc, old);
+    GdiFlush();
+    for (int y = y0; y < y1; y++) {
+        const unsigned* m = g_maskBuf.px + (size_t)y * g_maskBuf.w + x0;
+        unsigned* d = p.px + (size_t)y * p.w + x0;
+        for (int x = x0; x < x1; x++, m++, d++)
+            if (const unsigned cover = *m & 255) Blend(d, Cover(argb, cover));
+    }
+}
 
 void TrayMeasureItem(MEASUREITEMSTRUCT* m)
 {
@@ -169,8 +248,8 @@ void TrayMeasureItem(MEASUREITEMSTRUCT* m)
     m->itemHeight = row->item->id ? S(34) : S(7);
     m->itemWidth = 0;
     if (!row->item->id) return;
-    m->itemWidth = S(12 + 16 + 12) + Text(nullptr, row->item->text, {}, kText, 14, FW_SEMIBOLD, 0, 0) + S(12);
-    if (*row->item->keys) m->itemWidth += S(24) + Text(nullptr, row->item->keys, {}, kText, 12, FW_NORMAL, 0, 0);
+    m->itemWidth = S(12 + 16 + 12) + MeasureText(row->item->text, g_fBold) + S(12);
+    if (*row->item->keys) m->itemWidth += S(24) + MeasureText(row->item->keys, g_fSmall);
 }
 
 void TrayDrawItem(const DRAWITEMSTRUCT* d)
@@ -178,29 +257,30 @@ void TrayDrawItem(const DRAWITEMSTRUCT* d)
     const MenuRow* row = (const MenuRow*)d->itemData;
     const TrayItem* item = row->item;
     const RECT& at = d->rcItem;
-    Picture p(at.right - at.left, at.bottom - at.top);
-    Fill(p);
+    const int rw = at.right - at.left, rh = at.bottom - at.top;
+    if (!g_rowBuf.Resize(rw, rh)) return;
+    Fill(g_rowBuf, rw, rh);
     if (!item->id) {
-        RoundRow(p, { 0, p.h / 2, p.w, p.h / 2 + S(1) }, 0, g_look.c.divider);
+        RoundRow(g_rowBuf, { 0, rh / 2, rw, rh / 2 + S(1) }, 0, g_look.c.divider);
     } else {
         const unsigned color = item->disabled ? g_look.c.textDisabled : g_look.c.text;
         if ((d->itemState & ODS_SELECTED) && !item->disabled)
-            RoundRow(p, { S(2), S(1), p.w - S(2), p.h - S(1) }, (float)S(4), g_look.c.hover);
-        const int px = S(16), x = S(12), y = (p.h - px) / 2;
+            RoundRow(g_rowBuf, { S(2), S(1), rw - S(2), rh - S(1) }, (float)S(4), g_look.c.hover);
+        const int px = S(16), x = S(12), y = (rh - px) / 2;
         if (item->glyph) {
             const wchar_t glyph[2] = { item->glyph };
-            Text(&p, glyph, { x, 0, x + px, p.h }, kIcons, 16, FW_NORMAL, color, DT_CENTER);
-        } else if (HICON icon = LoadTrayIcon(g_look.light, px)) {
-            DrawIconEx(p.dc, x, y, icon, px, px, 0, nullptr, DI_NORMAL);
+            DrawTextAlpha(g_rowBuf, rw, rh, glyph, { x, 0, x + px, rh }, g_fIcons, color, DT_CENTER);
+        } else if (g_menuIcon) {
+            DrawIconEx(g_rowBuf.dc, x, y, g_menuIcon, g_menuIconPx, g_menuIconPx, 0, nullptr, DI_NORMAL);
             GdiFlush();
-            DestroyIcon(icon);
         }
-        const RECT text = { x + px + S(12), 0, p.w - S(12), p.h - S(1) };
+        const RECT text = { x + px + S(12), 0, rw - S(12), rh - S(1) };
         const bool isDefault = (d->itemState & ODS_DEFAULT) != 0;
-        Text(&p, item->text, text, kText, 14, isDefault ? FW_SEMIBOLD : FW_NORMAL, color, d->itemState & ODS_NOACCEL ? DT_HIDEPREFIX : 0);
-        Text(&p, item->keys, text, kText, 12, FW_NORMAL, item->disabled ? color : g_look.c.text2, DT_RIGHT | DT_NOPREFIX);
+        DrawTextAlpha(g_rowBuf, rw, rh, item->text, text, isDefault ? g_fBold : g_fText, color, d->itemState & ODS_NOACCEL ? DT_HIDEPREFIX : 0);
+        if (*item->keys)
+            DrawTextAlpha(g_rowBuf, rw, rh, item->keys, text, g_fSmall, item->disabled ? color : g_look.c.text2, DT_RIGHT | DT_NOPREFIX);
     }
-    BitBlt(d->hDC, at.left, at.top, p.w, p.h, p.dc, 0, 0, SRCCOPY);
+    BitBlt(d->hDC, at.left, at.top, rw, rh, g_rowBuf.dc, 0, 0, SRCCOPY);
 }
 
 static LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -229,9 +309,11 @@ static LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const bool client = msg == WM_ERASEBKGND;
         HDC dc = client ? (HDC)wp : GetWindowDC(hwnd);
         if (!client) ExcludeClipRect(dc, c.left, c.top, c.right, c.bottom);
-        Picture p(w.right - w.left, w.bottom - w.top);
-        Fill(p);
-        BitBlt(dc, 0, 0, p.w, p.h, p.dc, 0, 0, SRCCOPY);
+        const int ww = w.right - w.left, wh = w.bottom - w.top;
+        if (g_rowBuf.Resize(ww, wh)) {
+            Fill(g_rowBuf, ww, wh);
+            BitBlt(dc, 0, 0, ww, wh, g_rowBuf.dc, 0, 0, SRCCOPY);
+        }
         if (!client) ReleaseDC(hwnd, dc);
         return client;
     }
@@ -258,6 +340,15 @@ int TrayMenu(HWND hwnd, const TrayItem* items, int count, POINT at)
     g_scale = MulDiv(-ncm.lfMenuFont.lfHeight, 100, 12);   // 12 at 96 DPI and 100% text size
     if (g_scale < 100) g_scale = MulDiv(dpi, 100, 96);
 
+    if (!g_look.highContrast) {
+        g_fText = MakeFont(kText, 14, FW_NORMAL);
+        g_fBold = MakeFont(kText, 14, FW_SEMIBOLD);
+        g_fSmall = MakeFont(kText, 12, FW_NORMAL);
+        g_fIcons = MakeFont(kIcons, 16, FW_NORMAL);
+        g_menuIconPx = S(16);
+        g_menuIcon = LoadTrayIcon(g_look.light, g_menuIconPx);
+    }
+
     HMENU menu = CreatePopupMenu();
     MenuRow rows[8] = {};
     wchar_t text[8][96], name[8][64];
@@ -283,5 +374,12 @@ int TrayMenu(HWND hwnd, const TrayItem* items, int count, POINT at)
     if (created) UnhookWindowsHookEx(created);
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+    if (g_fText) { DeleteObject(g_fText); g_fText = nullptr; }
+    if (g_fBold) { DeleteObject(g_fBold); g_fBold = nullptr; }
+    if (g_fSmall) { DeleteObject(g_fSmall); g_fSmall = nullptr; }
+    if (g_fIcons) { DeleteObject(g_fIcons); g_fIcons = nullptr; }
+    if (g_menuIcon) { DestroyIcon(g_menuIcon); g_menuIcon = nullptr; }
+    g_rowBuf.Free();
+    g_maskBuf.Free();
     return cmd;
 }

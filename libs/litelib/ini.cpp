@@ -96,7 +96,7 @@ IniLoadResult IniLoadFile(IniDoc* doc, const wchar_t* path)
     return result;
 }
 
-bool IniSaveFile(const IniDoc* doc, const wchar_t* path)
+bool IniSaveFile(const IniDoc* doc, const wchar_t* path, bool durable)
 {
     int n = doc->len ? WideCharToMultiByte(CP_UTF8, 0, doc->text, doc->len, nullptr, 0, nullptr, nullptr) : 0;
     char* buf = (char*)Alloc((size_t)n + 3);
@@ -112,13 +112,13 @@ bool IniSaveFile(const IniDoc* doc, const wchar_t* path)
     if (f == INVALID_HANDLE_VALUE) { Free(buf); return false; }
     DWORD written = 0;
     BOOL ok = WriteFile(f, buf, (DWORD)(n + off), &written, nullptr) && written == (DWORD)(n + off);
-    ok = ok && FlushFileBuffers(f);
+    if (ok && durable) ok = FlushFileBuffers(f);
     CloseHandle(f);
     Free(buf);
     if (ok) {
         // ReplaceFileW keeps the original file's attributes and ACL. MoveFileExW covers a missing target.
         ok = ReplaceFileW(path, tmp, nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)
-          || MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+          || MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | (durable ? MOVEFILE_WRITE_THROUGH : 0));
     }
     if (!ok) DeleteFileW(tmp);
     return ok != FALSE;

@@ -33,6 +33,11 @@ struct Block {
 
 static wchar_t g_face[64] = L"Segoe UI";
 static IDWriteFactory2* g_dw;
+static IDWriteTypography* g_plain;
+static IDWriteTextFormat* g_fmtCache;
+static wchar_t g_fmtFace[LF_FACESIZE];
+static int g_fmtPx;
+static bool g_fmtBold, g_fmtItalic;
 static Block g_blocks[8];
 static unsigned g_clock;
 
@@ -58,6 +63,9 @@ void TextInit(const wchar_t* face)
 void TextShutdown()
 {
     for (Block& b : g_blocks) BlockFree(&b);
+    Release(g_fmtCache);
+    g_fmtFace[0] = 0;
+    Release(g_plain);
     Release(g_dw);
 }
 
@@ -95,27 +103,38 @@ static HRESULT MakeFormat(const wchar_t* face, int px, bool bold, bool italic, I
 static HRESULT MakeLayout(Block* b)
 {
     HRESULT hr = g_dw ? S_OK
-                      : DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory2), (IUnknown**)&g_dw);
+                      : DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory2), (IUnknown**)&g_dw);
     if (FAILED(hr)) return hr;
-    IDWriteTextFormat* format = nullptr;
-    IDWriteTypography* plain = nullptr;
     const DWRITE_TEXT_RANGE all = { 0, (UINT32)b->len };
-    const wchar_t* const faces[] = { b->face, g_face, L"Segoe UI" };   // a font can be gone since it was picked
-    hr = E_FAIL;
-    for (int i = 0; i < 3 && FAILED(hr); i++) hr = MakeFormat(faces[i], b->px, b->bold, b->italic, &format);
-    if (SUCCEEDED(hr)) hr = format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    if (SUCCEEDED(hr)) hr = g_dw->CreateTextLayout(b->text, (UINT32)b->len, format, kRoom, kRoom, &b->layout);
+    if (!g_fmtCache || g_fmtPx != b->px || g_fmtBold != b->bold || g_fmtItalic != b->italic || lstrcmpiW(g_fmtFace, b->face)) {
+        Release(g_fmtCache);
+        const wchar_t* const faces[] = { b->face, g_face, L"Segoe UI" };   // a font can be gone since it was picked
+        hr = E_FAIL;
+        for (int i = 0; i < 3 && FAILED(hr); i++) hr = MakeFormat(faces[i], b->px, b->bold, b->italic, &g_fmtCache);
+        if (SUCCEEDED(hr)) hr = g_fmtCache->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (SUCCEEDED(hr)) {
+            lstrcpynW(g_fmtFace, b->face, LF_FACESIZE);
+            g_fmtPx = b->px;
+            g_fmtBold = b->bold;
+            g_fmtItalic = b->italic;
+        } else {
+            Release(g_fmtCache);
+            return hr;
+        }
+    }
+    hr = g_dw->CreateTextLayout(b->text, (UINT32)b->len, g_fmtCache, kRoom, kRoom, &b->layout);
     // No joined letters like Calibri's "tti": the caret could not go between them. Naming any feature turns off the ones
     // that are on by default, so kerning and contextual shapes are named too.
-    if (SUCCEEDED(hr)) hr = g_dw->CreateTypography(&plain);
-    if (SUCCEEDED(hr)) hr = plain->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES, 0 });
-    if (SUCCEEDED(hr)) hr = plain->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_LIGATURES, 0 });
-    if (SUCCEEDED(hr)) hr = plain->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_KERNING, 1 });
-    if (SUCCEEDED(hr)) hr = plain->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, 1 });
-    if (SUCCEEDED(hr)) hr = b->layout->SetTypography(plain, all);
+    if (SUCCEEDED(hr) && !g_plain) {
+        hr = g_dw->CreateTypography(&g_plain);
+        if (SUCCEEDED(hr)) hr = g_plain->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES, 0 });
+        if (SUCCEEDED(hr)) hr = g_plain->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_LIGATURES, 0 });
+        if (SUCCEEDED(hr)) hr = g_plain->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_KERNING, 1 });
+        if (SUCCEEDED(hr)) hr = g_plain->AddFontFeature({ DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, 1 });
+        if (FAILED(hr)) Release(g_plain);
+    }
+    if (SUCCEEDED(hr) && g_plain) hr = b->layout->SetTypography(g_plain, all);
     if (SUCCEEDED(hr) && b->underline) hr = b->layout->SetUnderline(TRUE, all);
-    Release(plain);
-    Release(format);
     return hr;
 }
 
