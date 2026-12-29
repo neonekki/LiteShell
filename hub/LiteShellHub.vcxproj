@@ -61,7 +61,7 @@
       <PreprocessorDefinitions>DISABLE_XAML_GENERATED_MAIN;WIN32_LEAN_AND_MEAN;NOMINMAX;_UNICODE;UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <WholeProgramOptimization Condition="'$(Configuration)'=='Release'">true</WholeProgramOptimization>
+      <FunctionLevelLinking Condition="'$(Configuration)'=='Release'">true</FunctionLevelLinking>
       <ControlFlowGuard Condition="'$(Configuration)'=='Release'">Guard</ControlFlowGuard>
       <!-- The hybrid CRT, as Microsoft's self-contained apps use it: the C++ runtime is in the exe, the C runtime is Windows'.
            So no VC++ runtime DLLs ship beside the Hub. -->
@@ -69,7 +69,6 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <LinkTimeCodeGeneration Condition="'$(Configuration)'=='Release'">UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <OptimizeReferences Condition="'$(Configuration)'=='Release'">true</OptimizeReferences>
       <EnableCOMDATFolding Condition="'$(Configuration)'=='Release'">true</EnableCOMDATFolding>
       <AdditionalDependencies>shell32.lib;comctl32.lib;dwmapi.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>

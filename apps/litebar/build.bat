@@ -24,7 +24,7 @@ if not defined VSDIR (
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b 1
 
-set "CC=cl /nologo /utf-8 /std:c++17 /W4 /wd4100 /DUNICODE /D_UNICODE %TEST% /O1 /MT /EHsc /I..\..\libs\litelib /Fo%OUT%\\"
+set "CC=cl /nologo /utf-8 /std:c++20 /W4 /wd4100 /DUNICODE /D_UNICODE %TEST% /O1 /MT /EHsc /I..\..\libs\litelib /Fo%OUT%\\"
 set "INI=..\..\libs\litelib\ini.cpp"
 
 rc /nologo /fo %OUT%\TaskbarLite.res TaskbarLite.rc
